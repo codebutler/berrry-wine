@@ -379,8 +379,8 @@
   (func $wnd_slot_reset (param $slot i32)
     (i32.store8 (i32.add (region.addr $WND_LOOKUP_RETIRED 0) (local.get $slot)) (i32.const 0))
     (i64.atomic.store
-      (i32.add (region.addr $WND_LOOKUP_GENERATIONS 8) (i32.shl (local.get $slot) (i32.const 3)))
-      (i64.add (i64.atomic.rmw.add (region.addr $WND_LOOKUP_GENERATIONS 0) (i64.const 1)) (i64.const 1)))
+      (i32.add (region.addr $WND_LOOKUP_GENERATIONS 0) (i32.shl (local.get $slot) (i32.const 3)))
+      (i64.add (i64.atomic.rmw.add (region.addr $WND_LOOKUP_SERIAL 0) (i64.const 1)) (i64.const 1)))
     (call $wnd_z_reset_slot (local.get $slot))
     (call $wnd_bg_brush_reset_slot (local.get $slot))
     (call $wnd_class_cursor_reset_slot (local.get $slot))
@@ -577,6 +577,10 @@
           ;; with it; HWNDs are never reissued, so a kept slot is a leak.
           (call $win16_h16_forget_window (local.get $hwnd)
             (i32.load (call $wnd_own_dc_addr_for_slot (local.get $i))))
+          ;; A private DC survives EndPaint only while its window owns it.
+          ;; Retire it now, including destruction from an erase callback;
+          ;; leaving the slot populated makes the outer release keep it alive.
+          (call $wnd_own_dc_reset_slot (local.get $i))
           (return)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $scan)))
@@ -1855,6 +1859,19 @@
 
   (func $class_table_register_encoded (param $name_wa i32) (param $wndclass_wa i32)
                                      (param $wide i32) (result i32)
+    ;; Legacy WNDCLASS callers retain the existing large-icon fallback.
+    (call $class_table_register_icons (local.get $name_wa) (local.get $wndclass_wa)
+      (local.get $wide)
+      (if (result i32) (local.get $wndclass_wa)
+        (then (i32.load offset=20 (local.get $wndclass_wa)))
+        (else (i32.const 0)))))
+
+  (func $class_small_icon (param $slot i32) (result i32)
+    (i32.load (i32.add (region.addr $CLASS_SMALL_ICON 0)
+      (i32.shl (local.get $slot) (i32.const 2)))))
+
+  (func $class_table_register_icons (param $name_wa i32) (param $wndclass_wa i32)
+                                   (param $wide i32) (param $small_icon i32) (result i32)
     (local $hash i32) (local $i i32) (local $ptr i32) (local $empty i32) (local $atom i32)
     (local.set $hash (call $class_name_hash (local.get $name_wa)))
     (local.set $empty (i32.const -1))
@@ -1873,6 +1890,8 @@
               (local.get $wndclass_wa) (i32.const 40)))
             (else (call $zero_memory (i32.add (local.get $ptr) (i32.const 8)) (i32.const 40))))
           (i32.store8 (i32.add (region.addr $CLASS_NAME_WIDE 0) (local.get $i)) (local.get $wide))
+          (i32.store (i32.add (region.addr $CLASS_SMALL_ICON 0)
+            (i32.shl (local.get $i) (i32.const 2))) (local.get $small_icon))
           (i32.atomic.store (local.get $ptr) (local.get $hash))
           (call $lock_wnd_release)
           (return (local.get $atom))))
@@ -1895,6 +1914,8 @@
             (local.get $wndclass_wa) (i32.const 40)))
           (else (call $zero_memory (i32.add (local.get $ptr) (i32.const 8)) (i32.const 40))))
         (i32.store8 (i32.add (region.addr $CLASS_NAME_WIDE 0) (local.get $empty)) (local.get $wide))
+        (i32.store (i32.add (region.addr $CLASS_SMALL_ICON 0)
+          (i32.shl (local.get $empty) (i32.const 2))) (local.get $small_icon))
         ;; name_hash is the publication word and is written last.
         (i32.atomic.store (local.get $ptr) (local.get $hash))
         (call $lock_wnd_release)
@@ -1945,7 +1966,7 @@
     (local.set $slot (call $wnd_table_find (local.get $hwnd)))
     (if (i32.lt_s (local.get $slot) (i32.const 0)) (then (return (i64.const 0))))
     (i64.atomic.load
-      (i32.add (region.addr $WND_LOOKUP_GENERATIONS 8) (i32.shl (local.get $slot) (i32.const 3)))))
+      (i32.add (region.addr $WND_LOOKUP_GENERATIONS 0) (i32.shl (local.get $slot) (i32.const 3)))))
 
   ;; Read-only owner-memory views: never pass caller pointers to foreign WAT
   ;; or overwrite the owner's scratch buffer during a desktop query.
@@ -2083,6 +2104,8 @@
       (br $window_scan)))
     (i32.atomic.store (local.get $ptr) (i32.const 0))
     (call $zero_memory (i32.add (local.get $ptr) (i32.const 4)) (i32.const 44))
+    (i32.store (i32.add (region.addr $CLASS_SMALL_ICON 0)
+      (i32.shl (local.get $slot) (i32.const 2))) (i32.const 0))
     (call $zero_memory
       (i32.add (global.get $CLASS_EXTRA_TABLE)
         (i32.mul (local.get $slot) (global.get $CLASS_EXTRA_STRIDE)))

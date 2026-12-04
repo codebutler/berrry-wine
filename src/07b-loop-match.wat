@@ -234,48 +234,16 @@
   ;; eight MOVNTQ stores, and an EAX-counted 64-byte inner loop. UT2003.exe and
   ;; D3DDrv.dll contain the same address-independent 71-byte body.
   (func $try_emit_mmx_stream_copy64 (param $start_eip i32) (result i32)
-    (if (i32.or (i32.eqz (global.get $mmx_copy64_enabled))
-                (global.get $code16))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $gl32 (local.get $start_eip)) (i32.const 0x0F066F0F))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $gl32 (i32.add (local.get $start_eip) (i32.const 67)))
-                (i32.const 0xB9754840))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $loop_hash_bytes (local.get $start_eip) (i32.const 71))
-                (i32.const 0xD68032EC))
-      (then (return (i32.const 0))))
-    (global.set $mmx_copy64_matches
-      (i32.add (global.get $mmx_copy64_matches) (i32.const 1)))
-    (call $te (global.get $LOOP_SUPEROP_COPY) (i32.const 0x80000002))
-    (call $te_raw (i32.add (local.get $start_eip) (i32.const 71)))
-    (call $te_raw (local.get $start_eip))
-    (global.set $d_pc (i32.add (local.get $start_eip) (i32.const 71)))
-    (i32.const 1))
+    ;; Staged final MMX state is insufficient on an intermediate fault.
+    (i32.const 0))
 
   ;; D3DDrv's SSE-selected sibling pipelines three MMX registers around the
   ;; pointer bumps and uses negative offsets for the remainder of each line.
   ;; The full 79-byte proof includes that ordering because it changes both
   ;; overlap behavior and which source qwords remain in mm0..mm2.
   (func $try_emit_mmx_pipelined_copy64 (param $start_eip i32) (result i32)
-    (if (i32.or (i32.eqz (global.get $mmx_copy64_enabled))
-                (global.get $code16))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $gl32 (local.get $start_eip)) (i32.const 0x3886180F))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $gl32 (i32.add (local.get $start_eip) (i32.const 75)))
-                (i32.const 0xB175F84F))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $loop_hash_bytes (local.get $start_eip) (i32.const 79))
-                (i32.const 0x80AC549E))
-      (then (return (i32.const 0))))
-    (global.set $mmx_copy64_matches
-      (i32.add (global.get $mmx_copy64_matches) (i32.const 1)))
-    (call $te (global.get $LOOP_SUPEROP_COPY) (i32.const 0x80000003))
-    (call $te_raw (i32.add (local.get $start_eip) (i32.const 79)))
-    (call $te_raw (local.get $start_eip))
-    (global.set $d_pc (i32.add (local.get $start_eip) (i32.const 79)))
-    (i32.const 1))
+    ;; Staged final MMX state is insufficient on an intermediate fault.
+    (i32.const 0))
 
   ;; UE1 SoftDrv's MMX clear (Deus Ex demo softdrv+0x10d3ed70 and +0x10d3eec0,
   ;; Unreal SE softdrv+0x10931ed0 and +0x10931ff0):
@@ -289,45 +257,8 @@
   ;; Operands after H419's 0x80000005 tag: fall, back, r | c<<4 | N<<8.
   (func $try_emit_mmx_fill64 (param $start_eip i32) (result i32)
     (local $modrm i32) (local $r i32) (local $c i32) (local $mm i32)
-    (if (i32.or (i32.eqz (global.get $mmx_fill64_enabled))
-                (global.get $code16))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $gl16 (local.get $start_eip)) (i32.const 0x7F0F))
-      (then (return (i32.const 0))))
-    (local.set $modrm (call $gl8 (i32.add (local.get $start_eip) (i32.const 2))))
-    (if (i32.ne (i32.and (local.get $modrm) (i32.const 0xC0)) (i32.const 0))
-      (then (return (i32.const 0))))
-    (local.set $r (i32.and (local.get $modrm) (i32.const 7)))
-    (local.set $mm (i32.and (i32.shr_u (local.get $modrm) (i32.const 3)) (i32.const 7)))
-    (if (i32.ge_u (local.get $r) (i32.const 4))
-      (then (if (i32.le_u (local.get $r) (i32.const 5)) (then (return (i32.const 0))))))
-    ;; add r,8 (83 /0 ib, register form)
-    (if (i32.ne (call $gl8 (i32.add (local.get $start_eip) (i32.const 3))) (i32.const 0x83))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $gl8 (i32.add (local.get $start_eip) (i32.const 4)))
-                (i32.or (i32.const 0xC0) (local.get $r)))
-      (then (return (i32.const 0))))
-    (if (i32.ne (call $gl8 (i32.add (local.get $start_eip) (i32.const 5))) (i32.const 0x08))
-      (then (return (i32.const 0))))
-    ;; dec c (48+c)
-    (local.set $c (i32.sub (call $gl8 (i32.add (local.get $start_eip) (i32.const 6))) (i32.const 0x48)))
-    (if (i32.ge_u (local.get $c) (i32.const 8)) (then (return (i32.const 0))))
-    (if (i32.or (i32.eq (local.get $c) (local.get $r)) (i32.eq (local.get $c) (i32.const 4)))
-      (then (return (i32.const 0))))
-    ;; jnz back to the movq (rel8 -9)
-    (if (i32.ne (call $gl16 (i32.add (local.get $start_eip) (i32.const 7))) (i32.const 0xF775))
-      (then (return (i32.const 0))))
-    (global.set $mmx_fill64_matches
-      (i32.add (global.get $mmx_fill64_matches) (i32.const 1)))
-    (call $te (global.get $LOOP_SUPEROP_COPY) (i32.const 0x80000005))
-    (call $te_raw (i32.add (local.get $start_eip) (i32.const 9)))
-    (call $te_raw (local.get $start_eip))
-    (call $te_raw
-      (i32.or (local.get $r)
-        (i32.or (i32.shl (local.get $c) (i32.const 4))
-                (i32.shl (local.get $mm) (i32.const 8)))))
-    (global.set $d_pc (i32.add (local.get $start_eip) (i32.const 9)))
-    (i32.const 1))
+    ;; Staged final MMX state is insufficient on an intermediate fault.
+    (i32.const 0))
 
   ;; AoE I and II use the same span-list data structure and clipping algorithm,
   ;; but their MSVC builds assigned x/min/max registers differently and only
@@ -527,19 +458,8 @@
   ;; Every x87 fuser, in the order the decoder has always run them, behind the
   ;; bisect gate above.
   (func $x87_fuse_pass (param $eip i32)
-    (if (i32.or (i32.lt_u (local.get $eip) (global.get $x87_fuse_dbg_lo))
-                (i32.ge_u (local.get $eip) (global.get $x87_fuse_dbg_hi)))
-      (then (return)))
-    (if (i32.and (global.get $x87_fuse_dbg_mask) (i32.const 1))
-      (then (call $x87_fuse_block)))
-    (if (i32.and (global.get $x87_fuse_dbg_mask) (i32.const 2))
-      (then (call $x87_short_fuse_block)))
-    (if (i32.and (global.get $x87_fuse_dbg_mask) (i32.const 4))
-      (then (call $x87_tree4_fuse_block)))
-    (if (i32.and (global.get $x87_fuse_dbg_mask) (i32.const 8))
-      (then (call $x87_affine_fuse_block)))
-    (if (i32.and (global.get $x87_fuse_dbg_mask) (i32.const 16))
-      (then (call $x87_island_fuse_block))))
+    ;; Preserve per-instruction physical payload and fault boundaries.
+    (return))
 
   (func (export "set_x87_fuse_debug") (param $mask i32) (param $lo i32) (param $hi i32)
     (global.set $x87_fuse_dbg_mask (local.get $mask))
@@ -4027,131 +3947,134 @@
       (i32.div_u (local.get $off) (i32.sub (i32.const 0) (local.get $stride)))
       (i32.const 1)))
 
-  ;; Exact execution of the MSVC 64-byte MMX memcpy recognized above.  The
-  ;; ordinary loop is a forward copy, not memmove: only use memory.copy when
-  ;; the complete guest ranges are proved disjoint and this cache line has an
-  ;; affine page-local translation.  The overlap/split fallback performs the
-  ;; original interleaved load/store order through the mapping-aware helpers.
+  ;; Execute only the literal straight-copy body, in original instruction order.
+  ;; Successful loads publish canonical physical images before any next access.
+  ;; EIP names each access for restart; GPRs/flags commit each completed line.
+  ;; A batch is at most 256 lines and stops after a line touching its own code.
   (func $th_mmx_copy64 (param $op i32)
     (local $tp i32) (local $fall i32) (local $back i32)
-    (local $src i32) (local $dst i32) (local $count i32)
-    (local $old_dst i32) (local $old_count i32)
-    (local $src_end i32) (local $dst_end i32) (local $bytes i32)
-    (local $overlap i32) (local $src_wa i32) (local $dst_wa i32)
-    (local $q0 i64) (local $q1 i64) (local $q2 i64) (local $q3 i64)
-    (local $tail0 v128) (local $tail1 v128)
-    (local $iterations i32) (local $charge i32) (local $fast i32)
-
+    (local $src i32) (local $dst i32) (local $count i32) (local $q i64)
+    (local $new i32) (local $done i32) (local $want i32) (local $stop i32)
     (local.set $tp (global.get $ip))
     (global.set $ip (i32.add (local.get $tp) (i32.const 8)))
     (local.set $fall (i32.load (local.get $tp)))
     (local.set $back (i32.load offset=4 (local.get $tp)))
-    (local.set $src (i32.load offset=24 (global.get $reg_base)))
-    (local.set $dst (i32.load offset=28 (global.get $reg_base)))
+    (global.set $mmx_copy64_runs (i32.add (global.get $mmx_copy64_runs) (i32.const 1)))
     (local.set $count (i32.load offset=4 (global.get $reg_base)))
-    (global.set $mmx_copy64_runs
-      (i32.add (global.get $mmx_copy64_runs) (i32.const 1)))
+    (local.set $want (select (local.get $count) (i32.const 256)
+      (i32.and (i32.ne (local.get $count) (i32.const 0)) (i32.lt_u (local.get $count) (i32.const 256)))))
+    (local.set $want (call $bc_fold_cap (local.get $want) (i32.const 0)))
+    (loop $lines
+        (if (local.get $done) (then (call $bc_fold_charge (i32.const 2))))
+        (local.set $src (i32.load offset=24 (global.get $reg_base)))
+        (local.set $dst (i32.load offset=28 (global.get $reg_base)))
+        (local.set $stop (call $mmx_fill64_hits_code (local.get $dst) (i32.const 64) (local.get $back) (local.get $fall)))
 
-    ;; A zero ECX is the x86 do-while wrap case, and count<<6 can overflow.
-    ;; Both stay on the exact one-line-at-a-time arm.
-    (if (i32.and (i32.ne (local.get $count) (i32.const 0))
-                 (i32.le_u (local.get $count) (i32.const 0x03FFFFFF)))
-      (then
-        (local.set $bytes (i32.shl (local.get $count) (i32.const 6)))
-        (local.set $src_end (i32.add (local.get $src) (local.get $bytes)))
-        (local.set $dst_end (i32.add (local.get $dst) (local.get $bytes)))
-        (local.set $overlap
-          (i32.or
-            (i32.or (i32.lt_u (local.get $src_end) (local.get $src))
-                    (i32.lt_u (local.get $dst_end) (local.get $dst)))
-            (i32.and (i32.lt_u (local.get $src) (local.get $dst_end))
-                     (i32.lt_u (local.get $dst) (local.get $src_end))))))
-      (else (local.set $overlap (i32.const 1))))
-
-    (block $done
-      (loop $lines
-        (local.set $old_dst (local.get $dst))
-        (local.set $old_count (local.get $count))
-        (local.set $fast (i32.const 0))
-        (if (i32.and
-              (i32.eqz (local.get $overlap))
-              (i32.and
-                (i32.le_u (i32.and (local.get $src) (i32.const 0xFFF)) (i32.const 0xFC0))
-                (i32.le_u (i32.and (local.get $dst) (i32.const 0xFFF)) (i32.const 0xFC0))))
-          (then
-            (local.set $src_wa (call $g2w (local.get $src)))
-            (local.set $dst_wa (call $g2w (local.get $dst)))
-            (if (i32.and
-                  (i32.ne (local.get $src_wa) (global.get $NULL_SENTINEL))
-                  (i32.ne (local.get $dst_wa) (global.get $NULL_SENTINEL)))
-              (then
-                ;; The loop leaves mm0..mm3 holding bytes 32..63 of its final
-                ;; line.  Capture them before bulk copy for exact MMX state.
-                (local.set $tail0 (v128.load offset=32 (local.get $src_wa)))
-                (local.set $tail1 (v128.load offset=48 (local.get $src_wa)))
-                (local.set $q0 (i64x2.extract_lane 0 (local.get $tail0)))
-                (local.set $q1 (i64x2.extract_lane 1 (local.get $tail0)))
-                (local.set $q2 (i64x2.extract_lane 0 (local.get $tail1)))
-                (local.set $q3 (i64x2.extract_lane 1 (local.get $tail1)))
-                (call $invalidate_code_write (local.get $dst) (i32.const 64))
-                (memory.copy (local.get $dst_wa) (local.get $src_wa) (i32.const 64))
-                (local.set $fast (i32.const 1))))))
-
-        (if (i32.eqz (local.get $fast))
-          (then
-            ;; Preserve the source-observation order of the original eight
-            ;; load pairs and eight stores for overlapping or split mappings.
-            (local.set $q0 (call $mmx_load64 (local.get $src)))
-            (local.set $q1 (call $mmx_load64 (i32.add (local.get $src) (i32.const 8))))
-            (call $mmx_store64 (local.get $dst) (local.get $q0))
-            (call $mmx_store64 (i32.add (local.get $dst) (i32.const 8)) (local.get $q1))
-            (local.set $q2 (call $mmx_load64 (i32.add (local.get $src) (i32.const 16))))
-            (local.set $q3 (call $mmx_load64 (i32.add (local.get $src) (i32.const 24))))
-            (call $mmx_store64 (i32.add (local.get $dst) (i32.const 16)) (local.get $q2))
-            (call $mmx_store64 (i32.add (local.get $dst) (i32.const 24)) (local.get $q3))
-            (local.set $q0 (call $mmx_load64 (i32.add (local.get $src) (i32.const 32))))
-            (local.set $q1 (call $mmx_load64 (i32.add (local.get $src) (i32.const 40))))
-            (call $mmx_store64 (i32.add (local.get $dst) (i32.const 32)) (local.get $q0))
-            (call $mmx_store64 (i32.add (local.get $dst) (i32.const 40)) (local.get $q1))
-            (local.set $q2 (call $mmx_load64 (i32.add (local.get $src) (i32.const 48))))
-            (local.set $q3 (call $mmx_load64 (i32.add (local.get $src) (i32.const 56))))
-            (call $mmx_store64 (i32.add (local.get $dst) (i32.const 48)) (local.get $q2))
-            (call $mmx_store64 (i32.add (local.get $dst) (i32.const 56)) (local.get $q3))))
-
-        (local.set $src (i32.add (local.get $src) (i32.const 64)))
-        (local.set $dst (i32.add (local.get $dst) (i32.const 64)))
-        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
-        (local.set $iterations (i32.add (local.get $iterations) (i32.const 1)))
-        (local.set $charge (i32.add (local.get $charge) (i32.const 21)))
-        (br_if $done (i32.eqz (local.get $count)))
-        (br_if $done
-          (i32.ge_u (i32.sub (local.get $charge) (i32.const 1))
-                    (global.get $steps)))
-        (br $lines)))
-
-    (i32.store offset=24 (global.get $reg_base) (local.get $src))
-    (i32.store offset=28 (global.get $reg_base) (local.get $dst))
-    (i32.store offset=4 (global.get $reg_base) (local.get $count))
-    ;; DEC preserves the carry flag produced by the immediately preceding ADD
-    ;; EDI,64; all other arithmetic flags come from DEC.
-    (call $set_flags_add (local.get $old_dst) (i32.const 64) (local.get $dst))
-    (call $set_flags_dec (local.get $old_count) (local.get $count))
-    (call $mmx_set (i32.const 0) (local.get $q0))
-    (call $mmx_set (i32.const 1) (local.get $q1))
-    (call $mmx_set (i32.const 2) (local.get $q2))
-    (call $mmx_set (i32.const 3) (local.get $q3))
-    (global.set $mmx_exec_count
-      (i32.add (global.get $mmx_exec_count)
-        (i32.mul (local.get $iterations) (i32.const 16))))
-    (global.set $mmx_copy64_lines
-      (i64.add (global.get $mmx_copy64_lines) (i64.extend_i32_u (local.get $iterations))))
-    (global.set $mmx_copy64_bytes
-      (i64.add (global.get $mmx_copy64_bytes)
-        (i64.extend_i32_u (i32.shl (local.get $iterations) (i32.const 6)))))
-    (global.set $steps
-      (i32.sub (global.get $steps) (i32.sub (local.get $charge) (i32.const 1))))
-    (global.set $eip
-      (select (local.get $back) (local.get $fall) (i32.ne (local.get $count) (i32.const 0)))))
+        (global.set $eip (i32.add (local.get $back) (i32.const 7)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 0))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 0) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 10)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 8))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 1) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 14)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 0)) (call $mmx_get (i32.const 0)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 17)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 8)) (call $mmx_get (i32.const 1)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 21)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 16))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 2) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 25)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 24))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 3) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 29)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 16)) (call $mmx_get (i32.const 2)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 33)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 24)) (call $mmx_get (i32.const 3)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 37)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 32))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 0) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 41)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 40))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 1) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 45)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 32)) (call $mmx_get (i32.const 0)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 49)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 40)) (call $mmx_get (i32.const 1)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 53)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 48))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 2) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 57)))
+        (local.set $q (call $mmx_load64 (i32.add (local.get $src) (i32.const 56))))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_commit (i32.const 3) (local.get $q))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 61)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 48)) (call $mmx_get (i32.const 2)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        (global.set $eip (i32.add (local.get $back) (i32.const 65)))
+        (call $mmx_store64 (i32.add (local.get $dst) (i32.const 56)) (call $mmx_get (i32.const 3)))
+        (if (global.get $eip_redirected) (then (return)))
+        (call $mmx_enter)
+        (global.set $mmx_exec_count (i32.add (global.get $mmx_exec_count) (i32.const 1)))
+        ;; Original ADD ESI,64; ADD EDI,64; DEC ECX, committed individually.
+        (local.set $new (i32.add (local.get $src) (i32.const 64)))
+        (i32.store offset=24 (global.get $reg_base) (local.get $new))
+        (call $set_flags_add (local.get $src) (i32.const 64) (local.get $new))
+        (local.set $new (i32.add (local.get $dst) (i32.const 64)))
+        (i32.store offset=28 (global.get $reg_base) (local.get $new))
+        (call $set_flags_add (local.get $dst) (i32.const 64) (local.get $new))
+        (local.set $new (i32.sub (local.get $count) (i32.const 1)))
+        (i32.store offset=4 (global.get $reg_base) (local.get $new))
+        (call $set_flags_dec (local.get $count) (local.get $new))
+        (local.set $count (local.get $new))
+        (local.set $done (i32.add (local.get $done) (i32.const 1)))
+        (global.set $mmx_copy64_lines (i64.add (global.get $mmx_copy64_lines) (i64.const 1)))
+        (global.set $mmx_copy64_bytes (i64.add (global.get $mmx_copy64_bytes) (i64.const 64)))
+        (br_if $lines (i32.and (i32.eqz (local.get $stop))
+          (i32.and (i32.ne (local.get $count) (i32.const 0)) (i32.lt_u (local.get $done) (local.get $want))))))
+    (global.set $eip (select (local.get $back) (local.get $fall) (i32.ne (local.get $count) (i32.const 0)))))
 
   ;; Does the guest byte range [ga, ga+len) touch the loop's own code bytes
   ;; [back, fall)? Unsigned, so a range ending exactly at 2^32 still works.
@@ -4240,6 +4163,7 @@
             (call $mmx_store64 (local.get $ga) (local.get $pat))
             (if (global.get $eip_redirected)
               (then (local.set $abandon (i32.const 1)) (br $out)))
+            (call $mmx_enter)
             (local.set $done (i32.add (local.get $done) (i32.const 1)))
             (local.set $stop
               (call $mmx_fill64_hits_code (local.get $ga) (i32.const 8)
@@ -4263,6 +4187,8 @@
               (br $l16)))
             (if (i32.lt_u (local.get $p) (local.get $end))
               (then (i64.store (local.get $p) (local.get $pat))))
+            ;; A later chunk may fault after these MMX stores completed.
+            (call $mmx_enter)
             (global.set $mmx_fill64_bulk_qwords
               (i64.add (global.get $mmx_fill64_bulk_qwords) (i64.extend_i32_u (local.get $q))))
             (local.set $done (i32.add (local.get $done) (local.get $q)))))
@@ -4312,6 +4238,7 @@
         ;; Always capture all eight source qwords before any store. Besides
         ;; preserving MMX0..7, this exactly retains the original overlap order.
         (local.set $q0 (call $mmx_load64 (local.get $src)))
+        (call $mmx_complete)
         (local.set $q1 (call $mmx_load64 (i32.add (local.get $src) (i32.const 8))))
         (local.set $q2 (call $mmx_load64 (i32.add (local.get $src) (i32.const 16))))
         (local.set $q3 (call $mmx_load64 (i32.add (local.get $src) (i32.const 24))))
@@ -4435,13 +4362,14 @@
                 (i32.le_u (i32.and (local.get $src) (i32.const 0xFFF)) (i32.const 0xFC0))
                 (i32.le_u (i32.and (local.get $dst) (i32.const 0xFFF)) (i32.const 0xFC0))))
           (then
-            (local.set $src_wa (call $g2w (local.get $src)))
-            (local.set $dst_wa (call $g2w (local.get $dst)))
+            (local.set $src_wa (call $g2w_affine_span (local.get $src) (i32.const 64)))
+            (local.set $dst_wa (call $g2w_affine_span (local.get $dst) (i32.const 64)))
             (if (i32.and
                   (i32.ne (local.get $src_wa) (global.get $NULL_SENTINEL))
                   (i32.ne (local.get $dst_wa) (global.get $NULL_SENTINEL)))
               (then
                 (local.set $v0 (v128.load (local.get $src_wa)))
+                (call $mmx_complete)
                 (local.set $v1 (v128.load offset=16 (local.get $src_wa)))
                 (local.set $v2 (v128.load offset=32 (local.get $src_wa)))
                 (local.set $v3 (v128.load offset=48 (local.get $src_wa)))
@@ -4460,6 +4388,7 @@
         (if (i32.eqz (local.get $fast))
           (then
             (local.set $q0 (call $mmx_load64 (local.get $src)))
+            (call $mmx_complete)
             (local.set $q1 (call $mmx_load64 (i32.add (local.get $src) (i32.const 8))))
             (local.set $q2 (call $mmx_load64 (i32.add (local.get $src) (i32.const 16))))
             (call $mmx_store64 (local.get $dst) (local.get $q0))
@@ -5089,12 +5018,21 @@
     (if (i32.ne (global.get $op_index_n) (i32.const 6))
       (then (return (i32.const 0))))
 
+    ;; mov edi,[esi+0x408] in either spelling: H467 packs the displacement
+    ;; into the operand (disp<<8 | dst<<4 | base), which the decoder emits
+    ;; since cb04ff94f; H345 is the older ESI-base form with the displacement
+    ;; in the next word. Accepting only H345 left this fold dead for AoE II.
     (local.set $p (call $loop_op_at (i32.const 0)))
-    (if (i32.or
-          (i32.ne (load.field LoopOp handler (local.get $p)) (i32.const 345))
+    (if (i32.eqz
           (i32.or
-            (i32.ne (load.field.memarg LoopOp operand (local.get $p)) (i32.const 7))
-            (i32.ne (i32.load offset=8 (local.get $p)) (i32.const 0x408))))
+            (i32.and
+              (i32.eq (load.field LoopOp handler (local.get $p)) (i32.const 467))
+              (i32.eq (load.field.memarg LoopOp operand (local.get $p)) (i32.const 0x40876)))
+            (i32.and
+              (i32.eq (load.field LoopOp handler (local.get $p)) (i32.const 345))
+              (i32.and
+                (i32.eq (load.field.memarg LoopOp operand (local.get $p)) (i32.const 7))
+                (i32.eq (i32.load offset=8 (local.get $p)) (i32.const 0x408))))))
       (then (return (i32.const 0))))
 
     (local.set $p (call $loop_op_at (i32.const 1)))
@@ -5262,10 +5200,35 @@
         (i32.lt_s (i32.load offset=0 (global.get $reg_base)) (local.get $end))))
     (return_call $branch_end))
 
+  ;; --branch-clock: one interior Jcc of the H438 prefix that falls through to
+  ;; more of the prefix. Unfolded, every such Jcc is a block transfer -- the
+  ;; jcc-finish fast path spends one block, or stops the batch at its successor
+  ;; when the budget is gone -- and so is every Jcc of the uop program the tier
+  ;; compiles for the same entry. Without this the fold ran the whole prefix
+  ;; (seven interior Jccs) on one block, so the guest clock depended on whether
+  ;; H438 or a uop program owned exe+0x49dd20: AoE I's --no-uop and --uop-opt
+  ;; mask 0 runs stopped batch 1 at different EIPs. Returns 1 when the batch
+  ;; stops here, with $eip = $next and the instructions so far settled; the
+  ;; caller then writes the x86 state of that point and returns to $run. The
+  ;; final Jcc is still $branch_end's and a reject is still $run's, as before.
+  ;; Inert off the clock, like $bc_fold_charge.
+  (func $aoe_span_bc_jcc (param $cost i32) (param $next i32) (result i32)
+    (if (i32.eqz (global.get $branch_clock)) (then (return (i32.const 0))))
+    (if (i32.gt_s (global.get $block_budget) (i32.const 0))
+      (then
+        (global.set $block_budget (i32.sub (global.get $block_budget) (i32.const 1)))
+        (return (i32.const 0))))
+    (global.set $steps
+      (i32.sub (global.get $steps) (i32.sub (local.get $cost) (i32.const 1))))
+    (global.set $eip (local.get $next))
+    (i32.const 1))
+
   ;; 438: one span-prefix executor for both AoE builds. `op` selects only the
   ;; compiler register allocation: 1 = AoE I, 2 = AoE II. The clipping and
   ;; row-table algorithm, structure offsets, stack layout, and safety boundary
-  ;; are shared.
+  ;; are shared. Interior Jcc successors (entry-relative, AoE I / AoE II):
+  ;; +0x13, +0x1c, jle +0x36|+0x28, +0x41, +0x4c, jge +0x54/+0x56|+0x50,
+  ;; jle +0x5e/+0x60|+0x58/+0x5a (taken|not taken).
   (func $th_aoe_span_prefix (param $op i32)
     (local $tp i32) (local $start i32) (local $reject_off i32)
     (local $old_esp i32) (local $esp_wa i32)
@@ -5310,6 +5273,12 @@
           (i32.sub (global.get $steps) (i32.sub (local.get $cost) (i32.const 1))))
         (global.set $eip (i32.add (local.get $start) (local.get $reject_off)))
         (return)))
+    (if (call $aoe_span_bc_jcc (local.get $cost) (i32.add (local.get $start) (i32.const 0x13)))
+      (then
+        (call $set_flags_sub
+          (local.get $row) (local.get $min_row)
+          (i32.sub (local.get $row) (local.get $min_row)))
+        (return)))
 
     (local.set $cost (i32.add (local.get $cost) (i32.const 2)))
     (local.set $max_row (i32.load offset=0x64 (local.get $this_wa)))
@@ -5322,10 +5291,31 @@
           (i32.sub (global.get $steps) (i32.sub (local.get $cost) (i32.const 1))))
         (global.set $eip (i32.add (local.get $start) (local.get $reject_off)))
         (return)))
+    (if (call $aoe_span_bc_jcc (local.get $cost) (i32.add (local.get $start) (i32.const 0x1c)))
+      (then
+        (call $set_flags_sub
+          (local.get $row) (local.get $max_row)
+          (i32.sub (local.get $row) (local.get $max_row)))
+        (return)))
 
     (local.set $cost (i32.add (local.get $cost) (i32.const 4)))
     (local.set $x0 (i32.load offset=20 (local.get $esp_wa)))
     (local.set $x1 (i32.load offset=24 (local.get $esp_wa)))
+    ;; Stopping at the JLE's successor: x86 has loaded both ends and not yet
+    ;; swapped them, in either register layout.
+    (if (call $aoe_span_bc_jcc (local.get $cost)
+          (i32.add (local.get $start)
+            (select (i32.const 0x28) (i32.const 0x36)
+              (i32.gt_s (local.get $x0) (local.get $x1)))))
+      (then
+        (i32.store offset=20 (global.get $reg_base) (local.get $x1))
+        (if (i32.eq (local.get $op) (i32.const 1))
+          (then (i32.store offset=0 (global.get $reg_base) (local.get $x0)))
+          (else (i32.store offset=12 (global.get $reg_base) (local.get $x0))))
+        (call $set_flags_sub
+          (local.get $x0) (local.get $x1)
+          (i32.sub (local.get $x0) (local.get $x1)))
+        (return)))
     (if (i32.gt_s (local.get $x0) (local.get $x1))
       (then
         (local.set $cost (i32.add (local.get $cost) (i32.const 4)))
@@ -5358,6 +5348,12 @@
           (i32.sub (global.get $steps) (i32.sub (local.get $cost) (i32.const 1))))
         (global.set $eip (i32.add (local.get $start) (local.get $reject_off)))
         (return)))
+    (if (call $aoe_span_bc_jcc (local.get $cost) (i32.add (local.get $start) (i32.const 0x41)))
+      (then
+        (call $set_flags_sub
+          (local.get $x1) (local.get $min_x)
+          (i32.sub (local.get $x1) (local.get $min_x)))
+        (return)))
 
     (local.set $cost (i32.add (local.get $cost) (i32.const 3)))
     (local.set $max_x (i32.load offset=0x5c (local.get $this_wa)))
@@ -5373,8 +5369,26 @@
           (i32.sub (global.get $steps) (i32.sub (local.get $cost) (i32.const 1))))
         (global.set $eip (i32.add (local.get $start) (local.get $reject_off)))
         (return)))
+    (if (call $aoe_span_bc_jcc (local.get $cost) (i32.add (local.get $start) (i32.const 0x4c)))
+      (then
+        (call $set_flags_sub
+          (local.get $x0) (local.get $max_x)
+          (i32.sub (local.get $x0) (local.get $max_x)))
+        (return)))
 
     (local.set $cost (i32.add (local.get $cost) (i32.const 2)))
+    ;; JGE: taken +0x54 (AoE I) / +0x56 (AoE II), not taken +0x50.
+    (if (call $aoe_span_bc_jcc (local.get $cost)
+          (i32.add (local.get $start)
+            (if (result i32) (i32.lt_s (local.get $x0) (local.get $min_x))
+              (then (i32.const 0x50))
+              (else (select (i32.const 0x54) (i32.const 0x56)
+                      (i32.eq (local.get $op) (i32.const 1)))))))
+      (then
+        (call $set_flags_sub
+          (local.get $x0) (local.get $min_x)
+          (i32.sub (local.get $x0) (local.get $min_x)))
+        (return)))
     (if (i32.lt_s (local.get $x0) (local.get $min_x))
       (then
         (i32.store offset=20 (local.get $esp_wa) (local.get $min_x))
@@ -5388,6 +5402,19 @@
             (local.set $cost (i32.add (local.get $cost) (i32.const 1)))))))
 
     (local.set $cost (i32.add (local.get $cost) (i32.const 2)))
+    ;; JLE: taken +0x5e / +0x60, not taken +0x58 / +0x5a (AoE I / AoE II).
+    (if (call $aoe_span_bc_jcc (local.get $cost)
+          (i32.add (local.get $start)
+            (i32.add
+              (select (i32.const 0x58) (i32.const 0x5e)
+                (i32.gt_s (local.get $x1) (local.get $max_x)))
+              (select (i32.const 0) (i32.const 2)
+                (i32.eq (local.get $op) (i32.const 1))))))
+      (then
+        (call $set_flags_sub
+          (local.get $x1) (local.get $max_x)
+          (i32.sub (local.get $x1) (local.get $max_x)))
+        (return)))
     (if (i32.gt_s (local.get $x1) (local.get $max_x))
       (then
         (local.set $cost (i32.add (local.get $cost) (i32.const 2)))

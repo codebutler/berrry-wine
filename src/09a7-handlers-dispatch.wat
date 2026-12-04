@@ -450,7 +450,8 @@
     (local.set $frame
       (select (call $defwndproc_style_frame_width (local.get $arg1)) (i32.const 4)
         (i32.eq (i32.and (local.get $arg1) (i32.const 0x00C00000)) (i32.const 0x00C00000))))
-    (local.set $wa (call $g2w (local.get $arg0)))
+    ;; RECT is in/out guest memory, including authority-backed HEAP_SHARED.
+    (local.set $wa (call $guest_span_in (local.get $arg0) (size-of Rect)))
     (local.set $border (i32.ne (i32.and (local.get $arg1) (i32.const 0x00CC0000)) (i32.const 0)))
     (local.set $caption (i32.eq (i32.and (local.get $arg1) (i32.const 0x00C00000)) (i32.const 0x00C00000)))
     (if (i32.or (local.get $border) (local.get $caption)) (then
@@ -463,6 +464,7 @@
       (i32.store offset=8 (local.get $wa) (i32.add (i32.load offset=8 (local.get $wa)) (local.get $frame)))
       (i32.store offset=12 (local.get $wa) (i32.add (i32.load offset=12 (local.get $wa)) (i32.const 4)))
     ))
+    (call $guest_span_writeback (local.get $arg0) (local.get $wa) (size-of Rect))
     (i32.store offset=0 (global.get $reg_base) (i32.const 1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))  ;; stdcall, 3 args
   )
@@ -537,7 +539,11 @@
       (i32.wrap_i64 (i64.shr_u (local.get $val) (i64.const 32))))
     ;; LARGE_INTEGER is one 64-bit count: neither multiplication nor the
     ;; sub-millisecond adjustment may discard the carry into its high DWORD.
-    (i64.store (local.get $wa) (local.get $val))
+    (call $gs64
+      (if (result i32) (local.get $arg0)
+        (then (local.get $arg0))
+        (else (call $w2g (local.get $wa))))
+      (local.get $val))
     (i32.store offset=0 (global.get $reg_base) (i32.const 1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)))  ;; stdcall, 1 arg
   )
@@ -558,10 +564,13 @@
 
   ;; 742: QueryPerformanceFrequency(lpFrequency) — 1MHz
   (func $handle_QueryPerformanceFrequency (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $wa i32)
-    (local.set $wa (call $g2w (local.get $arg0)))
-    (i32.store (local.get $wa) (i32.const 1000000))
-    (i32.store (i32.add (local.get $wa) (i32.const 4)) (i32.const 0))
+    (local $out i32)
+    (local.set $out (local.get $arg0))
+    ;; Keep NULL's existing eight-byte sentinel output, using guest stores.
+    (if (i32.eqz (local.get $out))
+      (then (local.set $out (call $w2g (call $g2w (local.get $out))))))
+    (call $gs32 (local.get $out) (i32.const 1000000))
+    (call $gs32 (i32.add (local.get $out) (i32.const 4)) (i32.const 0))
     (i32.store offset=0 (global.get $reg_base) (i32.const 1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)))  ;; stdcall, 1 arg
   )
@@ -1086,7 +1095,11 @@
     (if (local.get $result)
       (then
         ;; Store the opened key handle in *phkResult
-        (i32.store (call $g2w (local.get $arg4)) (local.get $result))
+        (call $gs32
+          (if (result i32) (i32.eq (call $g2w (local.get $arg4)) (global.get $NULL_SENTINEL))
+            (then (call $w2g (global.get $NULL_SENTINEL)))
+            (else (local.get $arg4)))
+          (local.get $result))
         (i32.store offset=0 (global.get $reg_base) (i32.const 0)))  ;; ERROR_SUCCESS
       (else
         (i32.store offset=0 (global.get $reg_base) (i32.const 2))))  ;; ERROR_FILE_NOT_FOUND
@@ -4817,6 +4830,16 @@
 
   ;; 777: CreateFileMappingA(hFile, lpAttr, flProtect, dwMaxHi, dwMaxLo, lpName) — 6 args
   (func $handle_CreateFileMappingA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (call $handle_create_file_mapping (local.get $arg0) (local.get $arg2) (local.get $arg3)
+      (local.get $arg4) (i32.const 0)))
+
+  ;; CreateFileMappingW: the same section, named in UTF-16 (HeidiSQL's
+  ;; single-instance check). The host reads the name directly; no narrowing.
+  (func $handle_CreateFileMappingW (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (call $handle_create_file_mapping (local.get $arg0) (local.get $arg2) (local.get $arg3)
+      (local.get $arg4) (i32.const 1)))
+
+  (func $handle_create_file_mapping (param $arg0 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $wide i32)
     (local $section i32)
     ;; lpName is the sixth argument, past the five in registers.
     (local.set $section (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
@@ -4824,7 +4847,7 @@
       (local.get $arg0) (local.get $arg2) (local.get $arg3) (local.get $arg4)
       (if (result i32) (local.get $section)
         (then (call $g2w (local.get $section))) (else (i32.const 0)))
-      (global.get $reg_base)))
+      (global.get $reg_base) (local.get $wide)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28)))  ;; 6 args
   )
 
@@ -4878,6 +4901,8 @@
   ;; 779: UnmapViewOfFile(lpBaseAddress) — 1 arg
   (func $handle_UnmapViewOfFile (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (i32.store offset=0 (global.get $reg_base) (call $host_fs_unmap_view (local.get $arg0)))
+    (if (i32.eqz (i32.load offset=0 (global.get $reg_base)))
+      (then (global.set $last_error (i32.const 487)))) ;; ERROR_INVALID_ADDRESS
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)))  ;; 1 arg
   )
 
@@ -5826,20 +5851,19 @@
   ;; 814: PathFindFileNameA(lpszPath) → pointer to filename component
   ;; Walks backwards from end of path string, returns pointer after last '\' or '/'
   (func $handle_PathFindFileNameA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $base i32) (local $ptr i32) (local $last i32) (local $ch i32)
-    (local.set $base (call $g2w (local.get $arg0)))
-    (local.set $ptr (local.get $base))
+    (local $ptr i32) (local $last i32) (local $ch i32)
+    ;; Keep cursors in guest space: consecutive pages may have unrelated backing.
+    (local.set $ptr (local.get $arg0))
     (local.set $last (local.get $ptr))
     (block $done (loop $scan
-      (local.set $ch (i32.load8_u (local.get $ptr)))
+      (local.set $ch (call $gl8 (local.get $ptr)))
       (br_if $done (i32.eqz (local.get $ch)))
       (if (i32.or (i32.eq (local.get $ch) (i32.const 0x5C))    ;; backslash
                   (i32.eq (local.get $ch) (i32.const 0x2F)))    ;; forward slash
         (then (local.set $last (i32.add (local.get $ptr) (i32.const 1)))))
       (local.set $ptr (i32.add (local.get $ptr) (i32.const 1)))
       (br $scan)))
-    ;; Convert WASM pointer back to guest address
-    (i32.store offset=0 (global.get $reg_base) (i32.add (i32.sub (local.get $last) (local.get $base)) (local.get $arg0)))
+    (i32.store offset=0 (global.get $reg_base) (local.get $last))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))))
 
   ;; PathFindExtensionA returns a pointer into the caller's path, or its NUL.
@@ -6021,18 +6045,34 @@
   ;; GetSystemInfo(lpSystemInfo) — fill SYSTEM_INFO struct (36 bytes)
   (func $handle_GetSystemInfo (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $wa i32)
-    (local.set $wa (call $g2w (local.get $arg0)))
-    (call $zero_memory (local.get $wa) (i32.const 36))
-    ;; wProcessorArchitecture=0 (x86), wReserved=0 → already zero
-    (i32.store offset=4  (local.get $wa) (i32.const 4096))        ;; dwPageSize
-    (i32.store offset=8  (local.get $wa) (i32.const 0x00010000))  ;; lpMinimumApplicationAddress
-    (i32.store offset=12 (local.get $wa) (i32.const 0x7FFEFFFF))  ;; lpMaximumApplicationAddress
-    (i32.store offset=16 (local.get $wa) (i32.const 1))           ;; dwActiveProcessorMask
-    (i32.store offset=20 (local.get $wa) (i32.const 1))           ;; dwNumberOfProcessors
-    (i32.store offset=24 (local.get $wa) (i32.const 586))         ;; dwProcessorType (PROCESSOR_INTEL_PENTIUM)
-    (i32.store offset=28 (local.get $wa) (i32.const 0x10000))     ;; dwAllocationGranularity = 64K
-    (i32.store16 offset=32 (local.get $wa) (i32.const 6))         ;; wProcessorLevel
-    ;; wProcessorRevision=0 → already zero
+    (if (i32.eqz (local.get $arg0))
+      (then
+        ;; Preserve the original NULL sentinel writes, including reserved bytes.
+        (local.set $wa (call $g2w (local.get $arg0)))
+        (call $zero_memory (local.get $wa) (i32.const 36))
+        ;; wProcessorArchitecture=0 (x86), wReserved=0 → already zero
+        (i32.store offset=4  (local.get $wa) (i32.const 4096))        ;; dwPageSize
+        (i32.store offset=8  (local.get $wa) (i32.const 0x00010000))  ;; lpMinimumApplicationAddress
+        (i32.store offset=12 (local.get $wa) (i32.const 0x7FFEFFFF))  ;; lpMaximumApplicationAddress
+        (i32.store offset=16 (local.get $wa) (i32.const 1))           ;; dwActiveProcessorMask
+        (i32.store offset=20 (local.get $wa) (i32.const 1))           ;; dwNumberOfProcessors
+        (i32.store offset=24 (local.get $wa) (i32.const 586))         ;; dwProcessorType (PROCESSOR_INTEL_PENTIUM)
+        (i32.store offset=28 (local.get $wa) (i32.const 0x10000))     ;; dwAllocationGranularity = 64K
+        (i32.store16 offset=32 (local.get $wa) (i32.const 6))         ;; wProcessorLevel
+        ;; wProcessorRevision=0 → already zero
+      )
+      (else
+        ;; Guest fields can cross pages with nonadjacent physical backing.
+        (call $gs32 (local.get $arg0) (i32.const 0))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 4)) (i32.const 4096))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 8)) (i32.const 0x00010000))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 12)) (i32.const 0x7FFEFFFF))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 16)) (i32.const 1))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 20)) (i32.const 1))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 24)) (i32.const 586))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 28)) (i32.const 0x10000))
+        (call $gs32 (i32.add (local.get $arg0) (i32.const 32)) (i32.const 6))
+      ))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))))
 
   ;; GetNativeSystemInfo returns the installed OS's architecture. Our native
@@ -6068,33 +6108,30 @@
   ;; insufficient-buffer failure. A/W differ only in the destination width.
   (func $get_user_name (param $buf_g i32) (param $size_g i32)
         (param $wide i32) (result i32)
-    (local $buf_wa i32) (local $size_wa i32)
     (if (i32.eqz (local.get $size_g))
       (then
         (global.set $last_error (i32.const 87)) ;; ERROR_INVALID_PARAMETER
         (return (i32.const 0))))
-    (local.set $size_wa (call $g2w (local.get $size_g)))
     (if (i32.or (i32.eqz (local.get $buf_g))
-                (i32.lt_u (i32.load (local.get $size_wa)) (i32.const 5)))
+                (i32.lt_u (call $gl32 (local.get $size_g)) (i32.const 5)))
       (then
-        (i32.store (local.get $size_wa) (i32.const 5))
+        (call $gs32 (local.get $size_g) (i32.const 5))
         (global.set $last_error (i32.const 122)) ;; ERROR_INSUFFICIENT_BUFFER
         (return (i32.const 0))))
-    (local.set $buf_wa (call $g2w (local.get $buf_g)))
     (if (local.get $wide)
       (then
-        (i32.store16 offset=0 (local.get $buf_wa) (i32.const 117)) ;; 'u'
-        (i32.store16 offset=2 (local.get $buf_wa) (i32.const 115)) ;; 's'
-        (i32.store16 offset=4 (local.get $buf_wa) (i32.const 101)) ;; 'e'
-        (i32.store16 offset=6 (local.get $buf_wa) (i32.const 114)) ;; 'r'
-        (i32.store16 offset=8 (local.get $buf_wa) (i32.const 0)))
+        (call $gs16 (local.get $buf_g) (i32.const 117)) ;; 'u'
+        (call $gs16 (i32.add (local.get $buf_g) (i32.const 2)) (i32.const 115)) ;; 's'
+        (call $gs16 (i32.add (local.get $buf_g) (i32.const 4)) (i32.const 101)) ;; 'e'
+        (call $gs16 (i32.add (local.get $buf_g) (i32.const 6)) (i32.const 114)) ;; 'r'
+        (call $gs16 (i32.add (local.get $buf_g) (i32.const 8)) (i32.const 0)))
       (else
-        (i32.store8 offset=0 (local.get $buf_wa) (i32.const 117)) ;; 'u'
-        (i32.store8 offset=1 (local.get $buf_wa) (i32.const 115)) ;; 's'
-        (i32.store8 offset=2 (local.get $buf_wa) (i32.const 101)) ;; 'e'
-        (i32.store8 offset=3 (local.get $buf_wa) (i32.const 114)) ;; 'r'
-        (i32.store8 offset=4 (local.get $buf_wa) (i32.const 0))))
-    (i32.store (local.get $size_wa) (i32.const 5))
+        (call $gs8 (local.get $buf_g) (i32.const 117)) ;; 'u'
+        (call $gs8 (i32.add (local.get $buf_g) (i32.const 1)) (i32.const 115)) ;; 's'
+        (call $gs8 (i32.add (local.get $buf_g) (i32.const 2)) (i32.const 101)) ;; 'e'
+        (call $gs8 (i32.add (local.get $buf_g) (i32.const 3)) (i32.const 114)) ;; 'r'
+        (call $gs8 (i32.add (local.get $buf_g) (i32.const 4)) (i32.const 0))))
+    (call $gs32 (local.get $size_g) (i32.const 5))
     (global.set $last_error (i32.const 0))
     (i32.const 1))
 
@@ -6132,31 +6169,29 @@
 
   (func $get_computer_name (param $buf_g i32) (param $size_g i32)
         (param $wide i32) (result i32)
-    (local $buf_wa i32) (local $size_wa i32) (local $own i32) (local $len i32) (local $i i32)
+    (local $own i32) (local $len i32) (local $i i32)
     (if (i32.eqz (local.get $size_g))
       (then
         (global.set $last_error (i32.const 87)) ;; ERROR_INVALID_PARAMETER
         (return (i32.const 0))))
     (local.set $own (call $computer_name_wa))
     (local.set $len (call $strlen (local.get $own)))
-    (local.set $size_wa (call $g2w (local.get $size_g)))
     (if (i32.or (i32.eqz (local.get $buf_g))
-                (i32.le_u (i32.load (local.get $size_wa)) (local.get $len)))
+                (i32.le_u (call $gl32 (local.get $size_g)) (local.get $len)))
       (then
-        (i32.store (local.get $size_wa) (i32.add (local.get $len) (i32.const 1)))
+        (call $gs32 (local.get $size_g) (i32.add (local.get $len) (i32.const 1)))
         (global.set $last_error (i32.const 111)) ;; ERROR_BUFFER_OVERFLOW
         (return (i32.const 0))))
-    (local.set $buf_wa (call $g2w (local.get $buf_g)))
     (block $done (loop $copy
       (if (local.get $wide)
-        (then (i32.store16 (i32.add (local.get $buf_wa) (i32.shl (local.get $i) (i32.const 1)))
+        (then (call $gs16 (i32.add (local.get $buf_g) (i32.shl (local.get $i) (i32.const 1)))
                 (i32.load8_u (i32.add (local.get $own) (local.get $i)))))
-        (else (i32.store8 (i32.add (local.get $buf_wa) (local.get $i))
+        (else (call $gs8 (i32.add (local.get $buf_g) (local.get $i))
                 (i32.load8_u (i32.add (local.get $own) (local.get $i))))))
       (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $copy)))
-    (i32.store (local.get $size_wa) (local.get $len))
+    (call $gs32 (local.get $size_g) (local.get $len))
     (global.set $last_error (i32.const 0))
     (i32.const 1))
 
@@ -7068,6 +7103,12 @@
   ;; a plausibly formatted but wrong number.
   (func $handle_GetNumberFormatA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $cch i32) (local $required i32) (local $value_wa i32)
+    (local $digits i32) (local $zero i32) (local $group i32)
+    (local $decimal i32) (local $thousand i32) (local $dl i32) (local $tl i32)
+    (local $buf i32) (local $w i32) (local $n i32) (local $ints i32)
+    (local $dot i32) (local $i i32) (local $j i32) (local $ch i32)
+    (local $start i32) (local $end i32) (local $out i32) (local $remaining i32)
+    (local $err i32)
     (local.set $cch (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (if (i32.eqz (local.get $arg2))
@@ -7077,7 +7118,122 @@
         (return)))
     (if (local.get $arg3)
       (then
-        (global.set $last_error (i32.const 120)) ;; ERROR_CALL_NOT_IMPLEMENTED
+        ;; Explicit positive invariant decimal strings. Bound temporary storage
+        ;; and reject unsupported forms BEFORE touching the caller's output.
+        ;; Grouping 0..9 repeats; 32 uses a final group of 3 then groups of 2.
+        (local.set $err (i32.const 120))
+        (block $explicit_done
+          (br_if $explicit_done (i32.ne (local.get $arg1) (i32.const 0)))
+          (local.set $digits (call $gl32 (local.get $arg3)))
+          (local.set $zero (call $gl32 (i32.add (local.get $arg3) (i32.const 4))))
+          (local.set $group (call $gl32 (i32.add (local.get $arg3) (i32.const 8))))
+          (local.set $decimal (call $gl32 (i32.add (local.get $arg3) (i32.const 12))))
+          (local.set $thousand (call $gl32 (i32.add (local.get $arg3) (i32.const 16))))
+          (br_if $explicit_done (i32.gt_u (local.get $digits) (i32.const 9)))
+          (br_if $explicit_done (i32.gt_u (local.get $zero) (i32.const 1)))
+          (br_if $explicit_done (i32.and (i32.gt_u (local.get $group) (i32.const 9)) (i32.ne (local.get $group) (i32.const 32))))
+          (br_if $explicit_done (i32.gt_u (call $gl32 (i32.add (local.get $arg3) (i32.const 20))) (i32.const 4)))
+          (br_if $explicit_done (i32.or (i32.eqz (local.get $decimal)) (i32.eqz (local.get $thousand))))
+          (block $decimal_end (loop $decimal_scan
+            (br_if $decimal_end (i32.eqz (call $gl8 (i32.add (local.get $decimal) (local.get $dl)))))
+            (br_if $explicit_done (i32.ge_u (local.get $dl) (i32.const 16)))
+            (local.set $dl (i32.add (local.get $dl) (i32.const 1))) (br $decimal_scan)))
+          (block $thousand_end (loop $thousand_scan
+            (br_if $thousand_end (i32.eqz (call $gl8 (i32.add (local.get $thousand) (local.get $tl)))))
+            (br_if $explicit_done (i32.ge_u (local.get $tl) (i32.const 16)))
+            (local.set $tl (i32.add (local.get $tl) (i32.const 1))) (br $thousand_scan)))
+          (local.set $buf (call $heap_alloc (i32.const 4112)))
+          (if (i32.eqz (local.get $buf)) (then (local.set $err (i32.const 14)) (br $explicit_done)))
+          (local.set $w (call $g2w (local.get $buf)))
+          ;; Reserved leading zero absorbs a rounding carry without moving data.
+          (i32.store8 (local.get $w) (i32.const 48))
+          (local.set $n (i32.const 1))
+          (block $parsed (loop $parse
+            (br_if $explicit_done (i32.ge_u (local.get $i) (i32.const 4096)))
+            (local.set $ch (call $gl8 (i32.add (local.get $arg2) (local.get $i))))
+            (br_if $parsed (i32.eqz (local.get $ch)))
+            (if (i32.eq (local.get $ch) (i32.const 46))
+              (then
+                (br_if $explicit_done (local.get $dot))
+                (local.set $dot (i32.const 1))
+                (local.set $ints (local.get $n)))
+              (else
+                (br_if $explicit_done (i32.or (i32.lt_u (local.get $ch) (i32.const 48)) (i32.gt_u (local.get $ch) (i32.const 57))))
+                (i32.store8 (i32.add (local.get $w) (local.get $n)) (local.get $ch))
+                (local.set $n (i32.add (local.get $n) (i32.const 1)))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $parse)))
+          (br_if $explicit_done (i32.eq (local.get $n) (i32.const 1)))
+          (if (i32.eqz (local.get $dot)) (then (local.set $ints (local.get $n))))
+          (local.set $end (i32.add (local.get $ints) (local.get $digits)))
+          ;; Fill missing fractional digits, or round half upwards in decimal.
+          (if (i32.gt_u (local.get $n) (local.get $end))
+            (then
+              (if (i32.ge_u (i32.load8_u (i32.add (local.get $w) (local.get $end))) (i32.const 53))
+                (then
+                  (local.set $j (local.get $end))
+                  (block $rounded (loop $carry
+                    (local.set $j (i32.sub (local.get $j) (i32.const 1)))
+                    (local.set $ch (i32.load8_u (i32.add (local.get $w) (local.get $j))))
+                    (if (i32.ne (local.get $ch) (i32.const 57))
+                      (then (i32.store8 (i32.add (local.get $w) (local.get $j)) (i32.add (local.get $ch) (i32.const 1))) (br $rounded)))
+                    (i32.store8 (i32.add (local.get $w) (local.get $j)) (i32.const 48)) (br $carry))))))
+            (else (block $padded (loop $pad
+              (br_if $padded (i32.ge_u (local.get $n) (local.get $end)))
+              (i32.store8 (i32.add (local.get $w) (local.get $n)) (i32.const 48))
+              (local.set $n (i32.add (local.get $n) (i32.const 1))) (br $pad)))))
+          ;; Strip excess integer zeros, retaining one unless LeadingZero=0.
+          (block $trimmed (loop $trim
+            (br_if $trimmed (i32.ge_u (i32.add (local.get $start) (i32.const 1)) (local.get $ints)))
+            (br_if $trimmed (i32.ne (i32.load8_u (i32.add (local.get $w) (local.get $start))) (i32.const 48)))
+            (local.set $start (i32.add (local.get $start) (i32.const 1))) (br $trim)))
+          (if (i32.and (i32.eqz (local.get $zero)) (i32.ne (local.get $digits) (i32.const 0)))
+            (then (if (i32.eq (i32.load8_u (i32.add (local.get $w) (local.get $start))) (i32.const 48))
+              (then (local.set $start (local.get $ints))))))
+          ;; Two identical passes: count first, then emit only after capacity
+          ;; validation. gs8 is the authority for linear and HEAP_SHARED output.
+          (local.set $err (i32.const 0))
+          (loop $pass
+            (local.set $out (i32.const 0))
+            (local.set $i (local.get $start))
+            (block $emitted (loop $emit
+              (br_if $emitted (i32.ge_u (local.get $i) (local.get $end)))
+              (if (i32.and (i32.eq (local.get $i) (local.get $ints)) (i32.ne (local.get $digits) (i32.const 0)))
+                (then
+                  (local.set $j (i32.const 0))
+                  (block $decimal_copied (loop $copy_decimal
+                    (br_if $decimal_copied (i32.ge_u (local.get $j) (local.get $dl)))
+                    (if (local.get $required) (then (call $gs8 (i32.add (local.get $arg4) (local.get $out)) (call $gl8 (i32.add (local.get $decimal) (local.get $j))))))
+                    (local.set $out (i32.add (local.get $out) (i32.const 1)))
+                    (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $copy_decimal)))))
+              (if (local.get $required) (then (call $gs8 (i32.add (local.get $arg4) (local.get $out)) (i32.load8_u (i32.add (local.get $w) (local.get $i))))))
+              (local.set $out (i32.add (local.get $out) (i32.const 1)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (if (i32.and (i32.lt_u (local.get $i) (local.get $ints)) (i32.ne (local.get $group) (i32.const 0)))
+                (then
+                  (local.set $remaining (i32.sub (local.get $ints) (local.get $i)))
+                  (if (if (result i32) (i32.eq (local.get $group) (i32.const 32))
+                        (then (i32.and (i32.ge_u (local.get $remaining) (i32.const 3)) (i32.eqz (i32.rem_u (i32.sub (local.get $remaining) (i32.const 3)) (i32.const 2)))))
+                        (else (i32.eqz (i32.rem_u (local.get $remaining) (local.get $group)))))
+                    (then
+                      (local.set $j (i32.const 0))
+                      (block $thousand_copied (loop $copy_thousand
+                        (br_if $thousand_copied (i32.ge_u (local.get $j) (local.get $tl)))
+                        (if (local.get $required) (then (call $gs8 (i32.add (local.get $arg4) (local.get $out)) (call $gl8 (i32.add (local.get $thousand) (local.get $j))))))
+                        (local.set $out (i32.add (local.get $out) (i32.const 1)))
+                        (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $copy_thousand)))))))
+              (br $emit)))
+            (if (local.get $required)
+              (then (call $gs8 (i32.add (local.get $arg4) (local.get $out)) (i32.const 0)) (br $explicit_done)))
+            (local.set $required (i32.add (local.get $out) (i32.const 1)))
+            (br_if $explicit_done (i32.eqz (local.get $cch)))
+            (if (i32.or (i32.lt_s (local.get $cch) (i32.const 0))
+                  (i32.or (i32.eqz (local.get $arg4)) (i32.lt_u (local.get $cch) (local.get $required))))
+              (then (local.set $err (i32.const 122)) (br $explicit_done)))
+            (br $pass)))
+        (if (local.get $buf) (then (call $heap_free (local.get $buf))))
+        (if (local.get $err)
+          (then (global.set $last_error (local.get $err)))
+          (else (i32.store offset=0 (global.get $reg_base) (local.get $required))))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28)))
         (return)))
     (local.set $value_wa (call $g2w (local.get $arg2)))

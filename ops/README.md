@@ -303,6 +303,29 @@ one line; existing board bytes are preserved. No automatic sends, task edits, or
 process signals occur. On an uncertain network result, inspect Activity before
 retrying to avoid posting twice.
 
+## Storage tiers
+
+Boat snapshots read `.boatignore`, never `.gitignore`. On 2026-12-01 a stray
+`.oneignore` silently kept `scratch/` and every `*.png` out of every snapshot, and a
+billing stop lost them. Each path belongs to exactly one tier:
+
+| Tier | What | Survives |
+|---|---|---|
+| **Git** (pushed) | source, tests, docs, `ops/`, tracked screenshots, reviewed run evidence committed with its `result.json` | anything, on any machine |
+| **Boat snapshot** (not git) | `scratch/` (runs until pruned, `usage-watch`, `telegram` state, `telegram-token.txt`, `work-watchdog`), `messageboard.txt`, `.env`, live `ops/terminals.json`, `~/.codex` (sessions, sqlite), `~/.config/wine-ops` | a stop and resume of this box; not a lost box |
+| **Discardable** (in `.boatignore`) | `build/`, `test/binaries/` (fetch a game on demand), `test/output/`, `*-opcodes.log`, `apps/*.log`, `.cache/` | nothing; rebuilt or re-fetched |
+
+Automatic cleanup (work watchdog, daily): `ops/prune-runs.js` drops heavy
+unreferenced files from `scratch/runs` (runs younger than 3 days are kept), and
+idle Codex rollouts are gzipped. Boat itself never saves `/tmp`, `/var/tmp`,
+`~/.cache` or running processes. Before adding a new ignore line, ask whether a
+billing stop that loses it would cost anything: if so it does not belong there.
+Check what a snapshot actually holds with `GET /snapshots/{id}/tree`
+(`node scratch/boat-snapshot-tree.js ID OUT [PREFIX...]` on the laptop).
+Incremental snapshots pick up files by **mtime**: after removing an ignore line,
+`touch -m` the newly included files, or they stay out of every snapshot until
+they next change (an atime/ctime-only touch is not enough).
+
 ## Runs: one folder per execution
 
 Create a folder such as `scratch/runs/R-0085/` with a `result.json` and its
@@ -769,7 +792,120 @@ State and append-only events are plain JSON/JSONL in `scratch/work-watchdog/`;
 `ops/hosting/wine-work-watchdog.service` on the box. It survives disconnects and
 reboots independently of Telegram, which remains responsible for message delivery.
 
+#### Old Codex sessions are gzipped (search with zgrep)
+
+Codex session transcripts (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`) grow
+about 85 MB per worker-hour and are the box's main disk sink. Every 10 minutes the
+work watchdog gzips each rollout that has been untouched for 2 hours and that no
+process has open: `rollout-X.jsonl` becomes `rollout-X.jsonl.gz` with the same
+mtime and identical content. Live sessions are never touched. Tune or disable it
+with `rolloutGzip` in `ops/work-watchdog.json` (`enabled`, `idleMs`, `everyMs`,
+`dir`); the last pass is recorded as `rolloutGzip` in
+`scratch/work-watchdog/state.json`.
+
+Searching old sessions — use the z-tools, which read `.gz` and plain files alike:
+
+```sh
+zgrep -l 'needle' ~/.codex/sessions/2026/11/*/rollout-*.jsonl*      # which sessions mention it
+zgrep -h 'needle' ~/.codex/sessions/2026/11/30/rollout-*01a22a97*   # matching lines
+zcat -f ~/.codex/sessions/2026/11/30/rollout-X.jsonl.gz | jq -c 'select(.type=="event_msg")' | head
+find ~/.codex/sessions -name 'rollout-*01a22a97*'                   # locate by thread id
+```
+
+Node scripts: `zlib.gunzipSync(fs.readFileSync(p))` for `.gz`, or stream through
+`zlib.createGunzip()`; handle both extensions. To **resume** a gzipped thread,
+first `gunzip ~/.codex/sessions/.../rollout-X.jsonl.gz` (restores the original
+file in place), then `codex resume <thread-id>`. Bulk gzips done by hand are
+listed in `scratch/boat-cleanup-20261130/rollouts-gzip-*.txt`.
+
+#### scratch/runs is pruned daily (keep the last day + useful artifacts)
+
+`scratch/runs` grows about 1 GB a day. Once a day the work watchdog runs
+`ops/prune-runs.js scratch/runs` in the background with the owner's policy
+(2026-12-01): everything from the **last day** stays. In older runs it keeps
+`result.json`, the screenshots it names in `screenshot` / `gameplayScreenshots`,
+the run's newest image, `.sav` saves, `.wasm` / `.iso`, small text notes,
+git-tracked files, and any file read again in the last 3 days (`relatime`
+atime). The rest of the frame lists (`screenshots`), unread `.gz` / `.br`
+bundles, logs and receipts are deleted. So **a frame you need later belongs in
+`screenshot` or `gameplayScreenshots`**, or in a git commit.
+
+Dry run by hand: `node ops/prune-runs.js scratch/runs <args>` (no `--apply`);
+the args are `RUN_PRUNE_ARGS` in `ops/work-watchdog.js`. Tune or disable with
+`runPrune` in `ops/work-watchdog.json` (`enabled`, `everyMs`, `args`,
+`timeoutMs`); the last pass is recorded as `runPrune` in
+`scratch/work-watchdog/state.json`.
+
 ### Game release readiness
+
+#### Maintained quiet performance job
+
+`ops/work-watchdog.js` calls `tools/perf-gate-job.cjs tick` on its ordinary
+cycle, independently of dashboard task assignment. A main/source/module/recipe
+change or new UTC day queues the entire `scratch/perf-suite/` inventory,
+including preparation/missing recipes as explicit qualification gaps. Queue
+state lives in `scratch/perf-gate/`: atomic jobs, attempts, partial observations,
+the latest pointer and a separate performance readiness document. Concurrent
+ticks serialize with a kernel `flock`; a process exit releases the lock.
+`performanceGate.enabled:false` in watchdog configuration disables enqueueing.
+No local emulator activity count can authorize timing: this job never executes
+an engine or allocates a box. Its destination is the existing quietrunner.
+
+Commands (all from this checkout):
+
+```sh
+node tools/perf-gate-job.cjs tick
+node tools/perf-gate-job.cjs build
+node tools/perf-gate-job.cjs prepare --id=JOB_SHA256 --submission=pair.json
+node tools/perf-gate-job.cjs observe --id=JOB_SHA256 --batch=/absolute/native-batch
+node tools/perf-gate-job.cjs consume --id=JOB_SHA256 --submission=pair.json
+```
+
+`build` runs `flock /tmp/wine-build.lock bash tools/build.sh`, retains its log,
+and attests the actual output module only when source identity stays stable.
+A dirty build can be recorded but cannot pass qualification. An existing wasm
+file alone is insufficient build provenance. `pair.json` names
+`baselineSuite`, `candidateSuite`, `baselineBatch`, `candidateBatch` (paths).
+`prepare` needs the two suites, verifies all original artifacts through
+`perf-suite.js`/`bench-box.js plan`, and durably queues pinned native manifests.
+It does not start another worker or allocate a box. The existing quietrunner
+services that inbox using native bench tooling and the global two-box limit,
+three-hour watchdog, fetch-before-STOP and verified archive protocol.
+Both comparison sides must have the same verified host/engine/version/tier;
+separate boxes are not interchangeable controls. At least five odd repetitions
+per app and engine are required. `consume` accepts retained native outputs;
+every sample is rederived from raw WARP/full-hash/counts, wait4 CPU, independent
+`/proc` custody, executable identity and verified stopped/archived receipts.
+It selects the actual middle CPU observation for each engine. Summary numbers
+alone cannot pass. Failed attempts retain their prior observations and retry
+without losing partial results. A superseded job cannot update current gates.
+
+**Qualification gap:** the current comparator requires identical original
+input, snapshot and WARP bytes and the same fixed-work window. Snapshot META
+also binds the exact module. Different module builds have no supported
+cross-build snapshot/WARP transformation with exact semantic proof in this
+workflow. They remain `pending-qualification`; no wasm hot swap, historical
+module relabel, guest-only hash, invented full hash or different-window A/B is
+accepted. The narrow supported comparison is independently captured revisions
+whose actual modules and original fixed work are byte-identical. Captures must
+name their exact commits, have no source patch, and match the requested current
+recipe and attested module (or its reproduced supported snapshot twin).
+`observe` independently validates historical batches and retains their medians
+in the job without turning them into a current comparison or passing gate.
+There is deliberately no automatic native allocation while qualification is
+missing. Preparation entries block complete-suite qualification.
+
+`ops/performance-readiness.cjs`, applied at the server snapshot boundary,
+overlays only the performance gate/data and derived release status. It never
+rewrites `ops/release-readiness.json` or any other review gate. Missing,
+incomplete, synthetic, stale, dirty, recipe/window/engine drift cannot pass.
+Readiness becomes stale on an identity change or after 36 hours without a new
+qualified daily result. A complete independently verified >3% regression adds
+an append-only board line with the full commit range. Its deterministic token
+in the board prevents duplicate alerts even after a crash before checkpoint.
+Synthetic controls never post to the real board or become measured evidence.
+After installing this code, restart the scoped watchdog/dashboard services to
+load their hooks; no emulator/game service restart is required.
 
 EXE corpus has independent release filters: **Unreleased games**, **Ready for
 release**, and **Unreleased · gameplay reviewed**. The last includes games with

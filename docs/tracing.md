@@ -2,6 +2,168 @@
 
 Ad-hoc `console.log` / `DBG_*` env vars rot. Use the built-in flags first; extend them when they fall short.
 
+GuestRPC's existing typed-timing diagnostic can be armed before constructing
+the broker and Worker links with `GuestRpc.configureTiming({enabled:true,
+capacity:256})` (capacity 1..4096). `WorkerLink.timingSnapshot()` returns its
+host/Worker rings and a `publications` snapshot of the broker's shared-clock
+ring; `broker.clockTimingSnapshot()` also works without a slot-0 Worker.
+Configuration is captured at construction, not a live disarm/rearm command.
+Each ring uses the existing 16-byte header plus 64 bytes per entry. Disabled
+operation allocates no diagnostic buffers and reads no diagnostic timestamps.
+
+`clock-publish` copies the signed i32 value from each existing `publish` clock
+store and successful `serveClockAdvance` store. Input-only publication adds
+no clock record. `clock-read` copies the value already loaded by the production
+Worker `get_ticks` import. Records retain `atMs`, `sliceSeq`, `tickMs`, `slot`,
+`endpointIdentity`, and `source` (`publish`, `explicit-advance`, `get_ticks`).
+Ordinary publication describes shared block 0 with a null endpoint; an explicit
+advance describes the request slot and receiving link endpoint when supplied.
+No diagnostic refresh, extra tick read, guest write, message or wait is added.
+
+Reads attempt recording only for the first `capacity` calls per Worker
+endpoint lifetime, including failed recording attempts. Later reads take no
+timestamp and cannot evict other records. `clockReads` reports the limit,
+observed/attempted/suppressed counts and saturation at 2147483646 observed
+reads (then observed/suppressed are lower bounds). This is an initial bounded
+sample, not periodic coverage or an arm at a selected route boundary. Existing
+wait/service/slice records can overwrite these reads; publication stores use a
+separate single-writer ring with the same capacity and overwrite policy.
+`dropped`, `errors` and `unavailable` still describe ring loss. A concurrent
+snapshot is not a coherent cut across rings or counters. Final endpoint
+snapshots require the existing Worker retirement/join; no new stop handshake
+is introduced. GuestThreadHost stop fences broker recording before teardown;
+its retained ring reports `retired:true`. Fresh owners allocate fresh rings.
+
+Every clock record says `publicationCorrelation:'uncorrelated'`. Timestamps
+are taken after the existing store/load, not atomically with it. Repeated
+values, proximity, equal slots or an explicit advance reply never identify
+which publication a read consumed. This does not observe cooperative direct
+clock readers or the Node CPU-service override, certify browser publication
+age, or claim Heroes III scheduling, audio or FPS behavior. See the
+[implementation controls](re-notes/worker-clock-publication-bounded-diagnostics-20261203.md).
+
+ValueProbe site addresses (`ADDR@EXPR`) are unsigned hexadecimal in
+`0..ffffffff`, with optional `0x`/`0X`, case-insensitive digits, leading zeroes
+and surrounding whitespace. Bare `40` means hex `0x40`. Empty addresses,
+signs, fractions, trailing characters and values above `ffffffff` are rejected
+before any probe slots change, including in a multi-spec rearm. Zero remains
+accepted as a parked count address; it does not dispatch a guest block.
+Address validation happens when `arm()` runs (at `--value-probe-from` in the
+CLI), not during early CLI option preflight.
+
+ValueProbe integer loads accept `[SELECTOR:OFFSET]` (u32),
+`w[SELECTOR:OFFSET]` (u16), and `b[SELECTOR:OFFSET]` (u8). Each side accepts
+the existing nested expressions and left-to-right operators. For split DX:AX,
+`[edx&0xffff:eax&0xffff+0x2d]` reads a DWORD field at returned P+2d.
+Selector expressions must produce a nonnull 16-bit selector; the live table
+index is selector>>3, including dynamic aliases. Offset arithmetic is checked
+before truncation: offset and entire scalar must fit 64KB and the exported
+segment **byte size**. Base addition cannot wrap. Every byte is translated
+through the existing read-only JS translator, including discontinuous mappings;
+missing exports, unmapped/sentinel/out-of-buffer reads and arithmetic involving
+unknowns produce `?`. Flat syntax remains available. Segmented f64 is unsupported.
+These are synchronous main-instance `log_eip` observations, retained as unordered
+histograms; they supply no absence evidence, callback pairing, immutable call
+token, cross-instance correlation or gameplay claim. See the
+[Win16 return-probe example](re-notes/win16-selector-aware-value-probe-20261203.md).
+
+`--value-probe-records=N` opts into the first N **ordered synchronous main-instance**
+ValueProbe tuples (strict decimal integer 1..256, supplied once; invalid/missing
+values fail before child/bootstrap/build/guest work). It also installs the bare
+`valueProbe` hook if no spec is given. Ordinary exit prints one
+`[value-probe-records]` JSON snapshot; `valueProbe.report()` / `.write(file)` add
+the same `recording` member. Without this option, output and histogram report
+shape are unchanged. Histograms continue for all hits, including suppressed ones.
+
+Each tuple copies `sequence` (1-based across all probes), `generation`,
+`probe` (0-based within that arm), count `slot`, configured `addr`, observed
+`eip`, full `spec`, and expression `values` in spec order. Values are scalar
+`{status:'ok',value:number}`; `NaN` (including unreadable evaluation) becomes
+`{status:'unreadable',value:null}`, and f64 infinities use `status:'non-finite'`
+with a string value. No extra guest-memory reads are made for recording.
+Returned snapshots are independent copies and contain no guest views/exports.
+In ordered mode only, a spec is limited to 4096 characters, 32 expressions,
+and 512 characters per expression; excess is rejected, never truncated.
+Legacy expression grammar, including selector-aware loads, is preserved.
+
+The one CLI observer retains at most N tuples **total for the process**, across
+all probes and every reset/disarm/rearm. Recording begins at its first observed
+armed callback, not at a particular batch; normal `--value-probe-from` controls
+initial spec arming. `observed` includes later callbacks; `suppressed` is
+`observed - records.length`. `arm()` and `reset()` advance the generation;
+`reset()` clears the current histograms, and rearm replaces probes, but neither
+clears recordings/counters nor replenishes the cap. `disarm()` retires
+observation before disabling slots and retains the probes for reporting; it
+does not advance the generation. Repeated disarm is a no-op. While disarmed,
+reserved slot tags are consumed without register, selector or memory reads,
+histogram changes, or recording budget consumption. `reset()` while disarmed
+clears histograms and advances generation without reactivating observation.
+Invalid rearm leaves the prior active/disarmed state and reports intact.
+Retained tuples keep their original generation/spec even when a slot is reused.
+The numeric tag carries only a slot, so a tag delivered after a valid rearm is
+attributed to that slot's current probe: old and new deliveries cannot be
+distinguished without additional provenance. Generation labels do not solve
+that ambiguity. Use `valueProbe.recording()` for an
+independent snapshot; file reports remain ordinary explicit writes, not streams.
+
+The CLI retains one observer and its `log_eip` forwarding closure, exposes it
+as `globalThis.valueProbe`, and writes snapshots at ordinary exit. It does not
+automatically disarm or detach the closure at exit. The main WAT count loop
+calls the host synchronously when the slot address matches and its probe mask
+bit is set; disarm clears that mask and parks the slot. Finite authored Node
+controls in `test/test-value-probe-disarm-lifetime.cjs` manually deliver tags
+through the exported API and actual CLI closure to verify retirement. These
+establish a public API lifetime defect and its correction, not naturally late
+production delivery or original guest execution coverage. Returned report
+objects were already independent copies; the defect changed subsequent
+reports from the retained observer.
+
+These are block-entry observations from the actual synchronous main `onTag`,
+with no immutable call-pairing token, cooperative/Worker/child coverage, absence
+proof or selected-object lifetime inference. Ordered entries alone do **not**
+prove that an interior store occurred (including an unchanged-value store).
+Suppression and abnormal exit before summary limit evidence further. No guest
+write/call or game execution is introduced. See the
+[implementation and controls](re-notes/value-probe-bounded-ordered-records-20261203.md).
+
+For synchronous copied entry arguments in the CLI cooperative runner, use
+`--trace-eip-range=LO-HI --trace-eip-detail --trace-eip-entry`
+and optionally `--trace-eip-entry-action=0xea8`. Use `LO=HI` for an exact
+resolved callable block entry; a single address leaves the upper bound open.
+This observes emulated guest calls for emulator compatibility diagnostics.
+It does not capture real-user input or invoke guest calls.
+
+The normal exit summary emits one `[eip-entry]` JSON object with at most four
+records **total**, across `main` and `coop:N`, plus `suppressed` for subsequent
+in-window callbacks. Each record copies EIP, ECX, ESP, the pointer at ESP+4,
+and at most 256 UTF-16 code units during that instance's `log_eip` import.
+`status` is `nul`, `truncated` (no NUL in those 256 units), or `read-error`;
+partial text/units and the error remain available. Optional action reads one
+DWORD at ECX+offset (offset 0..0xffff), with its own value/error. Each byte
+uses the instance's `guest_to_wasm`, rejecting null guest addresses, wrapping
+ranges, the unmapped sentinel and out-of-buffer translations. This validates
+mapped translation, not Win32 page protections or allocation/object identity.
+No broad memory dump is added. Copied-entry mode replaces the ordinary EIP
+lines for that run; `--trace-eip-stream` does not stream these records.
+
+`--trace-eip-from=B` arms main and existing/future cooperative instances at B;
+module-relative unresolved bounds stay disabled until LoadLibrary resolution.
+Rearms and `--trace-to=B` disarming propagate through
+`ThreadManager.setWasmGlobalAll`, and normal loop exit disarms all instances.
+The usual trace window also gates copies. The four-record cap is process-wide
+and does not reset on rearm. Existing EIP detail output is unchanged unless
+`--trace-eip-entry` is supplied. Real Workers (`--threads`), child processes,
+interior instructions, abnormal exits before the summary, and gameplay
+coverage are unqualified. Missing samples cannot establish zero execution,
+guest readiness, or an action's gameplay effect.
+
+`node test/test-eip-entry-observer.js` exercises the actual CLI callback and
+arm/rearm wiring with distinct instance banks, transient entries and same-batch
+text mutation, negative controls and inherited arm/disarm. Its optional
+`--real-wasm` control uses the built module and a tiny authored x86 CALL/RET
+fixture; run it under normal emulator slot locking and finite native
+supervision. It covers ordinary/interleaved cold/warm emission, not a game route.
+
 For the main CLI host, `--trace-api` records the return at `log_api_exit`,
 reading EAX before the caller resumes. When an entry has no `ret` metadata
 (including an unknown API name), the line is `=> 0x887600ff (raw EAX; ApiName)`.
@@ -57,6 +219,7 @@ WAT functions with synthetic continuation helpers, without running a guest.
 | `--api-thread-census` | At exit, which **guest thread** issued which graphics calls (`lib/api-thread-census.js`). Per thread: call counts by family (d3d9, d3d8, ddraw/D3DIM, glide, gl incl. wgl*/SwapBuffers, sync, other) and the top non-`other` names. Then: consecutive graphics calls on different threads; frames (delimited by `*_Present`/`*_Flip`/`SwapBuffers`/`grBufferSwap`) holding graphics calls from more than one thread, and calls/frame per thread; COM objects (keyed by `this`) touched by more than one thread, with each thread's methods, which separates "a loader thread fills a texture the main thread binds" from "two threads drive one device"; and Lock spans — unlocked by a thread other than the locker, or another thread made any API call while the lock was open. Covers the main instance and every cooperative guest-thread instance (not `--threads` Workers). Interleaving is only as fine as the scheduler: cooperative threads switch between batches, so a Lock/Unlock pair inside one batch cannot see another thread. Honours `--trace-from`/`--trace-to`; forces the API log on, so expect `--trace-api-counts`-like overhead. Used for the GPU stream v2 threading survey (`scratch/runs/20261114-gpu-thread-survey/`). |
 | `--rpc-census` | With `--threads`: per-thread histogram of the host imports each guest thread went out to the main thread for. **This is the throughput question in worker mode** — a blocking import costs that thread a `postMessage` plus an `Atomics.wait`, so it stops until the main thread takes a turn — and `--host-census` cannot answer it, because it wraps the main thread's table and never sees a worker's calls. It is what found Winamp's decode thread spending 9,909 round trips on `math_pow` and 10,378 on the API-name `log`. |
 | `--host-census[=N]` | Counts every host import and prints a top-12 histogram (plus the top single-int argument values, so `log_i32(0xca00f10f)=9599404` names the exact marker) straight to stdout every N calls, default 1M. **Reach for this first when a run hangs or the harness dies with a JavaScript OOM.** Everything else we log is buffered and drained only *between* batches, so a batch that never returns prints nothing at all no matter how much it is doing — this is the one flag that can see inside one. It wraps the final import table, after `run.js` overrides `lib/host-imports.js`'s versions with its own logging ones — unlike `--profile-host`, which needs the names up front, wraps before those overrides, and reports at exit. |
+| `--crossing-census[=FILE]` | Counts host↔wasm crossings **in both directions**: every host import the guest calls, and every export JS calls into the instance, each export attributed to the import it ran inside (`process_ctl>get_blocks_now`) or to `<js>`. Prints totals per batch and per present plus the top imports, exports and caller>export pairs, and writes the full report as JSON to FILE. `--crossing-window=FROM:TO` limits counting to those batches; `--crossing-census-time` adds inclusive ms per import (inflated by the shim itself, so use it to rank imports, not to cost them). Imports are wrapped outermost and exports on the native instance, beneath the service-clock facade, so the facade's own reads are counted. This is what found Heroes II making 133,711 export crossings per batch (10 M `get_blocks_now` from the service clock reading every thread instance on every import, plus 2.4 M `wnd_lookup_slot` from a process-desktop publish on every GetMessage); `lib/crossing-census.js`, evidence `scratch/runs/20261127-host-crossings/`. Under the default service clock, GetTickCount/timeGetTime/QPC are answered in WAT whenever one instance is on the stack, so `get_ticks` disappears from the census. `--no-wat-ticks` (and any flag that observes `get_ticks`: `--host-census`, `--trace-host`/`--profile-host` naming it, input/consumer traces) puts it back on the host. |
 | `--trace` | Every decoded block's EIP |
 | `--trace-eip-stream` | With `--trace-eip-range`, writes matching EIP lines immediately instead of buffering until the current batch returns. Pair with `--trace-eip-detail` to include register state, synchronous-message depth and remaining block budget when diagnosing a long nested guest call. |
 | `--trace-sched[=N]` | One compact line each time the *set of thread states* changes, plus a heartbeat every N batches (default 5000). Shows main + every worker as `M:run@0xEIP  T1:sleep  T2:wait(0xHANDLE)`. Reach for this first on any "it hangs" or "it's slow" report with threads involved: a stalled system prints the same line repeatedly, a healthy one churns. Doubles as a cheap sampling profiler — `--trace-sched=50` then histogram the `M:...@0x...` addresses. |
@@ -76,6 +239,7 @@ WAT functions with synthetic continuation helpers, without running a guest.
 | `--break-once` | Don't re-arm WASM bp after first hit. Plus prints `bp_first_caller` (sticky `dbg_prev_eip` snapshot from the very first time `$eip == $bp_addr`) — recovers the true caller when the bp lands inside a tight self-loop that would otherwise overwrite `dbg_prev_eip` with the bp address itself. |
 | `--trace-at=0xADDR` (`--trace-at-dump=0xADDR:LEN[,...]`) | Log regs + optional hexdump of given regions each time EIP hits addr (no stop). Add `--trace-at-watch` to diff each hexdump vs previous hit (bytes marked `*`). Multi-addr `--trace-at=A,B,C` works but forces BATCH_SIZE=1 (only useful for early-execution probes); for late-code multi-addr fan-out use `--count` instead. |
 | `--count=0xADDR[,...]` (max 16) | Native WASM hit-counter per address. Reports `Hit counts:` summary at run end. Full speed (no BATCH_SIZE penalty). Address must be a basic-block entry (call-return landing, branch target, fn entry). Use this for "of N addrs, which fire and how often?" probes. |
+| `--value-probe=ADDR@EXPR[\|EXPR][;...]` (`--value-probe-from=BATCH`, `--value-probe-out=FILE.json`) | `--count` says how often a block entry runs; this says *with what*. At each hit the EXPRs are evaluated against the registers and guest memory and the joined value is one histogram key: `0x52786c@edx` counts per node pointer, `0x52786c@[edx]` per node kind, `0x4064e8@[esp]` per caller (return address), `0x528b3c@esp>>4` per stack depth. Terms: `eax`..`edi`, `eip`, numbers, `[ ]` u32, `w[ ]` u16, `b[ ]` u8, `d[ ]` f64; ops `+ - * >> << &` left to right. Probes use the count slots after `--count`'s and arm `$dbg_any` like it (uop tier and chaining off): counts exact, timings not. A bare `--value-probe` only installs `globalThis.valueProbe` so a `--control` session can `valueProbe.arm('...')` / `.write(file)` at a chosen point — the Spelunky GML census (`docs/re-notes/spelunky-classic.md`, run `20261126-gml-re`) was taken that way. Implementation `lib/value-probe.js`. |
 | `module+0xVA` syntax | `--trace-at`, `--count`, `--break` accept `module+0xORIG_VA` (e.g. `d3drm+0x647c3905`) — auto-resolved to runtime VA after DLLs load using each DLL's PE-header-declared origBase. Use module name without `.dll`/`.exe`; `exe` is also valid. Eliminates manual `+ delta` arithmetic for cross-DLL probes. |
 | `--watch=0xADDR` / `--watch-byte=ADDR` / `--watch-word=ADDR` (`--watch-value=0xVAL`, `--watch-log`) | Break when memory at ADDR changes. Size: dword/byte/word. `--watch-log` logs every change without stopping into debug prompt (essential for non-interactive runs). `--watch-value` filters to a specific target value. |
 | `--show-cstring=0xADDR[,...]` | On every `--trace-at` hit and debug prompt, decode 1-byte-refcount + ASCII-at-+1 CString layout. Prints `[CString@ADDR] rc=N len=M "text"` — great for MFC/Borland apps where strings are packed this way. |

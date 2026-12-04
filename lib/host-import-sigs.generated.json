@@ -1,6 +1,6 @@
 {
   "generated_from": "src/main.watx include closure",
-  "count": 312,
+  "count": 314,
   "sigs": {
     "log": {
       "params": [
@@ -218,6 +218,16 @@
     },
     "set_cursor": {
       "params": [
+        "i32"
+      ],
+      "results": []
+    },
+    "publish_clip_cursor": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
         "i32"
       ],
       "results": []
@@ -2120,6 +2130,7 @@
         "i32",
         "i32",
         "i32",
+        "i32",
         "i32"
       ],
       "results": [
@@ -2741,6 +2752,18 @@
       ]
     },
     "voice_play_ring": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "voice_refresh_ring": {
       "params": [
         "i32",
         "i32",

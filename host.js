@@ -1213,7 +1213,7 @@ class WineAssembly {
     );
   }
 
-  constructor() {
+  constructor(processObject) {
     // Conservative page-wide scope: even pending/replaced instances taint
     // completeness until reload. A per-manager list cannot describe siblings.
     if (WineAssembly._threadSnapshotProcessSeen) WineAssembly._threadSnapshotSystemIncomplete = true;
@@ -1229,7 +1229,9 @@ class WineAssembly {
     // created by ThreadManager are threads of this process and share its PID
     // through the process's SharedArrayBuffer-backed memory.
     this.processId = WineAssembly._nextProcessId++;
-    this._processObject = { wine: this, exited: false, exitCode: 259 };
+    // A tracked CreateProcess already published this identity with hProcess.
+    // Imports capture it during init, before the shell's beforeRun callback.
+    this._processObject = processObject || { wine: this, exited: false, exitCode: 259 };
     this._processAliases = new Map();
     this._nextProcessAlias = 1;
     this.instance = null;
@@ -1685,7 +1687,9 @@ class WineAssembly {
   // thread, gives it 10000/rate ms to tick, and otherwise tears it down and
   // spins forever on a tick counter nothing advances.
   _guestClockNow(st) {
-    const now = this._audioSchedulerNow();
+    // The publication interval still runs while the slice pump is hidden.
+    // Sample the pause boundary until resume slides the origin past it.
+    const now = this._hiddenPaused ? this._hiddenPausedAt : this._audioSchedulerNow();
     const tm = this.threadManager;
     if (tm && tm.hasBootingRunnableThread && tm.hasBootingRunnableThread()) {
       if (!Number.isFinite(st.bootHoldAt)) st.bootHoldAt = now;
@@ -2660,6 +2664,7 @@ class WineAssembly {
       let ok;
       try {
         ok = shell.launchVfsExe(file, self, dir, parsed.params.trim(), {
+          processObject: rec.object,
           ...(pipes ? { lanLink: { wire: childWire, address: ipText, local: true } } : {}),
           bypassSingleApp: true, hidden: pipes || showCmd === 0, showCmd, beforeRun, onExit,
         });
@@ -3114,6 +3119,10 @@ class WineAssembly {
           throw error;
         }
       };
+      // A constant import (host-window's unarmed check_input_token) writes
+      // nothing, so the observation above has nothing to see; keep its mark
+      // so a guest Worker can answer it without a round trip.
+      if (Number.isInteger(fn.constantResult)) h[name].constantResult = fn.constantResult;
     }
     return { host: h, gdi: base.gdi, __captureWin16FarFault: captureWin16FarFault };
   }
@@ -3452,9 +3461,26 @@ class WineAssembly {
     // ?uop-sse: kind 34, the XMM forms in the tier (opt-in, compile-time).
     const uopSse = (uop && window.WineSuperops && window.WineSuperops.uopSse === true) ? 1 : 0;
     if (uopSse && this.instance.exports.set_uop_sse) this.instance.exports.set_uop_sse(1);
+    // ?uop-opt=MASK: the stacked optimizer passes (07d $uop_opt; opt-in,
+    // compile-time, default 0).
+    const uopOpt = (uop && window.WineSuperops && Number.isFinite(window.WineSuperops.uopOpt))
+      ? (window.WineSuperops.uopOpt >>> 0) : 0;
+    if (uopOpt && this.instance.exports.set_uop_opt) this.instance.exports.set_uop_opt(uopOpt);
+    // ?uop-sse-native (with ?uop-sse): the hot XMM forms as native 07d ops.
+    const uopSseNative = (uopSse && window.WineSuperops.uopSseNative === true) ? 1 : 0;
+    if (uopSseNative && this.instance.exports.set_uop_sse_native) this.instance.exports.set_uop_sse_native(1);
+    // The budget clock (05-alu $branch_clock): one block of budget per executed
+    // x86 branch instead of per decoded block end. See index.html for why the
+    // browser wants it; ?block-clock is the A/B arm.
+    const branchClock = (window.WineSuperops && window.WineSuperops.branchClock === true) ? 1 : 0;
+    if (this.instance.exports.set_branch_clock) this.instance.exports.set_branch_clock(branchClock);
     const smcSameBlock = (this.smcSameBlock === true ||
       (window.WineSuperops && window.WineSuperops.smcSameBlock === true)) ? 1 : 0;
     if (this.instance.exports.set_smc_same_block) this.instance.exports.set_smc_same_block(smcSameBlock);
+    // The Delphi RTTI/LStr helper fold (handler 395): on by default,
+    // ?no-delphi-fold turns it off. Decode-time.
+    const delphiFold = (window.WineSuperops && window.WineSuperops.delphiFold === false) ? 0 : 1;
+    if (this.instance.exports.set_delphi_fold) this.instance.exports.set_delphi_fold(delphiFold);
     // Trace heads: hot heads with no back edge become forward traces
     // (07e $uc_form_trace) instead of no-backedge declines. On by default;
     // ?no-uop-trace-heads turns them off.
@@ -3554,8 +3580,20 @@ class WineAssembly {
       if (uopSse && this.instance.exports.set_uop_sse) {
         await this.guestWorker.callExport('set_uop_sse', uopSse);
       }
+      if (uopOpt && this.instance.exports.set_uop_opt) {
+        await this.guestWorker.callExport('set_uop_opt', uopOpt);
+      }
+      if (uopSseNative && this.instance.exports.set_uop_sse_native) {
+        await this.guestWorker.callExport('set_uop_sse_native', uopSseNative);
+      }
+      if (this.instance.exports.set_branch_clock) {
+        await this.guestWorker.callExport('set_branch_clock', branchClock);
+      }
       if (this.instance.exports.set_smc_same_block) {
         await this.guestWorker.callExport('set_smc_same_block', smcSameBlock);
+      }
+      if (this.instance.exports.set_delphi_fold) {
+        await this.guestWorker.callExport('set_delphi_fold', delphiFold);
       }
       if (this.instance.exports.set_uop_trace_heads) {
         await this.guestWorker.callExport('set_uop_trace_heads', uopTraceHeads);
@@ -3626,7 +3664,7 @@ class WineAssembly {
       for (const name of [
         'wave_out_open', 'wave_out_write', 'wave_out_schedule_done',
         'wave_out_reset', 'wave_out_close',
-        'voice_open', 'voice_write_stream', 'voice_play_ring',
+        'voice_open', 'voice_write_stream', 'voice_play_ring', 'voice_refresh_ring',
         'voice_stop', 'voice_close',
       ]) {
         const orig = wi.host[name];
@@ -3745,7 +3783,11 @@ class WineAssembly {
     this.threadManager.recordInheritedWasmGlobal('set_uop', uop);
     this.threadManager.recordInheritedWasmGlobal('set_aggressive_stack', aggressiveStack);
     this.threadManager.recordInheritedWasmGlobal('set_uop_sse', uopSse);
+    this.threadManager.recordInheritedWasmGlobal('set_uop_opt', uopOpt);
+    this.threadManager.recordInheritedWasmGlobal('set_uop_sse_native', uopSseNative);
+    this.threadManager.recordInheritedWasmGlobal('set_branch_clock', branchClock);
     this.threadManager.recordInheritedWasmGlobal('set_smc_same_block', smcSameBlock);
+    this.threadManager.recordInheritedWasmGlobal('set_delphi_fold', delphiFold);
     this.threadManager.recordInheritedWasmGlobal('set_uop_trace_heads', uopTraceHeads);
     // The bisect mask has to reach every guest thread for the same reason the
     // fold flags do: a thread decodes in its own instance, so a mask set only
@@ -6301,6 +6343,13 @@ class WineAssembly {
     const shared = this._sharedAudio || (this.hostCtx && this.hostCtx.sharedAudio);
     if (!shared) return false;
     if ((Number(shared.midiHotUntilMs) || 0) > this._audioSchedulerNow()) return true;
+    // Beep is scheduled ahead; retain its context without selecting PCM slices.
+    const ac = this._audioCtx;
+    if (ac && ac.state === 'running' && shared.beepTones) {
+      for (const tone of shared.beepTones.values()) {
+        if (tone && tone.status === 0 && tone.ac === ac && ac.currentTime < tone.end) return true;
+      }
+    }
     // cdaudio is excluded: it already has its own term in _isAudioHot() via
     // cdAudioHotUntilMs, and its devices stay 'playing' across a stopped disc.
     const mci = shared.mci;
@@ -7136,6 +7185,14 @@ class WineAssembly {
     if (next) {
       this._frozenBudget = 0;
       this._frozenWaiters = this._frozenWaiters || [];
+      // Frozen stepping takes over a hidden guest's held continuation. End
+      // that pause now, before a later unfreeze rebases the same interval.
+      // Transfer ownership without scheduling or executing the continuation.
+      if (this._hiddenPaused) {
+        this._frozenStep = this._pausedStep;
+        this._pausedStep = null;
+        this._resumeFromHidden();
+      }
       // A slice already in flight finishes and parks at its next
       // _scheduleStep — "finish the current step, then stop". A slice merely
       // *sleeping* (the parked-guest case, which is most of an idle app) has
@@ -7153,7 +7210,9 @@ class WineAssembly {
       st.batchMs = Math.max(st.batchMs, st.lastReturnedMs);
       // batchMs is guest time; a startup clock maps raw wall time onto it.
       const rawMs = this._startupClock ? this._startupClock.unmap(st ? st.batchMs | 0 : 0) : null;
-      if (st) st.wallStartMs = this._audioSchedulerNow() - (rawMs === null ? (st.batchMs | 0) : rawMs);
+      // Keep any runnable-Worker boot hold in this rebase. Using real time
+      // here would subtract its overlap with frozen time again at boot end.
+      if (st) st.wallStartMs = this._guestClockNow(st) - (rawMs === null ? (st.batchMs | 0) : rawMs);
       const pending = this._frozenStep;
       this._frozenStep = null;
       this._frozenBudget = 0;
@@ -7767,6 +7826,9 @@ class WineAssembly {
       const st = this._guestTickState(this.hostCtx && this.hostCtx.sharedAudio);
       if (st && Number.isFinite(st.wallStartMs)) {
         st.wallStartMs += pausedMs;
+        // A runnable Worker may still be booting across this pause. Its hold
+        // must exclude the interval already removed from the origin here.
+        if (Number.isFinite(st.bootHoldAt)) st.bootHoldAt += pausedMs;
       }
     }
     this._hiddenPausedAt = 0;

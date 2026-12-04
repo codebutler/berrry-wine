@@ -1,5 +1,19 @@
 # Age of Empires II Trial
 
+## 2026-12-02: emulator DirectPlay identity and current gameplay
+
+The shared boot helper now provisions the existing bounded DirectPlay2/3/4 A/W
+implementation with an explicitly Wine Assembly component identity. Its
+DirectPlay4 compatibility file version and separate emulator product revision
+pass the original post-EULA startup check through the real VERSION APIs.
+Installed files remain authoritative; no guest patch or Microsoft runtime
+installation is used. The maintained route reaches Trial Coastal Map, H selects
+the Town Center, and C spends food and trains a villager. Corrected 100-batch
+A/C/R passes memory, crossings, 19 parts, PNG and all non-META chunks. Mouse
+selection/movement and perf-suite qualification remain separate requirements.
+Current details, evidence and limitations:
+[DirectPlay provisioning](aoe2-directplay-provision-20261202.md).
+
 ## Verified state (2026-08-26)
 
 `binaries/shareware/aoe2/aoe2_ex/EMPIRES2.EXE` now reaches live Random Map
@@ -229,3 +243,16 @@ it is not evidence of a lazy-sync regression. Investigate the static-DLL
 version chain covered by `test/test-static-dx-version.js` before retrying.
 The new browser helper's post-EULA route is unverified. Artifacts and limits:
 [lazy-sync-game-results.md](../lazy-sync-game-results.md).
+
+## 2026-12-01: DirectX check fails on the perf route; H437 fold live again
+
+- At 5f3979a32 and at fix/branch-clock-exact, the `test-aoe2-gameplay` input
+  route stops at AoE II's DirectX-version error on the CLI.
+  - The perf sweep worked around it with a bench-only `lib/process-boot.js`
+    entry, `'DPLAYX.DLL': [4, 6, 3, 518]` (DX6.1a). That entry was never
+    committed: `scratch/runs/20261201-branch-clock-exact/bench-patch/`.
+  - The fix belongs in the static-DLL version chain
+    (`test/test-static-dx-version.js`), not in a bench copy.
+- The H437 grid fill fold fires again: its matcher now accepts H467. On the
+  route, the handler-437 count is 542 at head and 0 at base. Perf is in
+  `age-of-empires.md` ("Branch-clock-exact perf").

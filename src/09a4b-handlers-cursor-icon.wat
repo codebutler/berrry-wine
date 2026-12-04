@@ -230,6 +230,22 @@
         (return (i32.const 0))))
     (local.set $dx (call $gdi_line_map_x (local.get $dst) (local.get $x)))
     (local.set $dy (call $gdi_line_map_y (local.get $dst) (local.get $y)))
+    ;; DrawIconEx dimensions are logical units too. Sample and present the
+    ;; mapped rectangle, using endpoint differences so origins cancel.
+    (local.set $cx (i32.sub
+      (call $gdi_line_map_x (local.get $dst)
+        (i32.add (local.get $x) (local.get $cx))) (local.get $dx)))
+    (local.set $cy (i32.sub
+      (call $gdi_line_map_y (local.get $dst)
+        (i32.add (local.get $y) (local.get $cy))) (local.get $dy)))
+    (if (i32.or
+          (i32.or (i32.le_s (local.get $cx) (i32.const 0))
+            (i32.gt_s (local.get $cx) (i32.const 4096)))
+          (i32.or (i32.le_s (local.get $cy) (i32.const 0))
+            (i32.gt_s (local.get $cy) (i32.const 4096))))
+      (then
+        (call $dib_free_wasm (local.get $pixels))
+        (return (i32.const 0))))
     (block $rows_done (loop $rows
       (br_if $rows_done (i32.ge_u (local.get $py) (local.get $cy)))
       (local.set $sy (i32.div_u (i32.mul (local.get $py) (local.get $src_h))
@@ -324,7 +340,8 @@
   ;; GetIconInfo for an interned icon: fresh copies of its two planes, as
   ;; Win32 returns them -- hbmColor is the XOR image (black where the icon is
   ;; transparent) and hbmMask a monochrome AND mask (white where it is). mIRC
-  ;; builds its notification-area icon out of these two bitmaps.
+  ;; builds its notification-area icon out of these two bitmaps. $info is the
+  ;; caller's ICONINFO as a guest address.
   (func $icon_handle_iconinfo_planes (param $hicon i32) (param $info i32) (result i32)
     (local $size i32) (local $w i32) (local $h i32) (local $dc i32)
     (local $color i32) (local $mask i32) (local $old i32)
@@ -356,11 +373,11 @@
       (i32.const 0) (i32.const 0) (local.get $w) (local.get $h) (global.get $DI_MASK)))
     (drop (call $gdi_native_select_object (local.get $dc) (local.get $old)))
     (drop (call $gdi_native_delete_dc (local.get $dc)))
-    (i32.store (local.get $info) (i32.const 1))                           ;; fIcon
-    (i32.store offset=4 (local.get $info) (i32.shr_u (local.get $w) (i32.const 1)))
-    (i32.store offset=8 (local.get $info) (i32.shr_u (local.get $h) (i32.const 1)))
-    (i32.store offset=12 (local.get $info) (local.get $mask))
-    (i32.store offset=16 (local.get $info) (local.get $color))
+    (call $gs32 (local.get $info) (i32.const 1))                           ;; fIcon
+    (call $gs32 (i32.add (local.get $info) (i32.const 4)) (i32.shr_u (local.get $w) (i32.const 1)))
+    (call $gs32 (i32.add (local.get $info) (i32.const 8)) (i32.shr_u (local.get $h) (i32.const 1)))
+    (call $gs32 (i32.add (local.get $info) (i32.const 12)) (local.get $mask))
+    (call $gs32 (i32.add (local.get $info) (i32.const 16)) (local.get $color))
     (i32.const 1))
 
   ;; Rasterize any HICON (resource-interned or CreateIconIndirect) to
@@ -488,11 +505,13 @@
         (drop (call $gdi_native_select_object (local.get $ok)
                 (i32.and (i32.load offset=4 (local.get $p))
                   (i32.const 0x7FFFFFFF))))
-        (drop (call $gdi_native_bitblt (local.get $hdc) (local.get $x) (local.get $y)
+        ;; The icon record is no longer needed; retain the blit result across
+        ;; temporary DC deletion, whose result must not mask a drawing failure.
+        (local.set $p (call $gdi_native_bitblt (local.get $hdc) (local.get $x) (local.get $y)
                 (local.get $cx) (local.get $cy) (local.get $ok)
                 (i32.const 0) (i32.const 0) (i32.const 0x00CC0020)))
         (drop (call $gdi_dc_delete (local.get $ok)))
-        (return (i32.const 1))))
+        (return (local.get $p))))
     ;; A stock icon draws its decoded 16 or 32px image: stretched to cx x cy
     ;; for DrawIconEx, at 32px from the top left for a static's placement.
     (if (i32.eq (i32.load (local.get $p)) (global.get $ICON_FROM_STOCK))

@@ -2565,7 +2565,12 @@
     (if (i32.or
           (i32.eq (local.get $pen) (i32.const 0x30018))
           (i32.eq (call $gdi_object_style (local.get $pen)) (i32.const 5)))
-      (then (local.set $pen_width (i32.const 0))))
+      (then
+        (local.set $pen_width (i32.const 0))
+        ;; Rectangle's PS_NULL contract reduces the device width and height
+        ;; by one pixel in addition to the exclusive right/bottom endpoints.
+        (local.set $x1 (i32.sub (local.get $x1) (i32.const 1)))
+        (local.set $y1 (i32.sub (local.get $y1) (i32.const 1)))))
     (if (i32.gt_u (local.get $pen_width) (i32.const 64)) (then (return (i32.const 0))))
     (local.set $y (local.get $y0))
     (block $rows_done (loop $rows
@@ -3254,7 +3259,7 @@
     (i32.const 1))
 
   (func $gdi_scroll_window (param $hwnd i32) (param $dx i32) (param $dy i32)
-        (param $scroll_rect i32) (param $clip_rect i32) (result i32)
+        (param $scroll_rect i32) (param $clip_rect i32) (param $invalidate i32) (result i32)
     (local $hdc i32) (local $size i32) (local $left i32) (local $top i32)
     (local $right i32) (local $bottom i32) (local $src_x i32) (local $src_y i32)
     (local $dst_x i32) (local $dst_y i32) (local $copy_w i32) (local $copy_h i32)
@@ -3341,9 +3346,12 @@
         (local.get $left) (select (local.get $top) (i32.add (local.get $bottom) (local.get $dy))
           (i32.lt_s (i32.add (local.get $bottom) (local.get $dy)) (local.get $top)))
         (local.get $right) (local.get $bottom) (i32.const 0x30010)))))
-    (call $update_invalidate_rect (local.get $hwnd)
-      (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
-    (call $paint_flag_set (local.get $hwnd))
+    ;; ScrollWindow always invalidates; ScrollWindowEx owns its flags policy.
+    (if (local.get $invalidate)
+      (then
+        (call $update_invalidate_rect (local.get $hwnd)
+          (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
+        (call $paint_flag_set (local.get $hwnd))))
     (call $host_invalidate (local.get $hwnd))
     (i32.const 1))
 
@@ -3374,7 +3382,7 @@
   (func (export "test_gdi_scroll_window")
         (param i32) (param i32) (param i32) (param i32) (param i32) (result i32)
     (call $gdi_scroll_window
-      (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))
+      (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4) (i32.const 1)))
 
   ;; Side-effect-free admission check used to make multi-segment paths atomic:
   ;; every segment must be supported before the first pixel is changed.
@@ -5484,6 +5492,8 @@
     (local $brush i32) (local $sample i32) (local $pixel_pattern i32) (local $fast i32)
     (local $source_background i32) (local $mono_key i32)
     (local $x_step_int i32) (local $x_step_rem i32) (local $x_acc i32) (local $sx_idx i32)
+    (local $x0 i32) (local $x1 i32) (local $y0 i32) (local $y1 i32)
+    (local $lo i64) (local $hi i64) (local $origin i64) (local $scaled i64)
     (if (i32.or (i32.eqz (call $gdi_raster_surface_valid (local.get $dst)))
           (i32.or (i32.eqz (local.get $dw)) (i32.eqz (local.get $dh))))
       (then (return (i32.const 0))))
@@ -5512,22 +5522,6 @@
           (local.get $hdc) (i32.const 8) (i32.const 0x30010)))
         (if (i32.eqz (call $gdi_brush_valid (local.get $brush)))
           (then (return (i32.const 0))))))
-    ;; This extent-bearing entry covers both the direct 32-bit path and the
-    ;; generic row cache. A locked destination succeeds without touching it.
-    (if (call $window_update_damage_hdc_rect
-          (local.get $hdc)
-          (i32.sub (local.get $dx) (i32.load offset=72 (local.get $dst)))
-          (i32.sub (local.get $dy) (i32.load offset=76 (local.get $dst)))
-          (i32.sub (i32.add (local.get $dx) (local.get $dw))
-            (i32.load offset=72 (local.get $dst)))
-          (i32.sub (i32.add (local.get $dy) (local.get $dh))
-            (i32.load offset=76 (local.get $dst))))
-      (then (return (i32.const 1))))
-    (local.set $fast (call $gdi_raster_stretch_blt_fast32
-      (local.get $hdc) (local.get $dst) (local.get $dx) (local.get $dy)
-      (local.get $dw) (local.get $dh) (local.get $src) (local.get $sx) (local.get $sy)
-      (local.get $sw) (local.get $sh) (local.get $rop3)))
-    (if (i32.ge_s (local.get $fast) (i32.const 0)) (then (return (local.get $fast))))
     (local.set $dw_abs (select
       (i32.sub (i32.const 0) (local.get $dw)) (local.get $dw)
       (i32.lt_s (local.get $dw) (i32.const 0))))
@@ -5560,6 +5554,57 @@
     (local.set $dst_y0 (local.get $dy))
     (local.set $src_x0 (local.get $sx))
     (local.set $src_y0 (local.get $sy))
+    ;; Intersect traversal offsets with the actual destination, retaining the
+    ;; original scale and inclusive mirrored origin. Signed wide bounds also
+    ;; cover INT_MIN extents (whose absolute value is unsigned 0x80000000).
+    (local.set $origin (i64.extend_i32_s (local.get $dx)))
+    (local.set $lo (select
+      (i64.add (i64.sub (local.get $origin) (i64.extend_i32_s (i32.load offset=4 (local.get $dst)))) (i64.const 1))
+      (i64.sub (i64.const 0) (local.get $origin))
+      (i32.lt_s (local.get $dw) (i32.const 0))))
+    (local.set $hi (select (i64.add (local.get $origin) (i64.const 1))
+      (i64.sub (i64.extend_i32_s (i32.load offset=4 (local.get $dst))) (local.get $origin))
+      (i32.lt_s (local.get $dw) (i32.const 0))))
+    (if (i64.lt_s (local.get $lo) (i64.const 0)) (then (local.set $lo (i64.const 0))))
+    (if (i64.gt_s (local.get $hi) (i64.extend_i32_u (local.get $dw_abs)))
+      (then (local.set $hi (i64.extend_i32_u (local.get $dw_abs)))))
+    (if (i64.ge_s (local.get $lo) (local.get $hi)) (then (return (i32.const 1))))
+    (local.set $x0 (i32.wrap_i64 (local.get $lo)))
+    (local.set $x1 (i32.wrap_i64 (local.get $hi)))
+    (local.set $origin (i64.extend_i32_s (local.get $dy)))
+    (local.set $lo (select
+      (i64.add (i64.sub (local.get $origin) (i64.extend_i32_s (i32.load offset=8 (local.get $dst)))) (i64.const 1))
+      (i64.sub (i64.const 0) (local.get $origin))
+      (i32.lt_s (local.get $dh) (i32.const 0))))
+    (local.set $hi (select (i64.add (local.get $origin) (i64.const 1))
+      (i64.sub (i64.extend_i32_s (i32.load offset=8 (local.get $dst))) (local.get $origin))
+      (i32.lt_s (local.get $dh) (i32.const 0))))
+    (if (i64.lt_s (local.get $lo) (i64.const 0)) (then (local.set $lo (i64.const 0))))
+    (if (i64.gt_s (local.get $hi) (i64.extend_i32_u (local.get $dh_abs)))
+      (then (local.set $hi (i64.extend_i32_u (local.get $dh_abs)))))
+    (if (i64.ge_s (local.get $lo) (local.get $hi)) (then (return (i32.const 1))))
+    (local.set $y0 (i32.wrap_i64 (local.get $lo)))
+    (local.set $y1 (i32.wrap_i64 (local.get $hi)))
+    ;; Damage uses the bounded rectangle too, avoiding wrapped extent ends.
+    (if (call $window_update_damage_hdc_rect (local.get $hdc)
+      (i32.sub (i32.add (local.get $dx) (select
+        (i32.sub (i32.const 1) (local.get $x1)) (local.get $x0) (i32.lt_s (local.get $dw) (i32.const 0))))
+        (i32.load offset=72 (local.get $dst)))
+      (i32.sub (i32.add (local.get $dy) (select
+        (i32.sub (i32.const 1) (local.get $y1)) (local.get $y0) (i32.lt_s (local.get $dh) (i32.const 0))))
+        (i32.load offset=76 (local.get $dst)))
+      (i32.sub (i32.add (local.get $dx) (select
+        (i32.sub (i32.const 1) (local.get $x0)) (local.get $x1) (i32.lt_s (local.get $dw) (i32.const 0))))
+        (i32.load offset=72 (local.get $dst)))
+      (i32.sub (i32.add (local.get $dy) (select
+        (i32.sub (i32.const 1) (local.get $y0)) (local.get $y1) (i32.lt_s (local.get $dh) (i32.const 0))))
+        (i32.load offset=76 (local.get $dst))))
+      (then (return (i32.const 1))))
+    (local.set $fast (call $gdi_raster_stretch_blt_fast32
+      (local.get $hdc) (local.get $dst) (local.get $dx) (local.get $dy)
+      (local.get $dw) (local.get $dh) (local.get $src) (local.get $sx) (local.get $sy)
+      (local.get $sw) (local.get $sh) (local.get $rop3)))
+    (if (i32.ge_s (local.get $fast) (i32.const 0)) (then (return (local.get $fast))))
     ;; Paint mirrors a selection by selecting the same bitmap into both DCs.
     ;; Preserve the source surface in the page-backed DIB arena, including a
     ;; private descriptor whose bits pointer names the snapshot. A bulk copy
@@ -5594,30 +5639,39 @@
     ;; consumer resets at entry, exactly as the glyph rasterizer does. Inside
     ;; one blit the clip cannot change, which is what makes this sound.
     (call $gdi_clip_row_reset)
+    (local.set $y (local.get $y0))
     (block $rows_done (loop $rows
-      (br_if $rows_done (i32.ge_u (local.get $y) (local.get $dh_abs)))
-      (local.set $x (i32.const 0))
+      (br_if $rows_done (i32.ge_u (local.get $y) (local.get $y1)))
+      (local.set $x (local.get $x0))
       ;; Neither the destination row nor the source row depends on x, so they
       ;; are computed once per row rather than once per pixel -- $uy carries a
       ;; division with it.
       (local.set $ty (i32.add (local.get $dst_y0)
         (i32.mul (local.get $y) (local.get $dst_y_step))))
-      (local.set $uy (i32.add (local.get $src_y0)
-        (i32.mul (local.get $src_y_step)
-          (i32.div_u (i32.mul (local.get $y) (local.get $sh_abs))
-            (local.get $dh_abs)))))
-      (local.set $sx_idx (i32.const 0))
-      (local.set $x_acc (i32.const 0))
+      (local.set $scaled (i64.add (i64.extend_i32_s (local.get $src_y0))
+        (i64.mul (i64.extend_i32_s (local.get $src_y_step))
+          (i64.div_u (i64.mul (i64.extend_i32_u (local.get $y)) (i64.extend_i32_u (local.get $sh_abs)))
+            (i64.extend_i32_u (local.get $dh_abs))))))
+      ;; An unrepresentable source coordinate remains out of bounds rather
+      ;; than wrapping onto a valid source pixel. Existing read failure and
+      ;; snapshot cleanup paths retain their behavior.
+      (local.set $uy (select (i32.const -2147483648) (i32.wrap_i64 (local.get $scaled))
+        (i64.ne (local.get $scaled) (i64.extend_i32_s (i32.wrap_i64 (local.get $scaled))))))
+      (local.set $scaled (i64.mul (i64.extend_i32_u (local.get $x0)) (i64.extend_i32_u (local.get $sw_abs))))
+      (local.set $sx_idx (i32.wrap_i64 (i64.div_u (local.get $scaled) (i64.extend_i32_u (local.get $dw_abs)))))
+      (local.set $x_acc (i32.wrap_i64 (i64.rem_u (local.get $scaled) (i64.extend_i32_u (local.get $dw_abs)))))
       (block $cols_done (loop $cols
-        (br_if $cols_done (i32.ge_u (local.get $x) (local.get $dw_abs)))
+        (br_if $cols_done (i32.ge_u (local.get $x) (local.get $x1)))
         (local.set $tx (i32.add (local.get $dst_x0)
           (i32.mul (local.get $x) (local.get $dst_x_step))))
         ;; Read this pixel's source column, then step for the next one. The
         ;; advance sits at the top of the body, which every iteration passes
         ;; through exactly once, so the several `br $cols` continue paths below
         ;; cannot desynchronise it from $x.
-        (local.set $ux (i32.add (local.get $src_x0)
-          (i32.mul (local.get $src_x_step) (local.get $sx_idx))))
+        (local.set $scaled (i64.add (i64.extend_i32_s (local.get $src_x0))
+          (i64.mul (i64.extend_i32_s (local.get $src_x_step)) (i64.extend_i32_u (local.get $sx_idx)))))
+        (local.set $ux (select (i32.const -2147483648) (i32.wrap_i64 (local.get $scaled))
+          (i64.ne (local.get $scaled) (i64.extend_i32_s (i32.wrap_i64 (local.get $scaled))))))
         (local.set $sx_idx (i32.add (local.get $sx_idx) (local.get $x_step_int)))
         (local.set $x_acc (i32.add (local.get $x_acc) (local.get $x_step_rem)))
         (if (i32.ge_u (local.get $x_acc) (local.get $dw_abs))
@@ -5854,6 +5908,8 @@
     (local $source_background i32) (local $mono_key i32)
     (local $source_index i32) (local $dest_index i32)
     (local $copy32 i32) (local $copy_index i32) (local $dp i32) (local $sp i32)
+    (local $x0 i32) (local $y0 i32) (local $x1 i32) (local $y1 i32)
+    (local $lo i64) (local $hi i64) (local $origin i64)
     (if (i32.or (i32.eqz (call $gdi_raster_surface_valid (local.get $dst)))
           (i32.or (i32.le_s (local.get $w) (i32.const 0)) (i32.le_s (local.get $h) (i32.const 0))))
       (then (return (i32.const 0))))
@@ -5901,15 +5957,36 @@
           (local.get $hdc) (i32.const 8) (i32.const 0x30010)))
         (if (i32.eqz (call $gdi_brush_valid (local.get $brush)))
           (then (return (i32.const 0))))))
+    ;; Intersect iteration offsets with the destination in signed wide
+    ;; arithmetic. Keep the original origins: source alignment and overlap
+    ;; traversal must not change when an invisible prefix is skipped.
+    (local.set $origin (i64.extend_i32_s (local.get $dx)))
+    (local.set $lo (select (i64.sub (i64.const 0) (local.get $origin))
+      (i64.const 0) (i64.lt_s (local.get $origin) (i64.const 0))))
+    (local.set $hi (i64.sub (i64.extend_i32_s (i32.load offset=4 (local.get $dst))) (local.get $origin)))
+    (if (i64.gt_s (local.get $hi) (i64.extend_i32_s (local.get $w)))
+      (then (local.set $hi (i64.extend_i32_s (local.get $w)))))
+    (if (i64.ge_s (local.get $lo) (local.get $hi)) (then (return (i32.const 1))))
+    (local.set $x0 (i32.wrap_i64 (local.get $lo)))
+    (local.set $x1 (i32.wrap_i64 (local.get $hi)))
+    (local.set $origin (i64.extend_i32_s (local.get $dy)))
+    (local.set $lo (select (i64.sub (i64.const 0) (local.get $origin))
+      (i64.const 0) (i64.lt_s (local.get $origin) (i64.const 0))))
+    (local.set $hi (i64.sub (i64.extend_i32_s (i32.load offset=8 (local.get $dst))) (local.get $origin)))
+    (if (i64.gt_s (local.get $hi) (i64.extend_i32_s (local.get $h)))
+      (then (local.set $hi (i64.extend_i32_s (local.get $h)))))
+    (if (i64.ge_s (local.get $lo) (local.get $hi)) (then (return (i32.const 1))))
+    (local.set $y0 (i32.wrap_i64 (local.get $lo)))
+    (local.set $y1 (i32.wrap_i64 (local.get $hi)))
     ;; This extent-bearing entry covers both the direct 32-bit path and the
     ;; generic row cache. A locked destination succeeds without touching it.
     (if (call $window_update_damage_hdc_rect
           (local.get $hdc)
-          (i32.sub (local.get $dx) (i32.load offset=72 (local.get $dst)))
-          (i32.sub (local.get $dy) (i32.load offset=76 (local.get $dst)))
-          (i32.sub (i32.add (local.get $dx) (local.get $w))
+          (i32.sub (i32.add (local.get $dx) (local.get $x0)) (i32.load offset=72 (local.get $dst)))
+          (i32.sub (i32.add (local.get $dy) (local.get $y0)) (i32.load offset=76 (local.get $dst)))
+          (i32.sub (i32.add (local.get $dx) (local.get $x1))
             (i32.load offset=72 (local.get $dst)))
-          (i32.sub (i32.add (local.get $dy) (local.get $h))
+          (i32.sub (i32.add (local.get $dy) (local.get $y1))
             (i32.load offset=76 (local.get $dst))))
       (then (return (i32.const 1))))
     (local.set $fast (call $gdi_raster_bitblt_fast32
@@ -5924,23 +6001,33 @@
           (local.get $w) (local.get $h) (local.get $src) (local.get $sx) (local.get $sy)))
         (if (i32.ge_s (local.get $fast) (i32.const 0)) (then (return (local.get $fast))))))
     ;; Priced after both fast paths: the single-rectangle decline histogram
-    ;; also includes blits rescued by the band path. Only this fallback still
-    ;; scans the requested extent pixel by pixel. The
-    ;; product wraps for an absurd extent; this is a diagnostic counter, and a
-    ;; blit that large has already been refused on its own merits upstream.
+    ;; also includes blits rescued by the band path. This fallback scans only
+    ;; destination pixels, even for valid INT_MAX extents. The
+    ;; diagnostic counter retains its modulo-32-bit accumulation.
     (global.set $gdi_bitblt_decline_px (i32.add (global.get $gdi_bitblt_decline_px)
-      (i32.mul (local.get $w) (local.get $h))))
-    (local.set $y (select (i32.sub (local.get $h) (i32.const 1)) (i32.const 0) (local.get $start)))
+      (i32.mul (i32.sub (local.get $x1) (local.get $x0)) (i32.sub (local.get $y1) (local.get $y0)))))
+    (local.set $y (select (i32.sub (local.get $y1) (i32.const 1)) (local.get $y0) (local.get $start)))
     ;; Per-row clip span; see the note in $gdi_raster_stretch_blt for why the
     ;; reset belongs here and why one blit is a safe scope for the cache.
     (call $gdi_clip_row_reset)
     (block $rows_done (loop $rows
-      (br_if $rows_done (i32.or (i32.lt_s (local.get $y) (i32.const 0))
-        (i32.ge_s (local.get $y) (local.get $h))))
-      (local.set $x (select (i32.sub (local.get $w) (i32.const 1)) (i32.const 0) (local.get $start)))
+      (br_if $rows_done (i32.or (i32.lt_s (local.get $y) (local.get $y0))
+        (i32.ge_s (local.get $y) (local.get $y1))))
+      (local.set $x (select (i32.sub (local.get $x1) (i32.const 1)) (local.get $x0) (local.get $start)))
       (block $cols_done (loop $cols
-        (br_if $cols_done (i32.or (i32.lt_s (local.get $x) (i32.const 0))
-          (i32.ge_s (local.get $x) (local.get $w))))
+        (br_if $cols_done (i32.or (i32.lt_s (local.get $x) (local.get $x0))
+          (i32.ge_s (local.get $x) (local.get $x1))))
+        ;; A signed source origin plus a retained offset can exceed INT_MAX.
+        ;; Test the mathematical coordinates before any i32 address addition;
+        ;; an out-of-bitmap source is skipped, never wrapped onto valid pixels.
+        (if (local.get $src)
+          (then
+            (if (i32.or
+                  (i64.ge_u (i64.add (i64.extend_i32_s (local.get $sx)) (i64.extend_i32_s (local.get $x)))
+                    (i64.extend_i32_s (i32.load offset=4 (local.get $src))))
+                  (i64.ge_u (i64.add (i64.extend_i32_s (local.get $sy)) (i64.extend_i32_s (local.get $y)))
+                    (i64.extend_i32_s (i32.load offset=8 (local.get $src)))))
+              (then (local.set $x (i32.add (local.get $x) (local.get $step))) (br $cols)))))
         (if (i32.and
               (i32.ne (local.tee $dp (call $gdi_raster_pixel_ptr (local.get $dst)
                 (i32.add (local.get $dx) (local.get $x))
@@ -6401,6 +6488,133 @@
       (call $gdi_line_map_y (local.get $desc) (local.get $top))
       (call $gdi_line_map_x (local.get $desc) (local.get $right))
       (call $gdi_line_map_y (local.get $desc) (local.get $bottom)))
+    (i32.const 1))
+
+  ;; Public TransparentBlt: positive integer COLORONCOLOR scaling only.
+  ;; HALFTONE, noninteger ratios, source rectangles outside the surface and
+  ;; aliased backing fail before writing. Native controls keep their old helper.
+  (func $gdi_hdc_transparent_stretch_blt
+    (param $dst_hdc i32) (param $dx i32) (param $dy i32)
+    (param $dw i32) (param $dh i32) (param $src_hdc i32)
+    (param $sx i32) (param $sy i32) (param $sw i32) (param $sh i32)
+    (param $key i32) (result i32)
+    (local $dst i32) (local $src i32) (local $dc i32)
+    (local $x i32) (local $y i32) (local $left i32) (local $right i32) (local $bottom i32)
+    (local $tx i32) (local $ty i32) (local $px i32) (local $py i32) (local $color i32)
+    (if (i32.le_s (local.get $dw) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.le_s (local.get $dh) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.le_s (local.get $sw) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.le_s (local.get $sh) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $dx) (i32.const -1048576))
+          (i32.gt_s (local.get $dx) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $dy) (i32.const -1048576))
+          (i32.gt_s (local.get $dy) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $sx) (i32.const -1048576))
+          (i32.gt_s (local.get $sx) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $sy) (i32.const -1048576))
+          (i32.gt_s (local.get $sy) (i32.const 1048576))) (then (return (i32.const 0))))
+    (local.set $dst (global.get $GDI_BLIT_DST_DESC))
+    (local.set $src (global.get $GDI_BLIT_SRC_DESC))
+    (if (i32.or
+          (i32.eqz (call $gdi_surface_descriptor (local.get $dst_hdc) (local.get $dst)))
+          (i32.eqz (call $gdi_surface_descriptor (local.get $src_hdc) (local.get $src))))
+      (then (return (i32.const 0))))
+    (local.set $dc (call $gdi_dc_state_entry (local.get $dst_hdc) (i32.const 0)))
+    (if (i32.eq (load.field.memarg GdiDcState stretch_blt_mode (local.get $dc)) (i32.const 4))
+      (then (return (i32.const 0))))
+    (if (i32.eq (i32.load (local.get $dst)) (i32.load (local.get $src)))
+      (then (return (i32.const 0))))
+    (local.set $dw (i32.sub
+      (call $gdi_line_map_x (local.get $dst) (i32.add (local.get $dx) (local.get $dw)))
+      (call $gdi_line_map_x (local.get $dst) (local.get $dx))))
+    (local.set $dx (call $gdi_line_map_x (local.get $dst) (local.get $dx)))
+    (local.set $dh (i32.sub
+      (call $gdi_line_map_y (local.get $dst) (i32.add (local.get $dy) (local.get $dh)))
+      (call $gdi_line_map_y (local.get $dst) (local.get $dy))))
+    (local.set $dy (call $gdi_line_map_y (local.get $dst) (local.get $dy)))
+    (local.set $sw (i32.sub
+      (call $gdi_line_map_x (local.get $src) (i32.add (local.get $sx) (local.get $sw)))
+      (call $gdi_line_map_x (local.get $src) (local.get $sx))))
+    (local.set $sx (call $gdi_line_map_x (local.get $src) (local.get $sx)))
+    (local.set $sh (i32.sub
+      (call $gdi_line_map_y (local.get $src) (i32.add (local.get $sy) (local.get $sh)))
+      (call $gdi_line_map_y (local.get $src) (local.get $sy))))
+    (local.set $sy (call $gdi_line_map_y (local.get $src) (local.get $sy)))
+    (if (i32.le_s (local.get $dw) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.le_s (local.get $dh) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.le_s (local.get $sw) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.le_s (local.get $sh) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $dx) (i32.const -1048576))
+          (i32.gt_s (local.get $dx) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $dy) (i32.const -1048576))
+          (i32.gt_s (local.get $dy) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $sx) (i32.const -1048576))
+          (i32.gt_s (local.get $sx) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $sy) (i32.const -1048576))
+          (i32.gt_s (local.get $sy) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.and
+          (i32.ne (i32.rem_u (local.get $dw) (local.get $sw)) (i32.const 0))
+          (i32.ne (i32.rem_u (local.get $sw) (local.get $dw)) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.and
+          (i32.ne (i32.rem_u (local.get $dh) (local.get $sh)) (i32.const 0))
+          (i32.ne (i32.rem_u (local.get $sh) (local.get $dh)) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $sx) (i32.const 0))
+          (i32.or (i32.lt_s (local.get $sy) (i32.const 0))
+            (i32.or (i64.gt_s (i64.add (i64.extend_i32_s (local.get $sx)) (i64.extend_i32_u (local.get $sw)))
+                (i64.extend_i32_u (i32.load offset=4 (local.get $src))))
+              (i64.gt_s (i64.add (i64.extend_i32_s (local.get $sy)) (i64.extend_i32_u (local.get $sh)))
+                (i64.extend_i32_u (i32.load offset=8 (local.get $src)))))))
+      (then (return (i32.const 0))))
+    (local.set $key (call $gdi_raster_swap_rb (i32.and (local.get $key) (i32.const 0xFFFFFF))))
+    ;; Extents are limited by representability and source bounds, not an
+    ;; arbitrary scaling cap. Keep x/y relative to the ORIGINAL destination
+    ;; rectangle so surface and region clips retain source phase.
+    (local.set $left (select (i32.sub (i32.const 0) (local.get $dx)) (i32.const 0)
+      (i32.lt_s (local.get $dx) (i32.const 0))))
+    (local.set $y (select (i32.sub (i32.const 0) (local.get $dy)) (i32.const 0)
+      (i32.lt_s (local.get $dy) (i32.const 0))))
+    (local.set $right (select (local.get $dw) (i32.sub (i32.load offset=4 (local.get $dst)) (local.get $dx))
+      (i32.lt_s (local.get $dw) (i32.sub (i32.load offset=4 (local.get $dst)) (local.get $dx)))))
+    (local.set $bottom (select (local.get $dh) (i32.sub (i32.load offset=8 (local.get $dst)) (local.get $dy))
+      (i32.lt_s (local.get $dh) (i32.sub (i32.load offset=8 (local.get $dst)) (local.get $dy)))))
+    (if (i32.or (i32.ge_s (local.get $left) (local.get $right))
+          (i32.ge_s (local.get $y) (local.get $bottom))) (then (return (i32.const 1))))
+    (block $rows_done (loop $rows
+      (br_if $rows_done (i32.ge_s (local.get $y) (local.get $bottom)))
+      (local.set $x (local.get $left))
+      (local.set $ty (i32.add (local.get $dy) (local.get $y)))
+      (local.set $py (i32.add (local.get $sy) (i32.wrap_i64 (i64.div_u
+        (i64.mul (i64.extend_i32_u (local.get $y)) (i64.extend_i32_u (local.get $sh)))
+        (i64.extend_i32_u (local.get $dh))))))
+      (block $cols_done (loop $cols
+        (br_if $cols_done (i32.ge_s (local.get $x) (local.get $right)))
+        (local.set $tx (i32.add (local.get $dx) (local.get $x)))
+        (if (call $gdi_raster_clip_visible (local.get $dst_hdc) (local.get $dst) (local.get $tx) (local.get $ty))
+          (then
+            (local.set $px (i32.add (local.get $sx) (i32.wrap_i64 (i64.div_u
+              (i64.mul (i64.extend_i32_u (local.get $x)) (i64.extend_i32_u (local.get $sw)))
+              (i64.extend_i32_u (local.get $dw))))))
+            (local.set $color (call $gdi_raster_read (local.get $src) (local.get $px) (local.get $py)))
+            (if (i32.ne (local.get $color) (local.get $key))
+              (then
+                (drop (call $gdi_raster_write (local.get $dst) (local.get $tx) (local.get $ty) (local.get $color)))
+                ;; The public contract copies alpha for 32-bpp sources; this
+                ;; is color-key transparency, never alpha blending.
+                (if (i32.and (i32.eq (i32.load offset=16 (local.get $src)) (i32.const 32))
+                      (i32.eq (i32.load offset=16 (local.get $dst)) (i32.const 32)))
+                  (then (i32.store8 offset=3
+                    (call $gdi_raster_pixel_ptr (local.get $dst) (local.get $tx) (local.get $ty))
+                    (i32.load8_u offset=3 (call $gdi_raster_pixel_ptr (local.get $src) (local.get $px) (local.get $py))))))))))
+        (local.set $x (i32.add (local.get $x) (i32.const 1)))
+        (br $cols)))
+      (local.set $y (i32.add (local.get $y) (i32.const 1)))
+      (br $rows)))
+    (call $gdi_geometry_present (local.get $dst_hdc) (local.get $dst)
+      (i32.add (local.get $dx) (local.get $left))
+      (select (i32.const 0) (local.get $dy) (i32.lt_s (local.get $dy) (i32.const 0)))
+      (i32.add (local.get $dx) (local.get $right)) (i32.add (local.get $dy) (local.get $bottom)))
     (i32.const 1))
 
   (func $gdi_hdc_transparent_blt
@@ -7796,3 +8010,193 @@
               (load.field.memarg GdiBitmap height (local.get $record))))))))
     (call $host_gdi_surface_upload (local.get $id) (local.get $left) (local.get $top)
       (local.get $right) (local.get $bottom)))
+
+  ;; ScrollDC: https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-scrolldc
+  ;; Support identity mappings and translated MM_TEXT. In particular dx/dy are
+  ;; device units, never transformed through BitBlt's logical HDC adapter.
+  ;; Every fallible region operation precedes pixels and caller outputs.
+  (func $gdi_scrolldc (param $hdc i32) (param $dx i32) (param $dy i32)
+      (param $scroll i32) (param $clip i32) (param $hrgn i32) (param $rect i32) (result i32)
+    (local $desc i32) (local $dc i32) (local $size i32) (local $p i32)
+    (local $l i32) (local $t i32) (local $r i32) (local $b i32)
+    (local $cl i32) (local $ct i32) (local $cr i32) (local $cb i32)
+    (local $ml i32) (local $mt i32) (local $mr i32) (local $mb i32)
+    (local $area i32) (local $moved i32) (local $exposed i32) (local $record i32)
+    (local $ok i32) (local $tx i32) (local $ty i32)
+    (global.set $last_error (i32.const 6))
+    (local.set $dc (call $gdi_dc_state_entry (local.get $hdc) (i32.const 0)))
+    (if (i32.eqz (local.get $dc)) (then (return (i32.const 0))))
+    (if (i32.and (i32.ne (local.get $hrgn) (i32.const 0))
+          (i32.eqz (call $gdi_rgn_record (local.get $hrgn))))
+      (then (return (i32.const 0))))
+    (global.set $last_error (i32.const 50)) ;; ERROR_NOT_SUPPORTED
+    ;; The documented output is client coordinates. Whole-window DCs also
+    ;; include nonclient bits; do not guess their exposure coordinate contract.
+    (if (i32.lt_s (load.field.memarg GdiDcState window_binding (local.get $dc)) (i32.const 0))
+      (then (return (i32.const 0))))
+    ;; Locked window draws accumulate lock damage in the common raster path;
+    ;; leave that state untouched by explicitly refusing this unsupported case.
+    (if (call $window_update_lock_covers
+          (i32.and (load.field.memarg GdiDcState window_binding (local.get $dc)) (i32.const 0x7FFFFFFF)))
+      (then (return (i32.const 0))))
+    (local.set $desc (global.get $GDI_LINE_DESC))
+    (if (i32.eqz (call $gdi_surface_descriptor (local.get $hdc) (local.get $desc)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_raster_surface_valid (local.get $desc)))
+      (then (return (i32.const 0))))
+    ;; Retain the published zero-origin identity path in other mapping modes;
+    ;; only MM_TEXT gains origin translation. The extent guards still reject scale.
+    (if (i32.and
+          (i32.ne (load.field.memarg GdiDcState map_mode (local.get $dc)) (i32.const 1))
+          (i32.ne (i32.or
+            (i32.or (i32.load offset=32 (local.get $desc)) (i32.load offset=36 (local.get $desc)))
+            (i32.or (i32.load offset=48 (local.get $desc)) (i32.load offset=52 (local.get $desc)))) (i32.const 0)))
+      (then (return (i32.const 0))))
+    ;; Validate before subtraction so even canceling extreme origins cannot wrap.
+    (if (i32.eqz (call $gdi_scrolldc_coord (i32.load offset=32 (local.get $desc)))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (i32.load offset=36 (local.get $desc)))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (i32.load offset=48 (local.get $desc)))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (i32.load offset=52 (local.get $desc)))) (then (return (i32.const 0))))
+    (local.set $tx (i32.sub (i32.load offset=48 (local.get $desc)) (i32.load offset=32 (local.get $desc))))
+    (local.set $ty (i32.sub (i32.load offset=52 (local.get $desc)) (i32.load offset=36 (local.get $desc))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $tx))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $ty))) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (i32.load offset=40 (local.get $desc))) (i32.ne (i32.load offset=40 (local.get $desc)) (i32.load offset=56 (local.get $desc)))) (then (return (i32.const 0))))
+    (if (i32.or (i32.eqz (i32.load offset=44 (local.get $desc))) (i32.ne (i32.load offset=44 (local.get $desc)) (i32.load offset=60 (local.get $desc)))) (then (return (i32.const 0))))
+    (local.set $size (call $gdi_dc_target_size (local.get $hdc)))
+    (local.set $r (i32.and (local.get $size) (i32.const 0xFFFF)))
+    (local.set $b (i32.shr_u (local.get $size) (i32.const 16)))
+    (local.set $cr (local.get $r)) (local.set $cb (local.get $b))
+    (if (local.get $scroll) (then
+      (local.set $l (call $gl32 (i32.add (local.get $scroll) (i32.const 0))))
+      (local.set $t (call $gl32 (i32.add (local.get $scroll) (i32.const 4))))
+      (local.set $r (call $gl32 (i32.add (local.get $scroll) (i32.const 8))))
+      (local.set $b (call $gl32 (i32.add (local.get $scroll) (i32.const 12))))
+    ))
+    (if (local.get $clip) (then
+      (local.set $cl (call $gl32 (i32.add (local.get $clip) (i32.const 0))))
+      (local.set $ct (call $gl32 (i32.add (local.get $clip) (i32.const 4))))
+      (local.set $cr (call $gl32 (i32.add (local.get $clip) (i32.const 8))))
+      (local.set $cb (call $gl32 (i32.add (local.get $clip) (i32.const 12))))
+    ))
+    (if (i32.or (i32.lt_s (local.get $l) (i32.const -1048576)) (i32.gt_s (local.get $l) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $t) (i32.const -1048576)) (i32.gt_s (local.get $t) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $r) (i32.const -1048576)) (i32.gt_s (local.get $r) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $b) (i32.const -1048576)) (i32.gt_s (local.get $b) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $cl) (i32.const -1048576)) (i32.gt_s (local.get $cl) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $ct) (i32.const -1048576)) (i32.gt_s (local.get $ct) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $cr) (i32.const -1048576)) (i32.gt_s (local.get $cr) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $cb) (i32.const -1048576)) (i32.gt_s (local.get $cb) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $dx) (i32.const -1048576)) (i32.gt_s (local.get $dx) (i32.const 1048576))) (then (return (i32.const 0))))
+    (if (i32.or (i32.lt_s (local.get $dy) (i32.const -1048576)) (i32.gt_s (local.get $dy) (i32.const 1048576))) (then (return (i32.const 0))))
+    ;; RECT inputs are logical; NULL defaults already describe the full client
+    ;; area in device coordinates. Clip regions and outputs are device/client
+    ;; coordinates, independent of the HDC mapping and shared-surface origin.
+    (if (local.get $scroll) (then
+      (local.set $l (i32.add (local.get $l) (local.get $tx)))
+      (local.set $t (i32.add (local.get $t) (local.get $ty)))
+      (local.set $r (i32.add (local.get $r) (local.get $tx)))
+      (local.set $b (i32.add (local.get $b) (local.get $ty)))
+    ))
+    (if (local.get $clip) (then
+      (local.set $cl (i32.add (local.get $cl) (local.get $tx)))
+      (local.set $ct (i32.add (local.get $ct) (local.get $ty)))
+      (local.set $cr (i32.add (local.get $cr) (local.get $tx)))
+      (local.set $cb (i32.add (local.get $cb) (local.get $ty)))
+    ))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $l))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $t))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $r))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $b))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $cl))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $ct))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $cr))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_scrolldc_coord (local.get $cb))) (then (return (i32.const 0))))
+    (if (i32.lt_s (local.get $l) (i32.const 0)) (then (local.set $l (i32.const 0))))
+    (if (i32.lt_s (local.get $t) (i32.const 0)) (then (local.set $t (i32.const 0))))
+    (if (i32.gt_s (local.get $r) (i32.and (local.get $size) (i32.const 0xFFFF)))
+      (then (local.set $r (i32.and (local.get $size) (i32.const 0xFFFF)))))
+    (if (i32.gt_s (local.get $b) (i32.shr_u (local.get $size) (i32.const 16)))
+      (then (local.set $b (i32.shr_u (local.get $size) (i32.const 16)))))
+    (if (i32.lt_s (local.get $r) (local.get $l)) (then (local.set $r (local.get $l))))
+    (if (i32.lt_s (local.get $b) (local.get $t)) (then (local.set $b (local.get $t))))
+    (local.set $ml (i32.add (local.get $l) (local.get $dx)))
+    (local.set $mt (i32.add (local.get $t) (local.get $dy)))
+    (local.set $mr (i32.add (local.get $r) (local.get $dx)))
+    (local.set $mb (i32.add (local.get $b) (local.get $dy)))
+    (if (i32.lt_s (local.get $l) (local.get $cl)) (then (local.set $l (local.get $cl))))
+    (if (i32.lt_s (local.get $t) (local.get $ct)) (then (local.set $t (local.get $ct))))
+    (if (i32.gt_s (local.get $r) (local.get $cr)) (then (local.set $r (local.get $cr))))
+    (if (i32.gt_s (local.get $b) (local.get $cb)) (then (local.set $b (local.get $cb))))
+    (global.set $last_error (i32.const 8))
+    (block $fail
+      (if (i32.or (local.get $hrgn) (local.get $rect)) (then
+        (local.set $exposed (call $gdi_dc_effective_clip_region (local.get $hdc)))
+        (br_if $fail (i32.eqz (local.get $exposed)))
+        (local.set $area (call $gdi_scrolldc_region (local.get $l) (local.get $t) (local.get $r) (local.get $b)))
+        (br_if $fail (i32.eqz (local.get $area)))
+        (br_if $fail (i32.eqz (call $gdi_rgn_combine (local.get $exposed) (local.get $exposed) (local.get $area) (i32.const 1))))
+        (local.set $moved (call $gdi_scrolldc_region (local.get $ml) (local.get $mt) (local.get $mr) (local.get $mb)))
+        (br_if $fail (i32.eqz (local.get $moved)))
+        (br_if $fail (i32.eqz (call $gdi_rgn_combine (local.get $exposed) (local.get $exposed) (local.get $moved) (i32.const 4))))
+      ))
+      (if (i32.lt_s (local.get $l) (local.get $ml)) (then (local.set $l (local.get $ml))))
+      (if (i32.lt_s (local.get $t) (local.get $mt)) (then (local.set $t (local.get $mt))))
+      (if (i32.gt_s (local.get $r) (local.get $mr)) (then (local.set $r (local.get $mr))))
+      (if (i32.gt_s (local.get $b) (local.get $mb)) (then (local.set $b (local.get $mb))))
+      (if (i32.and (i32.gt_s (local.get $r) (local.get $l)) (i32.gt_s (local.get $b) (local.get $t))) (then
+        ;; One traversal retains memmove ordering across a complex clip.
+        (br_if $fail (i32.eqz (call $gdi_raster_bitblt
+          (local.get $hdc) (local.get $hdc) (local.get $desc)
+          (i32.add (local.get $l) (i32.load offset=72 (local.get $desc)))
+          (i32.add (local.get $t) (i32.load offset=76 (local.get $desc)))
+          (i32.sub (local.get $r) (local.get $l)) (i32.sub (local.get $b) (local.get $t))
+          (local.get $desc)
+          (i32.sub (i32.add (local.get $l) (i32.load offset=72 (local.get $desc))) (local.get $dx))
+          (i32.sub (i32.add (local.get $t) (i32.load offset=76 (local.get $desc))) (local.get $dy))
+          (i32.const 0) (i32.const 0x00CC0020))))
+        (call $gdi_geometry_present (local.get $hdc) (local.get $desc)
+          (i32.add (local.get $l) (i32.load offset=72 (local.get $desc)))
+          (i32.add (local.get $t) (i32.load offset=76 (local.get $desc)))
+          (i32.add (local.get $r) (i32.load offset=72 (local.get $desc)))
+          (i32.add (local.get $b) (i32.load offset=76 (local.get $desc))))
+      ))
+      (if (local.get $exposed) (then
+        (local.set $record (call $gdi_rgn_record (local.get $exposed)))
+        ;; Copying a validated record of <= MAX_RECTS cannot allocate or fail.
+        (if (local.get $hrgn) (then (drop (call $gdi_rgn_set_buffer
+          (call $gdi_rgn_record (local.get $hrgn))
+          (call $gdi_rgn_bands (local.get $record)) (i32.load offset=28 (local.get $record))))))
+        (if (local.get $rect) (then
+          (call $gs32 (i32.add (local.get $rect) (i32.const 0)) (i32.load offset=8 (local.get $record)))
+          (call $gs32 (i32.add (local.get $rect) (i32.const 4)) (i32.load offset=12 (local.get $record)))
+          (call $gs32 (i32.add (local.get $rect) (i32.const 8)) (i32.load offset=16 (local.get $record)))
+          (call $gs32 (i32.add (local.get $rect) (i32.const 12)) (i32.load offset=20 (local.get $record)))
+        ))
+      ))
+      (local.set $ok (i32.const 1))
+    )
+    (if (local.get $exposed) (then (drop (call $gdi_rgn_delete (local.get $exposed)))))
+    (if (local.get $area) (then (drop (call $gdi_rgn_delete (local.get $area)))))
+    (if (local.get $moved) (then (drop (call $gdi_rgn_delete (local.get $moved)))))
+    (local.get $ok))
+
+  ;; Bound ScrollDC translation arithmetic before allocating or writing.
+  (func $gdi_scrolldc_coord (param $value i32) (result i32)
+    (i32.and (i32.ge_s (local.get $value) (i32.const -1048576))
+      (i32.le_s (local.get $value) (i32.const 1048576))))
+
+  ;; Intersections keep reversed/empty bounds empty; CreateRectRgn normalizes.
+  (func $gdi_scrolldc_region (param $l i32) (param $t i32) (param $r i32) (param $b i32) (result i32)
+    (if (i32.or (i32.ge_s (local.get $l) (local.get $r)) (i32.ge_s (local.get $t) (local.get $b)))
+      (then (local.set $r (local.get $l)) (local.set $b (local.get $t))))
+    (call $gdi_rgn_alloc_rect (local.get $l) (local.get $t) (local.get $r) (local.get $b)))
+
+  ;; ScrollDC(hdc, dx, dy, scroll, clip, hrgnUpdate, rectUpdate) -> BOOL.
+  (func $handle_ScrollDC (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (i32.store offset=0 (global.get $reg_base)
+      (call $gdi_scrolldc (local.get $arg0) (local.get $arg1) (local.get $arg2)
+        (local.get $arg3) (local.get $arg4)
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28)))))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 32))))

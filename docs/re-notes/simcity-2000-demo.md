@@ -471,3 +471,622 @@ recorded at the default 32px zoom instead of the whole-map view.
 Before run: scratch/runs/20261009T0010Z-simcity-truecolor-before. Final run: scratch/runs/20261009T0048Z-simcity-indexed-desktop. Original fixture, fresh Chrome151 on isolated bx_jhtwtuhf, ordinary Load Demo City and centering click; no guest memory writes. Warning absent, simulation advances and viewport responds. Over34.55seconds,31 physical palette entries changed and4116/20000 water-crop pixels changed. All seven live windows use8-bit backing. Reviewed launcher, city and budget-dialog screenshots are in the run.
 
 Canonical build and indexed-desktop, palette and window-surface regressions pass. Tested module SHA256: 7c0734dbc1670ea141e8e90f0fc5422be061848cd434c84f03d281b609a26b9e. Source pins and original fixture are preserved with the captures. Browser exited cleanly and boat stopped. FPS/audio were not measured; foreground/background palette arbitration and depth-only ChangeDisplaySettings remain outside this change.
+
+## Load menu mouse capture (2026-11-30)
+
+Ordinary Load Demo City presses were blocked by stale capture on the disabled
+main window (`0x10001`), before renderer hit testing could reach the menu.
+Mouse-move and mouse-up still arrived at the owner, while Enter loaded the city.
+This was USER behavior, not CLI scheduling: EnableWindow(FALSE) omitted
+WM_CANCELMODE, and DefWindowProc omitted that message's capture release. Both
+are now implemented; sending the notification alone left the failure intact.
+
+Evidence: `scratch/runs/20261130-simcity-mouse-load/`. The strengthened original
+`test/test-simcity2000-gameplay.js` fails against the pre-fix USER code with
+capture still on the main window. On the fix it observes the native Load Demo
+City button pressed by DOWN and released by UP, loads DEMOCITY, and rotates
+37.4% of the map's palette indices (animation alone changes no indices).
+`test/test-enable-window.js` covers synchronous cancellation before WM_ENABLE,
+repeated disable, and default capture release without releasing another window.
+
+## Ordinary mouse road placement (2026-11-30)
+
+Verified with the retained exact module from the mouse-load fix, in a fresh
+finite native scope: `scratch/runs/20261130-simcity-city-building/`. No further
+emulator defect or source change was needed. Load DEMOCITY with the ordinary
+button at (315,148), then press/release the Road palette button at (98,146).
+After 150 batches the status bar says `Road $10`. Press/release at (230,187)
+on the empty peninsula east of the palette: XBLD tile (66,106) changes from
+0 to 0x1d (road), and the title funds decrease from $967,006 to $966,996.
+The new grey road tile is visible in `04-road-built.png`.
+
+Moving the pointer away, rotating left at (110,262), rotating right at
+(145,262), and waiting through September preserves both the tile value 0x1d
+and $966,996 funds. `05-road-persists-after-redraw.png` shows it after the
+full view redraws. Palette animation alone cannot explain this stored tile
+change. The running city also changes unrelated developed tiles at month
+boundaries; those are recorded separately from the one new road tile.
+
+## Ordinary residential zoning, power and development (2026-11-30)
+
+Fresh scoped evidence: `scratch/runs/20261130-simcity-zone-finish/`, using the
+same retained mouse-load module. No additional emulator change was needed.
+After loading DEMOCITY, center with (25,135), then (35,110), and select Dense
+Residential at (98,176). Zoning needs a drag, not a stationary click. With
+this view, drag (256,166) to (258,167): tile (68,73) changes XZON 0 -> 2.
+The immediately adjacent September captures (`17-connected-before.png` and
+`18-connected-zoned.png`) show funds $966,956 -> $966,946, exactly $10.
+Earlier calibration rezoned existing residential tiles and placed another
+tile; those costs are separate and are not attributed to this action.
+
+Before placement the target has XBLD/XZON/XBIT/XTER all zero. Road (69,73)
+has XBLD 0x2b, and developed building (68,72) has XBLD 0x9c, XBIT 0xf0.
+Read-only layer analysis finds a continuous four-neighbor path of 27 powered
+tiles from that building to plant tile (72,90); the exact route is retained
+in `power-route-before.json`. No guest memory was written.
+
+After pointer withdrawal, rotate left at (110,262), wait 500 batches, rotate
+right at (145,262), and wait another 500. By December the new zone has
+developed: (68,73) has XBLD 0x74, XZON 0xf2 (residential low nibble retained),
+and XBIT 0xf0 (including powered 0x40). Funds remain $966,946, and
+`19-connected-persists.png` shows the resulting city. This proves in-session
+zoning persistence and development, not save/reload persistence. The earlier
+zone-power predecessor ended under SIGTERM; its scope was closed before this
+fresh run, with a no-leak receipt and no endpoint reuse.
+
+## Ordinary pipe placement and working water service (2026-11-30)
+
+Successful gameplay is retained in `scratch/runs/20261130-simcity-water-service/`;
+completion analysis and cleanup are in `scratch/runs/20261130-simcity-water-complete/`.
+This uses the mouse-load module SHA-256
+`cc9708a297a590cb418ce1fd0b56516f5ad22106f5435b29dfee1369458211ee`,
+Node v24.18.1, and the original demo. No additional production change or
+gameplay replay was needed. Requests contain ordinary mouse events and
+read-only layer inspection; no guest memory was written.
+
+Load and center DEMOCITY as above. Hold the water palette button at (125,116)
+to open its tools, release, then select Pipes at (161,130). The underground
+view shows `Pipes $3`. A calibration click at (288,158) places a separate
+pipe at (66,74), costing $3 ($967,006 -> $967,003). Next drag from (320,126)
+through (304,134), (288,142), (272,150), (256,158) to (240,166), stepping
+between events. This connects existing pipe (63,73) through (64..68,73),
+costing $18 ($967,003 -> $966,985), including the starting tile. Read-only
+XUND differences record the five new tiles and junction changes.
+
+Click (224,158) to extend into existing residential tile (68,72): XUND
+changes 0 -> 0x11 and funds $966,985 -> $966,982, exactly $3.
+`08-residential-pipe.png` and replies 6/7 retain this isolated placement.
+The adjacent pipe at (68,73) becomes junction 0x19. Select Dense Residential
+at (98,176) to return to the surface, then drag (256,166) to (258,167).
+Tile (68,73) changes XZON 0 -> 2 for $10 ($966,982 -> $966,972).
+
+Withdraw the pointer, rotate left at (110,262), wait 500 batches, rotate
+right at (145,262), and wait 500 more. In December, reply 10 records unchanged
+XUND for the whole map, including this route; (68,73) has developed to
+XBLD 0x89, XZON 0xf2, XBIT 0xf0. Funds remain $966,972.
+Right-click (256,166), then choose Query Tile at (301,198).
+`13-watered-query.png`, inspected directly, shows Residential high-density
+Construction with **Powered: Yes** and **Watered: Yes**, December 1982 and
+$966,972. This proves working water service and persistence through rotation,
+redraw and simulation development within the session; save/reload was not tested.
+
+The successful water-service runtime exited 0 with `leaked: false`. Its agent
+was later terminated, and the water-finish successor was also interrupted.
+Completion closed the successor's exact inherited supervisor identity with
+SIGTERM: its receipt reports `leaked: false`, and the supervisor, watchdog,
+drive, tracked runtime child and board watcher are absent. No stale endpoint
+was contacted and no box was created. Original captures, requests, replies,
+module and provenance remain in their original run directories.
+
+## Demo save restriction and ordinary road demolition (2026-11-30)
+
+Fresh finite native evidence: `scratch/runs/20261130-simcity-save-load/`.
+The original demo intentionally disables saving. Opening File with ordinary
+mouse input shows only Exit (`02-file-menu.png`). Ordinary Ctrl+S displays
+the game's own dialog: "Loading and Saving have been disabled."
+`03-save-shortcut.png` was inspected directly; the same text is present in
+the original executable. No Save/Save As filename dialog was available, no
+save file was created, and save/reload persistence is **not established**.
+An optional Ctrl+L attempt produced no modal and supplies no additional proof.
+
+The authorized fallback proved a new complete gameplay action without an
+emulator change. Load original DEMOCITY using the ordinary launcher button,
+dismiss the save restriction with its OK button, select Road at (98,146),
+and click (230,187). Tile (66,106) changes XBLD 0 -> 0x1d; funds decrease
+exactly $10, from $967,006 to $966,996 (`05-road-built.png`). Select
+Demolish/Clear at (98,86), whose status bar shows $1. Clicking the road once
+changes XBLD 0x1d -> 4 (visible rubble) for exactly $1, leaving $966,995
+(`07-road-bulldozed.png`). Clicking it again clears the rubble, XBLD 4 -> 0,
+for another $1, leaving $966,994.
+
+Withdraw the pointer and rotate left, wait 500 batches, rotate right, and
+wait 500 more. `09-terrain-after-redraw.png` shows empty terrain in October
+1982 with $966,994. Read-only XBLD/XZON/XBIT/XUND/XTER values at (66,106)
+are all zero, identical to the original tile; the entire XTER and XUND
+layers also match. Unrelated developed tiles change during simulation.
+The retained initial extra whole-map XZON equality audit fails on those
+unrelated changes; it remains unchanged beside the passing focused target,
+cost, redraw, and terrain checks. No guest memory or save data was written.
+
+This uses the retained mouse-load module SHA-256
+`cc9708a297a590cb418ce1fd0b56516f5ad22106f5435b29dfee1369458211ee`
+and Node v24.18.1. The native runtime and supervisor exited 0 with
+`leaked: false`. The outer launcher returned SIGTERM/143 after the runtime
+completed, before writing its helper-wait callback receipt; the actual wait
+and this limitation are recorded. Independent process inspection confirms
+the supervisor, runtime, driver, watchdog, and board watcher are absent.
+All temporary defaults were disk-backed, and no browser or box was created.
+## Benchmark gameplay route (branch clock, 2026-11-30)
+
+`--app=simcity2000_demo --batch-size=20000 --tick-ms-per-batch=16
+--branch-clock --quiet-api --stuck-after=0 --no-close --max-batches=7000
+--cpu-window=2800:7000`.
+
+**The documented launcher click no longer worked on the CLI** when this
+route was recorded (block clock too): `700:mousedown:315:148` arrived at the
+frame hwnd `0x10001`, and later clicks on the map (Centering Tool) did
+nothing either. That was the stale capture fixed in "Load menu mouse
+capture" above; the route keeps the keyboard path so its numbers stay
+comparable. Keyboard works:
+
+| batch | input | effect |
+|---|---|---|
+| 25 | `dlg-cmd:1` | Video Warning |
+| 1600/1605 | keydown/keyup 13 | Load Demo City (default button); city live by ~2500 |
+| 3000 + 400k | arrow held 100 batches (L,U,L,D,R,U,L,D,R,U) | scrolls the map |
+| 3000 + 400k + 160 / +280 | Enter tap | dismisses the January budget window (pauses the sim) |
+
+Frames: b2805 May 1982 coast and water; b4900 Nov 1982 scrolled to land
+with a lake and a power plant; b6580 May 1983 (budget window already
+dismissed); end Jun 1983, another scrolled view. Box: window 33.0 s user,
+run 48.8 s; `Stats: 43902163 API calls, 7000 batches` (PeekMessage-bound);
+end sha `b88cb76e...`, identical over two plain runs and both uop-opt arms.
+
+## Ordinary School construction (2026-11-30)
+
+Proved in one fresh finite native run:
+`scratch/runs/20261130-simcity-school-construction/`. The explicitly selected
+accepted baseline module is SHA-256
+`855f046c7a81f7a59fcb2db9a0742c3fda5366f712c0f7db2362512e4ac714f5`,
+retained from `20261130-directdraw-caps-output/baseline.wasm`, with published
+`6a22dc4d449` provenance. **This module differs from current uncommitted
+source.** The rejected GetCaps source WIP remained frozen: no compilation,
+source fix, or execution of that WIP occurred. No guest writes, seeded save,
+cheat, Wine reference, or media copy was used.
+
+Load DEMOCITY at (315,148), center with (25,135), then (35,110), and click
+the horizontal left scroll arrow (15,442) twice. Full screenshots confirm the
+same road/rail landmarks as the earlier calibrated fire run. Right-click
+(358,386), then choose Query Tile at (400,417): the normal dialog reports
+Clear terrain, 50 feet. Read-only inspection of its original call frame
+confirms tile (87,81), origin (432,-949), and the calibrated flat-ground model
+`sx=454+16*(y-x), sy=-958+8*(x+y)`. Before construction, all nine tiles at
+x86..88/y80..82 have XBLD/XZON/XBIT/XUND/XTER=0 and altitude4.
+
+After closing the query, hold the education palette's graduation cap
+(98,206) while advancing the guest. The full fly-out lists School, College,
+Library, Museum; choose its first row at (145,221). The status bar explicitly
+shows **School $250**, with funds $967,006. The initial brief holds did not
+show the fly-out; screenshot07 still showed Centering Tool, while08/09 showed
+School $250. Request8's longer hold exposed the actual menu, not a guessed
+service offset. Screenshot10 and `school-menu.json` retain its labels/IDs.
+
+The first short drag (358,386)->(360,387) produced only a blue preview and no
+debit; this failed action is retained. Request11 holds within that same tile,
+alternating those two points twenty times, with an independent physical UP
+after 2800ms. It constructs exactly one 3x3 School: nine tiles become XBLD
+0xd6, and the total School tile count increases by nine. Funds change from
+$967,006 to $966,756, exactly the displayed **$250**, before January's budget.
+Full screenshots14/15 show the completed building while held and released.
+
+January's budget interrupts the first attempted rotation (screenshots16/17);
+those captures do not prove rotation. Dismiss Done at (461,59), withdraw the
+pointer to (550,60), then rotate left at (110,262) and advance500 batches.
+Screenshot19 shows the School at the right edge; its nine stored tiles have
+rotated under `(x,y)->(127-y,x)`. Rotate right at (145,262), advance500, and
+withdraw the pointer again. Screenshot20 and read-only layers confirm the
+original footprint. Ordinary right-click (358,386), Query Tile (400,417),
+opens the normal building dialog named **School** (screenshot22), with the
+original query frame identifying the same tile. Close OK (415,330); the
+School remains visible through June1983 in screenshot23. Later funds
+$967,029 include the annual budget and are not the construction debit.
+This establishes in-session durability; saving remains disabled by the demo.
+
+All intended diagnostic expressions were checked against the exact production
+evaluator before launch, including renderer.canvas and schema fixtures. The
+actual atomic writer/reader passed eight slow requests, unique claims and
+duplicate rejection; independent finite UP releases passed with a stalled
+parent and key input. Every live step is at most32 batches. Native runtime,
+release helper, driver and actual supervisor wait all returned0; both runtime
+streams reached EOF, supervisor reported no leak, all recorded PIDs are absent,
+and the short disk-backed TMP was removed. No box was created. Exact source
+diffs, helper/media hashes, requests, selected full screenshots, recovery recipe,
+gameplay validation and closure receipts are retained in the run.
+
+## Ordinary Hospital construction and service budget (2026-11-30)
+
+Successful placement, persistence, ordinary query and budget inspection are
+retained in `scratch/runs/20261130-simcity-hospital-service/`. One fresh original
+DEMOCITY run used only accepted module SHA-256
+`855f046c7a81f7a59fcb2db9a0742c3fda5366f712c0f7db2362512e4ac714f5`
+from `20261130-directdraw-caps-output/baseline.wasm`, published `6a22dc4d449`
+provenance. **The module differs from current uncommitted source.** Rejected
+GetCaps WIP stayed frozen; no source changes, compilation or execution of that
+WIP occurred.
+
+The original city visibly reports **Hospitals Demanded** (full screenshot02).
+Center and scroll as above, reviewing the current full screenshots first.
+Ordinary right-click (358,386), Query Tile (400,417), reports Clear terrain,
+50 feet. Its original call frame independently identifies tile (87,81), origin
+(432,-949), giving `sx=454+16*(y-x), sy=-958+8*(x+y)`. All nine tiles at
+x86..88/y80..82 initially have XBLD/XZON/XBIT/XUND/XTER=0 and altitude4;
+`footprint-prerequisite.json` retains the complete footprint.
+
+Close the query at (315,325). Hold the service badge (126,206), advancing
+the guest with twenty same-position moves under an independent 2800ms UP.
+The visible fly-out lists Police, Fire Station, **Hospital**, Prison
+(screenshot07, `service-menu.json`). Select Hospital, command32877, at
+(171,261). Screenshot08 explicitly shows **Hospital $500**, funds $967,006,
+and Hospitals Demanded. This is actual selection, not an inferred tool offset.
+
+The first extended hold at the footprint still produces only a blue preview
+(screenshots09/10), with unchanged funds and no Hospital tiles added. Retain
+this failed action; unrelated city development continues. Repeating the
+ordinary same-tile hold, alternating (358,386)/(360,387) twenty times, builds
+exactly one Hospital (screenshots11/12). Nine tiles become XBLD0xd1; total
+Hospital tiles increase from0 to9. Funds fall **$967,006 -> $966,506**, exactly
+the displayed **$500**, by December1982, before the annual budget. Withdraw
+the pointer to (550,60); screenshot13 retains the completed building.
+
+Ordinary right-click/Query Tile on the same tile opens the normal editable
+name **Hospital** (screenshot15, original frame tile87,81). The dialog exposes
+no health statistics. Close OK (415,330); January1983's annual Budget opens.
+The visible **Health & Welfare** row shows **100%**, **-4** under
+`1983 Year End Expense`, and **-50** under `1984 Estimate` (screenshot16).
+Open its book at (442,284): the ledger lists January-November0 hospitals and
+December1 hospital, funding100%, cost-4, total-4 (screenshot17). Funding was
+inspected without adjustment. No population-health improvement, coverage,
+capacity, or causal demand change is established by placement or this ledger.
+
+The budget forecasts end-of-year funds **$966,767**, but closing its detail
+OK (315,370) and Done (461,59) leaves actual funds **$966,771**. This **$4
+discrepancy is unresolved**; preserve both observations, without claiming
+annual budget reconciliation or attributing a source defect. Later funds
+must not be used to calculate the construction debit.
+
+After the budget, withdraw the pointer and rotate left (110,262), advance500
+batches, then withdraw again. Screenshot20 shows the Hospital at the right
+edge; all nine tiles follow `(x,y)->(127-y,x)`. Rotate right (145,262),
+advance500 and withdraw: screenshot21 restores the original footprint.
+Ordinary Query Tile again identifies **Hospital** at87,81 (screenshot23).
+After closing it the Hospital persists into June1983 (screenshot24).
+This proves in-session durability; no save/reload was attempted.
+
+Before launch, the exact production evaluator and every intended diagnostic
+passed offline schema/binding checks, including renderer.canvas. Eight slow
+atomic requests passed sequential exactly-once claims and duplicate rejection;
+independent finite physical UP passed with a stalled parent and key input.
+Every live step was at most32 batches. The one finite native-supervise run
+closed normally: runtime0, both streams EOF, release0, driver0, actual
+supervisor wait0, no leak, all seven launch/runtime PIDs absent and owned disk
+TMP removed. Full screenshots were personally inspected. Exact inputs, source
+diffs, loaded-helper/media hashes, selected captures, validation, recovery and
+closure receipts remain in the run. No guest writes, cheats, seeded saves,
+Wine reference, worker, box, deployment, media copies or source archives.
+
+## Connected railway construction; incomplete final checks (2026-11-30)
+
+`scratch/runs/20261130-simcity-railway-preflight-ready/` proves ordinary
+connected track construction, released input, an exact pre-budget debit, and
+persistence through one actual left rotation. The scope was interrupted before
+restoration, a post-build Query, or the planned train observation. Those checks
+remain **unproved**; this is not full railway-task completion.
+
+One fresh original used only accepted module SHA-256
+`855f046c7a81f7a59fcb2db9a0742c3fda5366f712c0f7db2362512e4ac714f5`
+from `20261130-directdraw-caps-output/baseline.wasm`, published `6a22dc4d449`
+provenance. **The module differs from current uncommitted source.** The rejected
+GetCaps WIP remained frozen, without compilation, testing or execution of it.
+The earlier railway-connection run failed on the worker's malformed
+`{action:"mousemove:550:60"}` envelope. Its command-sequence successor passed
+offline but was terminated before construction. Both earlier scopes were
+closed; neither was adopted or contacted by this task.
+
+Load and center DEMOCITY as above, scroll left twice, select the actual Rail
+fly-out item32858 at (161,161), then center the map through the right-click
+menu at (610,305)/(615,316). Full screenshot08 displays **Rail $25**.
+Right-click (310,248), Query Tile (355,280): screenshot12 says **Railway**,
+50 feet, and the original call frame identifies endpoint (74,84), origin
+(128,-1007). The calibrated flat-ground mapping is
+`sx=150+16*(y-x), sy=-1016+8*(x+y)`. Existing track runs along y84 from
+x74 to84, including crossing IDs71 at x75 and78. Query (326,256)/(367,288)
+reports Clear terrain at (74,85). Read-only layers establish all three target
+tiles (74,85..87) have XBLD/XZON/XTER0, altitude4; XBIT48 and XUND0/0/16
+are retained explicitly rather than calling every layer empty.
+
+Close Query and reselect Rail. The first held drag from (310,248) through
+(326,256), (342,264), to (358,272) produces only a blue preview: screenshot17
+and layers retain $967,006 and no new track. Repeat the ordinary drag with
+twenty visited/repeated positions and independent 2800ms UP; exact events are
+in claimed13. Three new tiles become XBLD45 (`0x2d`), and the starting
+endpoint changes44 ->51 (`0x33`), forming the connecting corner. Funds fall
+**$967,006 -> $966,906**, exactly **$100** for the four-tile drag, including
+the existing starting tile. This is September1982, outside the annual budget.
+The complete pre/post layers retain unrelated city development separately.
+
+Use the validated `{cmd:"mousemove:550:60"}` envelope, then advance60.
+Screenshots19/20 show completed track with the pointer withdrawn; physical
+mouse mask0 and no held keys are recorded. Rotate left at (110,262), advance500:
+screenshot21 shows the changed view in November1982 with funds still$966,906.
+The stored track transforms under `(x,y)->(127-y,x)`: new tiles become
+(42,74), (41,74), (40,74), each ID44, and the corner becomes (43,74), ID50.
+Orientation-dependent IDs change with the view; this is actual stored track,
+not the earlier cursor preview. No train using the extension was established.
+
+Before launch the exact production parser/evaluator, renderer.canvas binding
+and diagnostic schemas passed offline, as did eight atomic slow requests with
+exactly-once claims, duplicate rejection and independent physical UP while the
+parent stalled. The entire29-request/473-command plan passed. The first left
+rotation succeeded before January, so the anticipated budget-dismiss/second-left
+branch was unnecessary; its revised27-request/443-command sequence also passed
+offline, but no further live request was made before termination was observed.
+
+The launcher stayed in tool session62223, which yielded and was polled with
+write_stdin. It received SIGTERM at23:55:32.621Z, approximately120.1seconds
+after launch, with sender **UNKNOWN**; the actual outer tool wait returned1.
+No emulator fault is established, and the unknown sender was not investigated.
+Runtime exited0 with both streams at EOF; release helper receivedSIGTERM,
+driver and actual supervisor wait returned1. The supervisor reports no leak;
+all seven recorded PIDs are absent and owned disk TMP was removed. No endpoint
+was contacted after terminal closure, and no second original was launched.
+All115 loaded helper pins and48 media files match; all21 complete screenshots
+were personally inspected. Exact inputs, module reference, source diffs,
+helper hashes, gameplay checks and closure receipts remain in the run.
+No guest writes, cheats, seeded saves, Wine, worker, box or deployment was used.
+
+## Ordinary Police station construction and service budget (2026-12-01)
+
+Completed in one fresh original DEMOCITY run:
+`scratch/runs/20261201-simcity-police-visible-construction/`. Only accepted
+module SHA-256
+`855f046c7a81f7a59fcb2db9a0742c3fda5366f712c0f7db2362512e4ac714f5`
+from `20261130-directdraw-caps-output/baseline.wasm` was executed, with
+published `6a22dc4d449` provenance. **This module differs from current
+uncommitted source.** Rejected GetCaps WIP remained frozen, without source
+fixes, compilation, tests or execution of that WIP. The earlier bound-snapshot
+run reached the Police flyout but closed before construction; it was neither
+adopted nor contacted. Its corrected `windows` eval route was reused; the
+unbound snapshot branch was not tested.
+
+Load DEMOCITY, center and scroll as in the School/Hospital routes above.
+Fresh full captures and ordinary right-click (358,386), Query Tile (400,417),
+show Clear terrain, 50 feet. The original query frame identifies (87,81),
+origin (432,-949), independently confirming
+`sx=454+16*(y-x), sy=-958+8*(x+y)`. All nine footprint tiles at
+x86..88/y80..82 initially have XBLD/XZON/XBIT/XUND/XTER0 and altitude4.
+
+Close Query (315,325), hold the service badge (126,206) with twenty
+same-position moves and independent 2800ms physical UP. Screenshot07 shows
+the actual Police/Fire Station/Hospital/Prison flyout, IDs32875..32878.
+Select Police at (171,221): screenshot08 displays **Police $500** and
+funds$967,006. The first held same-tile drag yields only a blue preview,
+unchanged funds and an empty footprint (screenshots09/10); this failed action
+is retained. Repeat the ordinary hold, alternating (358,386)/(360,387)
+twenty times with independent 2800ms UP. Exactly one Police station is built:
+the nine footprint tiles become **XBLD0xd2**, total Police tiles rise27 ->36,
+and funds fall **$967,006 -> $966,506**, exactly the displayed **$500**.
+Screenshots11/12 show construction in November and the released building in
+December1982, before the annual budget transition.
+
+Withdraw to (550,60), advance40: screenshot13 and stored layers retain the
+completed station. Physical mouse mask0 and no held keys are recorded.
+Ordinary right-click/Query Tile identifies **Police Station** at87,81
+(screenshot15). The dialog exposes an editable name, without staffing or crime
+statistics; its name was not changed.
+
+Close Query (415,330); January1983's Budget shows Police funding **70%**,
+year-end expense **-215**, next estimate **-280** (screenshots16/17).
+The saved plan's Police-book coordinate (442,206) is above the actual book;
+the corrected (442,219) branch passed the complete actual controller/parser/
+evaluator offline before live use. Screenshot18's Police ledger lists
+**3 stations January-November, 4 in December**, funding70% throughout,
+December cost-23 and total-215. Funding was inspected without adjustment.
+No staffing, service coverage or crime reduction is established.
+
+The budget predicts funds$966,765, but closing detail OK (315,370) and Done
+(461,59) leaves actual$966,770. This **$5 discrepancy is unresolved**;
+neither later funds nor that forecast is used for the construction debit.
+Rotate left (110,262), advance500 and withdraw: screenshot21 shows the
+station at the right edge in March1983; all nine tiles follow
+`(x,y)->(127-y,x)`. Rotate right (145,262), advance500 and withdraw:
+screenshot22 restores the original footprint in May. A second ordinary Query
+again says Police Station (screenshot24). Close it and advance200:
+screenshot25 retains the completed building in June1983. This establishes
+in-session durability only, without save/reload.
+
+All25 named full captures were personally inspected. Fresh eight-request
+atomic exactly-once/duplicate tests, independent UP with a stalled parent and
+key input, evaluator/schema checks, the complete19-request/467-command plan,
+the corrected budget branch, and exception/timeout closure passed offline.
+The absolute Node and absolute launcher identity were checked before spawn;
+a shell `node` argv0 mismatch was rejected before spawning, then the correct
+absolute invocation and setup-fault cleanup passed. Live:20 claims including
+quit,19 replies,23 independent UP acknowledgments,303 steps, maximum32.
+All115 loaded helper pins,6117 input pins and48 media files match.
+Native runtime, release helper, driver, actual supervisor wait and outer tool
+wait returned0; both runtime streams reached EOF, no leak was reported,
+all seven recorded PIDs are absent and owned disk TMP was removed.
+Exact hashes, source diff, helpers, requests, validation and recovery records
+remain in the run. No guest/resource/time/population writes, seeded save,
+Wine, worker, box, deployment, media copies or source archives were used.
+
+## Ordinary Prison construction through a queued menu command (2026-12-01)
+
+Completed selection, construction, exact debit, released durability, Query and
+budget inspection in `scratch/runs/20261201-simcity-prison-command-selection/`.
+One fresh original DEMOCITY used only accepted already-built baseline SHA-256
+`855f046c7a81f7a59fcb2db9a0742c3fda5366f712c0f7db2362512e4ac714f5`
+from `20261130-directdraw-caps-output/baseline.wasm`, published `6a22dc4d449`
+provenance. **This module differs from current uncommitted source.** Rejected
+GetCaps WIP remained frozen, without source fixes, compilation, tests or
+execution of that WIP. Earlier closed Prison scopes were never contacted.
+
+The changed selection route avoids holding a service flyout across tool latency.
+Inspect the retained actual Police-run service menu first: Prison is command
+**32878**. Production `post-cmd` selects the visible top-level window with a
+menu bar, then queues `WM_COMMAND` through `post_message_q`. Its exact parser
+and dispatch branch passed a harmless fixture, including target selection,
+fallback and full-queue rejection, before this original. After loading, centering,
+scrolling and closing the fresh terrain Query, read-only inspection independently
+identified the actual game frame **hwnd65537** as that target. Deliver ordinary
+`post-cmd:32878` and advance200. Full screenshot08 explicitly shows
+**Prison $3,000**, funds$967,006, before any placement input.
+
+Fresh Query at (358,386), Query Tile at (400,417), reports Clear terrain,
+50 feet; its original frame identifies tile(87,81), origin(432,-949).
+The mapping remains `sx=454+16*(y-x), sy=-958+8*(x+y)`. A fresh read-only
+49-tile audit retains the nearby road/rail rather than calling the whole area
+empty. All sixteen eventual footprint tiles **x86..89/y80..83** initially have
+XBLD/XZON/XBIT/XUND/XTER0 and altitude4.
+
+The first same-tile hold is preview-only: screenshots09/10, unchanged funds
+and no stored Prison tiles are retained. Repeat the ordinary hold, alternating
+(358,386)/(360,387) twenty times with an independent finite2800ms physical UP.
+Exactly one **4x4 Prison** is built: all sixteen tiles become **XBLD0xd8**,
+and the whole-map Prison tile count rises0 ->16. Funds fall
+**$967,006 -> $964,006**, exactly the displayed **$3,000**. Screenshot11 shows
+the building in November; released screenshot12 is December1982, before the
+annual budget. Withdraw to (550,60), advance40: screenshot13 and stored layers
+retain the completed building. Physical mouse mask0 and no held keys are recorded.
+
+Ordinary Query names it **Prison** in December (screenshot15); its editable
+name is left unchanged. This dialog exposes no prisoner or crime statistics.
+January's budget has no separate Prison row. Inspect its actual Police book
+at (442,219): the ledger shows **3 stations every month**, funding**70%**,
+December cost**-18**, total**-210**; the summary's Police estimate is**-210**.
+Screenshot18's inherited filename `18-prison-budget-detail.png` contains this
+**Police** ledger, not a Prison-specific expense table. Funding was not changed.
+No Prison staffing, capacity, prisoner count, crime reduction or other service
+effect was measured. Annual forecasts are excluded from the construction debit;
+forecast reconciliation is outside this investigation.
+
+Close the ledger and budget, withdraw, rotate left at (110,262), advance500
+and withdraw again. Screenshot21 shows the Prison at the right edge in
+March1983; all sixteen stored tiles follow `(x,y)->(127-y,x)`. Rotate right
+at (145,262), advance500 and withdraw: screenshot22 restores the footprint
+in May. A second ordinary Query again says Prison (screenshot24), at87,81.
+After closing it, screenshot25 shows June1983. The final extra request applies
+the pointer withdrawal, advances40 and captures screenshot26 with all scheduled
+input consumed, mouse mask0 and no held keys. All sixteen tiles persist.
+This establishes in-session durability; saving remains disabled by the demo.
+
+All26 full captures were personally inspected. Exact production evaluator,
+renderer.canvas/schema, complete19-request sequence, atomic8 exactly-once and
+duplicate rejection, independent finite UP under a stalled parent and key input,
+exception/timeout cleanup, absolute Node/absolute launcher identity, harmless0,
+and fault-after-first-spawn cleanup passed offline. The final withdrawal request
+also passed the actual parser/evaluator fixture before live delivery. Managed
+launch/runtime/release callbacks were installed before spawning; identities were
+persisted before assertions. Live:20 claims and20 replies,21 independent UP
+acknowledgments,281 steps, maximum32. All115 loaded helper pins,6122 input pins
+and48 media files matched; no pinned input drift was found.
+
+The original scope received **SIGTERM at01:00:56.033Z**, sender **UNKNOWN**,
+after242.559seconds and after the final gameplay reply. The driver records
+`scope closed` at01:00:56.116Z. The later quit attempt was rejected by the
+terminal guard before publication; no closed endpoint was contacted. No sender
+hunt, emulator-fault attribution, restart, adoption, extension or second original
+followed. Runtime returned0 with both streams EOF; release receivedSIGTERM,
+driver1, actual supervisor wait1 and actual outer tool wait1. The supervisor
+reports no leak; all seven original PIDs are absent and owned disk TMP was
+removed. This interrupted normal quit, after the gameplay checks were complete.
+All fixture children were awaited and absent. Hashes, requests/replies, source
+diffs, helper patches, recovery recipe and closure receipts remain in the run.
+No guest/resource/time/population writes, cheats, seeded save, Python, Wine,
+SHM, worker, box, deployment, media copies or source archives were used.
+
+## Stadium construction and Query; second Query interrupted (2026-12-01)
+
+`scratch/runs/20261201-simcity-stadium-construction/` establishes ordinary
+Stadium construction, exact debit, actual Query, rotation/restoration and
+in-session persistence through May1983. A second Query after rotation and
+normal quit were interrupted and remain **unproved**.
+
+One fresh original DEMOCITY used only accepted already-built baseline
+SHA-256 `855f046c7a81f7a59fcb2db9a0742c3fda5366f712c0f7db2362512e4ac714f5`
+from `20261130-directdraw-caps-output/baseline.wasm`, published `6a22dc4d449`
+provenance. **The module differs from current uncommitted source.** Rejected
+GetCaps WIP remained frozen, without fixes, compilation, tests or execution.
+
+Parse the retained `installed/simdemo.exe` resources with `tools/parse-rsrc.js`:
+RT_MENU136, REC lists Small Park32879, Big Park32880, Zoo32881,
+**Stadium32882**, Marina32883. `resource-mapping.json` records this mapping
+and executable/parser hashes. The proven production `post-cmd` parser and
+queued WM_COMMAND dispatch passed target/fallback/full-queue fixtures with
+this actual command before launch. Fresh read-only target inspection identifies
+frame65537; no hwnd was supplied to selection. `post-cmd:32882`, advance200,
+produces full screenshot08: **Stadium $5,000**, funds **$967,006**.
+
+The accepted load/center/scroll sequence passed actual setup checks and full
+capture hashes. Fresh ordinary terrain Query at (358,386)/(400,417) reports
+Clear terrain, 50 feet, tile(87,81), origin(432,-949), independently confirming
+`sx=454+16*(y-x), sy=-958+8*(x+y)`. A fresh289-tile read-only neighborhood
+audit and all map layers are retained. The footprint was derived from new
+stored tiles after construction, rather than inherited from Prison.
+
+The first same-tile hold is preview-only (screenshots09/10), with unchanged
+funds and no new Stadium tiles. Repeat the ordinary alternating
+(358,386)/(360,387) hold, twenty moves with independent finite2800ms UP.
+Sixteen new tiles become **XBLD0xd7**, x86..89/y80..83: a **4x4 Stadium**.
+All sixteen initially have five layers zero and altitude4. Whole-map Stadium
+tiles rise **16 ->32**, since DEMOCITY already contains another Stadium.
+Funds fall **$967,006 -> $962,006**, exactly **$5,000**, in November1982,
+outside the annual budget transition. A first offline analysis assertion
+mistakenly expected only16 whole-map tiles; the retained correction accounts
+for the existing16 and independently checks the new16.
+
+Construction opens **Pick a Team and Name It**. Screenshots11..15 retain this
+modal, not a finished rendered building or successful Query. The inherited
+context/Query inputs had no effect behind it. Pressing Done (321,294) with
+blank sport opens the actual error: select a valid sport even without a team
+name (screenshot27). Close OK (317,277), open sport (410,232), choose visible
+**Football** (310,254), then Done (321,294). Leave the team name blank.
+Each revised request passed the actual parser/evaluator fixture before use.
+Withdraw to (550,60), advance40: screenshot30 shows the finished Stadium in
+December1982, with scheduled queue0, physical mouse mask0 and no held keys.
+
+Ordinary right-click/Query Tile then opens the editable name **Stadium**
+(screenshot32), original frame tile87,81. No attendance, team performance or
+recreation statistics are exposed; Rename was not used. Close OK (415,330),
+advance500: January1983's actual Budget (screenshot33) has no separate Stadium
+or Recreation row. Funding was not adjusted; no popularity, service coverage,
+capacity, revenue or causal effects are established. Annual forecast amounts
+are excluded from the construction debit.
+
+Close Budget (461,59), rotate left (110,262), advance500, withdraw and advance40:
+screenshot34 shows March1983; all sixteen stored tiles transform by
+`(x,y)->(127-y,x)`. Rotate right (145,262), advance500, withdraw and advance40:
+screenshot35 shows the restored Stadium in May1983. Both rotations have
+independent physical UP acknowledgments. The acknowledged layer evaluations
+survive in `live.ndjson` and `request17-partial-layer-acks.json`; request17
+did not finish, so there is no invented complete reply. No save/reload occurred.
+
+The launcher received **SIGTERM at01:12:19.859Z**, sender **UNKNOWN**, after
+about188seconds, just after the restored capture/layers and before the next
+Query. The requester stopped on UNKNOWN identity; no further endpoint contact,
+sender hunt, restart, adoption, extension or second original followed. Runtime0,
+both streams EOF; releaseSIGTERM, driver1, actual supervisor wait1 and actual
+outer tool wait1. No leak; all seven original PIDs absent; owned disk TMP removed.
+
+All24 full captures were personally inspected. Production evaluator/canvas/schema,
+complete19-request fixture sequence, eight atomic exactly-once/duplicate checks,
+independent finite UP under parent stall and key input, harmless/fault-first-spawn,
+exception/timeout and awaited setup/mismatch cleanup passed offline, with fixture
+children awaited and absent. Live17claims/16complete replies,23UP,280steps,max32.
+All115loaded helpers,6123input pins and48media match; no input drift. One limitation:
+offline preparation used Node24.18.1, while the absolute original invocation used
+`/usr/bin/node`20.20.2. Absolute launch/runtime identities were persisted, but this
+was not same-engine preflight; the actual Node hash was recorded after closure.
+Exact hashes, source diffs, owned helper patches, recovery and closure receipts
+remain in the run. No guest/resource/time/population writes, cheats, seeded save,
+Python, Wine, SHM, workers, boxes, deployment, media copies or source archives.

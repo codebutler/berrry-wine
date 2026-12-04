@@ -476,16 +476,14 @@
 
   ;; 726: strcmp(s1, s2) — cdecl
   (func $handle_strcmp (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $wa1 i32) (local $wa2 i32) (local $c1 i32) (local $c2 i32)
-    (local.set $wa1 (call $g2w (local.get $arg0)))
-    (local.set $wa2 (call $g2w (local.get $arg1)))
+    (local $i i32) (local $c1 i32) (local $c2 i32)
     (block $d (loop $l
-      (local.set $c1 (i32.load8_u (local.get $wa1)))
-      (local.set $c2 (i32.load8_u (local.get $wa2)))
+      ;; Adjacent guest pages may have unrelated physical backing pages.
+      (local.set $c1 (call $gl8 (i32.add (local.get $arg0) (local.get $i))))
+      (local.set $c2 (call $gl8 (i32.add (local.get $arg1) (local.get $i))))
       (br_if $d (i32.ne (local.get $c1) (local.get $c2)))
       (br_if $d (i32.eqz (local.get $c1)))
-      (local.set $wa1 (i32.add (local.get $wa1) (i32.const 1)))
-      (local.set $wa2 (i32.add (local.get $wa2) (i32.const 1)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $l)))
     (i32.store offset=0 (global.get $reg_base) (i32.sub (local.get $c1) (local.get $c2)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
@@ -494,18 +492,17 @@
   ;; strncmp(s1, s2, count) — cdecl. Compare bytes as unsigned characters,
   ;; stopping at the first difference, a shared NUL, or count bytes.
   (func $handle_strncmp (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $wa1 i32) (local $wa2 i32) (local $i i32)
+    (local $i i32)
     (local $c1 i32) (local $c2 i32)
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (if (i32.eqz (local.get $arg2))
       (then
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (return)))
-    (local.set $wa1 (call $g2w (local.get $arg0)))
-    (local.set $wa2 (call $g2w (local.get $arg1)))
     (block $done (loop $compare
-      (local.set $c1 (i32.load8_u (i32.add (local.get $wa1) (local.get $i))))
-      (local.set $c2 (i32.load8_u (i32.add (local.get $wa2) (local.get $i))))
+      ;; Adjacent guest pages may have unrelated physical backing pages.
+      (local.set $c1 (call $gl8 (i32.add (local.get $arg0) (local.get $i))))
+      (local.set $c2 (call $gl8 (i32.add (local.get $arg1) (local.get $i))))
       (if (i32.ne (local.get $c1) (local.get $c2))
         (then
           (i32.store offset=0 (global.get $reg_base) (i32.sub (local.get $c1) (local.get $c2)))
@@ -2705,6 +2702,41 @@
     (call $crt_ctype_return (call $crt_is_space (i32.and (local.get $arg0) (i32.const 0xff))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4))))
 
+  ;; _ismbcspace(unsigned int c), legacy MSVCRT, cdecl. Single bytes use
+  ;; LC_CTYPE (the native CRT supports only C); packed characters use the
+  ;; multibyte page, initially the process ACP, like the existing _mbs* APIs.
+  ;; _setmbcp is not implemented. A real CRT export is not overridden here
+  ;; and therefore retains its own locale / _setmbcp machinery.
+  ;; Microsoft CRT 5.00.7022's packed path takes the low two bytes in lead/trail
+  ;; order, even when c > 0xffff. Never truncate c before the unsigned <=255
+  ;; branch. Microsoft WindowsBestFit tables map exactly one DBCS whitespace
+  ;; (U+3000) in each supported DBCS page; no other packed character is space.
+  ;; See docs/re-notes/warcraft3-ismbcspace-20261202.md for primary sources.
+  (func $handle__ismbcspace (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $space i32) (local $c i32) (local $cp i32)
+    (if (call $crt_locale_changed)
+      (then
+        (if (call $crt_fallback) (then (return)))
+        (call $crash_unimplemented (local.get $name_ptr))))
+    (if (i32.le_u (local.get $arg0) (i32.const 255))
+      (then
+        ;; _SPACE is 8; callers may rely only on zero versus nonzero.
+        (local.set $space (i32.shl (call $crt_is_space (local.get $arg0)) (i32.const 3))))
+      (else
+        (local.set $c (i32.and (local.get $arg0) (i32.const 0xffff)))
+        (local.set $cp (global.get $ansi_code_page))
+        (if (i32.eq (local.get $cp) (i32.const 932))
+          (then (local.set $space (i32.eq (local.get $c) (i32.const 0x8140)))))
+        (if (i32.or (i32.eq (local.get $cp) (i32.const 936))
+                    (i32.eq (local.get $cp) (i32.const 949)))
+          (then (local.set $space (i32.eq (local.get $c) (i32.const 0xa1a1)))))
+        (if (i32.eq (local.get $cp) (i32.const 950))
+          (then (local.set $space (i32.eq (local.get $c) (i32.const 0xa140)))))
+        (if (i32.eq (local.get $cp) (i32.const 1361))
+          (then (local.set $space (i32.eq (local.get $c) (i32.const 0xd931)))))))
+    (i32.store offset=0 (global.get $reg_base) (local.get $space))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4))))
+
   (func $handle_iscntrl (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (call $crt_ctype_return
       (i32.or
@@ -4638,4 +4670,90 @@
     (call $fpu_trace_exc (i32.and (global.get $fpu_sw) (i32.const 0xFF)) (i32.const 0))
     (call $fpu_reset (i32.const 0x027F))
     ;; void cdecl: preserve EAX; consume only the return address.
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4))))
+
+  ;; _clearfp(void): return FLOAT.H's abstract exception bits, then FCLEX.
+  ;; Unlike _fpreset, preserve CW, TOP, condition codes, tags and stack data.
+  ;; x87 IE/DE/ZE/OE/UE/PE -> CRT INVALID/DENORMAL/ZERODIVIDE/OVERFLOW/
+  ;; UNDERFLOW/INEXACT. SF/ES/busy and condition codes are not CRT flags.
+  (func $handle__clearfp (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $sw i32) (local $status i32)
+    (local.set $sw (global.get $fpu_sw))
+    (local.set $status (i32.or
+      (i32.shl (i32.and (local.get $sw) (i32.const 1)) (i32.const 4))
+      (i32.shl (i32.and (local.get $sw) (i32.const 2)) (i32.const 18))))
+    (local.set $status (i32.or (local.get $status)
+      (i32.shl (i32.and (local.get $sw) (i32.const 4)) (i32.const 1))))
+    (local.set $status (i32.or (local.get $status)
+      (i32.shr_u (i32.and (local.get $sw) (i32.const 8)) (i32.const 1))))
+    (local.set $status (i32.or (local.get $status)
+      (i32.shr_u (i32.and (local.get $sw) (i32.const 16)) (i32.const 3))))
+    (local.set $status (i32.or (local.get $status)
+      (i32.shr_u (i32.and (local.get $sw) (i32.const 32)) (i32.const 5))))
+    (call $fpu_trace_exc (i32.and (local.get $sw) (i32.const 0xFF)) (i32.const 0))
+    (global.set $fpu_sw (i32.and (local.get $sw) (i32.const 0x7F00)))
+    (i32.store offset=0 (global.get $reg_base) (local.get $status))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4))))
+
+  ;; x86 FLOAT.H abstract control word. Exception order differs from x87;
+  ;; RC is shifted, IC is shifted, and PC is an enumeration, not a shift.
+  ;; Microsoft: /cpp/c-runtime-library/reference/control87-controlfp-control87-2
+  (func $crt_control_from_x87 (param $cw i32) (result i32)
+    (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.shl (i32.and (local.get $cw) (i32.const 0x1)) (i32.const 4))
+      (i32.shl (i32.and (local.get $cw) (i32.const 0x2)) (i32.const 18)))
+      (i32.shl (i32.and (local.get $cw) (i32.const 0x4)) (i32.const 1)))
+      (i32.shr_u (i32.and (local.get $cw) (i32.const 0x8)) (i32.const 1)))
+      (i32.shr_u (i32.and (local.get $cw) (i32.const 0x10)) (i32.const 3)))
+      (i32.shr_u (i32.and (local.get $cw) (i32.const 0x20)) (i32.const 5)))
+      (i32.shr_u (i32.and (local.get $cw) (i32.const 0x400)) (i32.const 2)))
+      (i32.shr_u (i32.and (local.get $cw) (i32.const 0x800)) (i32.const 2)))
+      (i32.shl (i32.and (local.get $cw) (i32.const 0x1000)) (i32.const 6)))
+      (if (result i32) (i32.eqz (i32.and (local.get $cw) (i32.const 0x300)))
+        (then (i32.const 0x20000)) ;; _PC_24
+        (else (if (result i32) (i32.eq (i32.and (local.get $cw) (i32.const 0x300)) (i32.const 0x200))
+          (then (i32.const 0x10000)) (else (i32.const 0))))))) ;; _PC_53 / _PC_64
+
+  ;; _control87(new, mask): merge in the abstract CRT domain, then write the
+  ;; calling thread's x87 CW. On Win98/x86 this controls x87, with no SSE/DN
+  ;; flush mode. Unknown mask bits have no hardware representation.
+  (func $handle__control87 (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $cw i32) (local $value i32) (local $mask i32) (local $raw_mask i32) (local $bits i32)
+    (local.set $cw (global.get $fpu_cw))
+    (local.set $mask (i32.and (local.get $arg1) (i32.const 0xF031F)))
+    (local.set $value (i32.or
+      (i32.and (call $crt_control_from_x87 (local.get $cw)) (i32.xor (local.get $mask) (i32.const -1)))
+      (i32.and (local.get $arg0) (local.get $mask))))
+    (local.set $raw_mask (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.shr_u (i32.and (local.get $mask) (i32.const 0x10)) (i32.const 4))
+      (i32.shr_u (i32.and (local.get $mask) (i32.const 0x80000)) (i32.const 18)))
+      (i32.shr_u (i32.and (local.get $mask) (i32.const 0x8)) (i32.const 1)))
+      (i32.shl (i32.and (local.get $mask) (i32.const 0x4)) (i32.const 1)))
+      (i32.shl (i32.and (local.get $mask) (i32.const 0x2)) (i32.const 3)))
+      (i32.shl (i32.and (local.get $mask) (i32.const 0x1)) (i32.const 5)))
+      (i32.shl (i32.and (local.get $mask) (i32.const 0x100)) (i32.const 2)))
+      (i32.shl (i32.and (local.get $mask) (i32.const 0x200)) (i32.const 2)))
+      (i32.shr_u (i32.and (local.get $mask) (i32.const 0x40000)) (i32.const 6))))
+    (local.set $bits (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.shr_u (i32.and (local.get $value) (i32.const 0x10)) (i32.const 4))
+      (i32.shr_u (i32.and (local.get $value) (i32.const 0x80000)) (i32.const 18)))
+      (i32.shr_u (i32.and (local.get $value) (i32.const 0x8)) (i32.const 1)))
+      (i32.shl (i32.and (local.get $value) (i32.const 0x4)) (i32.const 1)))
+      (i32.shl (i32.and (local.get $value) (i32.const 0x2)) (i32.const 3)))
+      (i32.shl (i32.and (local.get $value) (i32.const 0x1)) (i32.const 5)))
+      (i32.shl (i32.and (local.get $value) (i32.const 0x100)) (i32.const 2)))
+      (i32.shl (i32.and (local.get $value) (i32.const 0x200)) (i32.const 2)))
+      (i32.shr_u (i32.and (local.get $value) (i32.const 0x40000)) (i32.const 6))))
+    ;; Preserve all other x87 bits, including reserved bits. A query leaves
+    ;; even an unrecognized hardware precision encoding untouched.
+    (if (i32.ne (i32.and (local.get $mask) (i32.const 0x30000)) (i32.const 0))
+      (then
+        (local.set $raw_mask (i32.or (local.get $raw_mask) (i32.const 0x300)))
+        (local.set $bits (i32.or (local.get $bits)
+          (if (result i32) (i32.eq (i32.and (local.get $value) (i32.const 0x30000)) (i32.const 0x20000))
+            (then (i32.const 0))
+            (else (if (result i32) (i32.eq (i32.and (local.get $value) (i32.const 0x30000)) (i32.const 0x10000))
+              (then (i32.const 0x200)) (else (i32.const 0x300)))))))))
+    (global.set $fpu_cw (i32.or
+      (i32.and (local.get $cw) (i32.xor (local.get $raw_mask) (i32.const -1)))
+      (i32.and (local.get $bits) (local.get $raw_mask))))
+    (i32.store offset=0 (global.get $reg_base) (call $crt_control_from_x87 (global.get $fpu_cw)))
+    ;; cdecl: caller owns both arguments.
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4))))

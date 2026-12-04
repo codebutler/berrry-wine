@@ -530,6 +530,17 @@
     (local $head i32) (local $lad i32) (local $dflt i32) (local $n i32)
     (local $i i32) (local $len i32) (local $tgt i32)
     (if (i32.eqz (global.get $rle_run_enabled)) (then (return (i32.const 0))))
+    ;; Not under the branch clock. A token is 2-3 executed branches plus one
+    ;; per ladder compare walked, and the unfolded row can run out of budget
+    ;; on any of them -- mid-ladder, with no instruction boundary the fold
+    ;; could stop at, and no unfolded copy of the nest in the thread to finish
+    ;; the token with. The fold billed a flat 3 a token and never stopped
+    ;; mid-row, so a batch's stop depended on whether the row ran here or in
+    ;; the uop tier (Caesar III 0x40f715: --no-uop vs uop left the trajectory
+    ;; at batch 787; the uop arena size moved it again). The uop tier runs
+    ;; this nest from the x86 with exact charges. test-uop-compiler
+    ;; c3-rle-rows.
+    (if (global.get $branch_clock) (then (return (i32.const 0))))
     (if (i32.or (global.get $code16) (global.get $d_addr16))
       (then (return (i32.const 0))))
     (if (global.get $d_seg) (then (return (i32.const 0))))
@@ -3016,6 +3027,17 @@
           (call $publish_block (local.get $start_eip) (local.get $tstart)
                 (i32.add (local.get $start_eip) (i32.const 39))))))
 
+    ;; A Delphi System RTTI/LStr helper body becomes handler 395 and the body's
+    ;; RET (10-helpers-delphi-fold.wat $dfold_emit, which also registers the
+    ;; body's bytes for code-write invalidation).
+    (if (i32.eqz (global.get $instruction_watch))
+      (then
+        (if (call $dfold_emit (local.get $start_eip))
+          (then
+            (return
+              (call $publish_block (local.get $start_eip) (local.get $tstart)
+                    (global.get $dfold_cover_end)))))))
+
     ;; A 16-bit task can only execute inside the selector arena. Landing
     ;; outside it means a far pointer was used as a linear address somewhere,
     ;; and this has to be checked before the zeros test below: the runaway
@@ -3715,6 +3737,233 @@
             (then (unreachable)))
           (local.set $mmxsub (i32.add (i32.const 56)
             (i32.sub (call $d_fetch8) (i32.const 0x74))))
+          (call $decode_modrm)
+          (if (i32.eq (global.get $mr_mod) (i32.const 3)) (then
+            (call $te (i32.const 422)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.or (i32.shl (global.get $mr_reg) (i32.const 4)) (global.get $mr_val)))))
+          (else
+            (call $apply_seg_override)
+            (local.set $a (call $emit_sib_or_abs))
+            (call $te (i32.const 423)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.shl (global.get $mr_reg) (i32.const 4))))
+            (call $te_raw (local.get $a))))
+          (br $decode)))))
+
+      ;; MMX PCMPGTB/PCMPGTW/PCMPGTD mm,mm/m64 (NP 0F64/65/66).
+      ;; Opt in before the coarse 67 guard using existing signed comparison
+      ;; handlers and EA machinery. Actual 66 selects SSE2, even in code16.
+      (if (i32.eq (local.get $op) (i32.const 0x0F)) (then
+        (if (i32.and
+              (i32.ge_u (call $gl8 (global.get $d_pc)) (i32.const 0x64))
+              (i32.le_u (call $gl8 (global.get $d_pc)) (i32.const 0x66))) (then
+          (if (i32.or (i32.ne (local.get $prefix_66)
+                (i32.and (i32.ne (global.get $code16) (i32.const 0))
+                         (i32.eqz (global.get $cs_big))))
+                (i32.or (i32.ne (local.get $prefix_rep) (i32.const 0))
+                        (i32.ne (local.get $prefix_lock) (i32.const 0))))
+            (then (unreachable)))
+          (local.set $mmxsub (i32.add (i32.const 60)
+            (i32.sub (call $d_fetch8) (i32.const 0x64))))
+          (call $decode_modrm)
+          (if (i32.eq (global.get $mr_mod) (i32.const 3)) (then
+            (call $te (i32.const 422)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.or (i32.shl (global.get $mr_reg) (i32.const 4)) (global.get $mr_val)))))
+          (else
+            (call $apply_seg_override)
+            (local.set $a (call $emit_sib_or_abs))
+            (call $te (i32.const 423)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.shl (global.get $mr_reg) (i32.const 4))))
+            (call $te_raw (local.get $a))))
+          (br $decode)))))
+
+      ;; MMX PACKSSWB/PACKSSDW/PACKUSWB mm,mm/m64 (NP 0F63/6B/67).
+      ;; Opt in before the coarse 67 guard using existing saturation handlers
+      ;; and EA machinery. Actual 66 selects SSE2, even in code16.
+      (if (i32.eq (local.get $op) (i32.const 0x0F)) (then
+        (if (i32.or (i32.eq (call $gl8 (global.get $d_pc)) (i32.const 0x63))
+              (i32.or (i32.eq (call $gl8 (global.get $d_pc)) (i32.const 0x6B))
+                      (i32.eq (call $gl8 (global.get $d_pc)) (i32.const 0x67)))) (then
+          (if (i32.or (i32.ne (local.get $prefix_66)
+                (i32.and (i32.ne (global.get $code16) (i32.const 0))
+                         (i32.eqz (global.get $cs_big))))
+                (i32.or (i32.ne (local.get $prefix_rep) (i32.const 0))
+                        (i32.ne (local.get $prefix_lock) (i32.const 0))))
+            (then (unreachable)))
+          (local.set $mmxsub (call $d_fetch8))
+          (local.set $mmxsub (select (i32.const 13)
+            (select (i32.const 14) (i32.const 15)
+              (i32.eq (local.get $mmxsub) (i32.const 0x6B)))
+            (i32.eq (local.get $mmxsub) (i32.const 0x63))))
+          (call $decode_modrm)
+          (if (i32.eq (global.get $mr_mod) (i32.const 3)) (then
+            (call $te (i32.const 422)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.or (i32.shl (global.get $mr_reg) (i32.const 4)) (global.get $mr_val)))))
+          (else
+            (call $apply_seg_override)
+            (local.set $a (call $emit_sib_or_abs))
+            (call $te (i32.const 423)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.shl (global.get $mr_reg) (i32.const 4))))
+            (call $te_raw (local.get $a))))
+          (br $decode)))))
+
+      ;; MMX PUNPCKLBW/LWD/LDQ/HBW/HWD/HDQ (NP 0F60..62/68..6A).
+      ;; Opt in before the coarse 67 guard, reusing existing MMX subops and
+      ;; EA machinery. Actual 66 selects SSE2, including code16 inversion.
+      (if (i32.eq (local.get $op) (i32.const 0x0F)) (then
+        (if (i32.or
+              (i32.and (i32.ge_u (call $gl8 (global.get $d_pc)) (i32.const 0x60))
+                       (i32.le_u (call $gl8 (global.get $d_pc)) (i32.const 0x62)))
+              (i32.and (i32.ge_u (call $gl8 (global.get $d_pc)) (i32.const 0x68))
+                       (i32.le_u (call $gl8 (global.get $d_pc)) (i32.const 0x6A)))) (then
+          (if (i32.or (i32.ne (local.get $prefix_66)
+                (i32.and (i32.ne (global.get $code16) (i32.const 0))
+                         (i32.eqz (global.get $cs_big))))
+                (i32.or (i32.ne (local.get $prefix_rep) (i32.const 0))
+                        (i32.ne (local.get $prefix_lock) (i32.const 0))))
+            (then (unreachable)))
+          (local.set $mmxsub (call $mmx_opcode_subop (call $d_fetch8)))
+          (call $decode_modrm)
+          (if (i32.eq (global.get $mr_mod) (i32.const 3)) (then
+            (call $te (i32.const 422)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.or (i32.shl (global.get $mr_reg) (i32.const 4)) (global.get $mr_val)))))
+          (else
+            (call $apply_seg_override)
+            (local.set $a (call $emit_sib_or_abs))
+            (call $te (i32.const 423)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.shl (global.get $mr_reg) (i32.const 4))))
+            (call $te_raw (local.get $a))))
+          (br $decode)))))
+
+      ;; NP MOVD (0F6E/7E) and MOVQ (0F6F/7F): admit before the coarse
+      ;; 67 guard. Actual 66 selects SSE2 even under code16 inversion.
+      ;; Reuse the MMX move handlers; stores reverse the register roles.
+      ;; Plain code32 NP retains the existing exact-copy matcher below.
+      ;; Valid code32 66 MOVD forms belong to the later SSE reshape selector.
+      (if (i32.eq (local.get $op) (i32.const 0x0F)) (then
+        (if (i32.and
+              (i32.eq (i32.and (call $gl8 (global.get $d_pc)) (i32.const 0xEE))
+                      (i32.const 0x6E))
+              (i32.and (i32.ne (i32.or (global.get $code16)
+                (i32.or (local.get $prefix_67) (i32.or (local.get $prefix_66)
+                  (i32.or (local.get $prefix_rep) (local.get $prefix_lock)))))
+                (i32.const 0))
+                (i32.eqz (i32.and (i32.eqz (global.get $code16))
+                  (i32.and (local.get $prefix_66)
+                    (i32.and (i32.eqz (i32.or (local.get $prefix_rep) (local.get $prefix_lock)))
+                      (i32.eq (i32.and (call $gl8 (global.get $d_pc)) (i32.const 0xEF))
+                              (i32.const 0x6E)))))))) (then
+          (if (i32.or (i32.ne (local.get $prefix_66)
+                (i32.and (i32.ne (global.get $code16) (i32.const 0))
+                         (i32.eqz (global.get $cs_big))))
+                (i32.or (i32.ne (local.get $prefix_rep) (i32.const 0))
+                        (i32.ne (local.get $prefix_lock) (i32.const 0))))
+            (then (unreachable)))
+          (local.set $op (call $d_fetch8))
+          (local.set $mmxsub (call $mmx_opcode_subop (local.get $op)))
+          (call $decode_modrm)
+          (if (i32.eq (global.get $mr_mod) (i32.const 3)) (then
+            (call $te (i32.const 422)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (if (result i32) (i32.and (local.get $op) (i32.const 0x10))
+                  (then (i32.or (i32.shl (global.get $mr_val) (i32.const 4)) (global.get $mr_reg)))
+                  (else (i32.or (i32.shl (global.get $mr_reg) (i32.const 4)) (global.get $mr_val)))))))
+          (else
+            (call $apply_seg_override)
+            (local.set $a (call $emit_sib_or_abs))
+            (call $te
+              (select (i32.const 424) (i32.const 423)
+                (i32.and (local.get $op) (i32.const 0x10)))
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                (i32.shl (global.get $mr_reg) (i32.const 4))))
+            (call $te_raw (local.get $a))))
+          (br $decode)))))
+
+      ;; NP packed shifts: test actual mandatory prefixes before the 67 guard.
+      ;; Reuse MMX rr/rm/ri handlers; immediate groups have no memory form.
+      (if (i32.and (i32.eq (local.get $op) (i32.const 0x0F))
+          (i32.ne (i32.or (global.get $code16)
+            (i32.or (local.get $prefix_67) (i32.or (local.get $prefix_66)
+              (i32.or (local.get $prefix_rep) (local.get $prefix_lock)))))
+            (i32.const 0))) (then
+        (local.set $mmxsub (call $gl8 (global.get $d_pc)))
+        (if (i32.or
+              (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 0x71))
+                       (i32.le_u (local.get $mmxsub) (i32.const 0x73)))
+              (i32.or
+                (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 0xD1))
+                         (i32.le_u (local.get $mmxsub) (i32.const 0xD3)))
+                (i32.or
+                  (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 0xE1))
+                           (i32.le_u (local.get $mmxsub) (i32.const 0xE2)))
+                  (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 0xF1))
+                           (i32.le_u (local.get $mmxsub) (i32.const 0xF3)))))) (then
+          (if (i32.or (i32.ne (local.get $prefix_66)
+                (i32.and (i32.ne (global.get $code16) (i32.const 0))
+                         (i32.eqz (global.get $cs_big))))
+                (i32.or (i32.ne (local.get $prefix_rep) (i32.const 0))
+                        (i32.ne (local.get $prefix_lock) (i32.const 0))))
+            (then (unreachable)))
+          (local.set $op (call $d_fetch8))
+          (call $decode_modrm)
+          (if (i32.le_u (local.get $op) (i32.const 0x73)) (then
+            (local.set $mmxsub (call $mmx_group_subop (local.get $op) (global.get $mr_reg)))
+            (if (i32.or (i32.eq (local.get $mmxsub) (i32.const -1))
+                        (i32.ne (global.get $mr_mod) (i32.const 3)))
+              (then (unreachable)))
+            (call $te (i32.const 425)
+              (i32.or (i32.shl (local.get $mmxsub) (i32.const 12))
+                (i32.or (i32.shl (global.get $mr_val) (i32.const 8))
+                        (call $d_fetch8)))))
+          (else
+            (local.set $mmxsub (call $mmx_opcode_subop (local.get $op)))
+            (if (i32.eq (global.get $mr_mod) (i32.const 3)) (then
+              (call $te (i32.const 422)
+                (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                  (i32.or (i32.shl (global.get $mr_reg) (i32.const 4)) (global.get $mr_val)))))
+            (else
+              (call $apply_seg_override)
+              (local.set $a (call $emit_sib_or_abs))
+              (call $te (i32.const 423)
+                (i32.or (i32.shl (local.get $mmxsub) (i32.const 8))
+                  (i32.shl (global.get $mr_reg) (i32.const 4))))
+              (call $te_raw (local.get $a))))))
+          (br $decode)))))
+
+
+      ;; MMX packed add/sub: admit NP before the coarse address67 guard.
+      ;; Preserve the existing plain code32 path; reuse arithmetic/EA handlers.
+      (if (i32.and (i32.eq (local.get $op) (i32.const 0x0F))
+          (i32.ne (i32.or (global.get $code16)
+            (i32.or (local.get $prefix_67) (i32.or (local.get $prefix_66)
+              (i32.or (local.get $prefix_rep) (local.get $prefix_lock)))))
+            (i32.const 0))) (then
+        (local.set $mmxsub (call $mmx_opcode_subop (call $gl8 (global.get $d_pc))))
+        (if (i32.or
+              (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 32))
+                       (i32.le_u (local.get $mmxsub) (i32.const 41)))
+              (i32.or
+                (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 44))
+                         (i32.le_u (local.get $mmxsub) (i32.const 45)))
+                (i32.or
+                  (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 48))
+                           (i32.le_u (local.get $mmxsub) (i32.const 49)))
+                  (i32.and (i32.ge_u (local.get $mmxsub) (i32.const 52))
+                           (i32.le_u (local.get $mmxsub) (i32.const 53)))))) (then
+          (if (i32.or (i32.ne (local.get $prefix_66)
+                (i32.and (i32.ne (global.get $code16) (i32.const 0))
+                         (i32.eqz (global.get $cs_big))))
+                (i32.or (i32.ne (local.get $prefix_rep) (i32.const 0))
+                        (i32.ne (local.get $prefix_lock) (i32.const 0))))
+            (then (unreachable)))
+          (drop (call $d_fetch8))
           (call $decode_modrm)
           (if (i32.eq (global.get $mr_mod) (i32.const 3)) (then
             (call $te (i32.const 422)
@@ -4981,12 +5230,13 @@
           (then (call $te (i32.const 185) (i32.const 0)))
           (else (call $te (i32.const 91) (i32.const 0))))
           (br $decode)))
+      ;; CMPS operand: bit 0 = REPNE (clear = REPE), bit 1 = FS source override.
       (if (i32.eq (local.get $op) (i32.const 0xA6)) ;; CMPSB
-        (then (if (local.get $prefix_rep) (then (call $te (i32.const 92) (i32.sub (local.get $prefix_rep) (i32.const 1)))) (else (call $te (i32.const 94) (i32.const 0)))) (br $decode)))
+        (then (if (local.get $prefix_rep) (then (call $te (i32.const 92) (i32.or (i32.sub (local.get $prefix_rep) (i32.const 1)) (i32.shl (i32.eq (local.get $prefix_seg) (i32.const 5)) (i32.const 1))))) (else (call $te (i32.const 94) (i32.shl (i32.eq (local.get $prefix_seg) (i32.const 5)) (i32.const 1))))) (br $decode)))
       (if (i32.eq (local.get $op) (i32.const 0xA7)) ;; CMPSD / CMPSW with 66h
         (then (if (local.get $prefix_66)
-          (then (if (local.get $prefix_rep) (then (call $te (i32.const 248) (i32.sub (local.get $prefix_rep) (i32.const 1)))) (else (call $te (i32.const 247) (i32.const 0)))))
-          (else (if (local.get $prefix_rep) (then (call $te (i32.const 169) (i32.sub (local.get $prefix_rep) (i32.const 1)))) (else (call $te (i32.const 171) (i32.const 0))))))
+          (then (if (local.get $prefix_rep) (then (call $te (i32.const 248) (i32.or (i32.sub (local.get $prefix_rep) (i32.const 1)) (i32.shl (i32.eq (local.get $prefix_seg) (i32.const 5)) (i32.const 1))))) (else (call $te (i32.const 247) (i32.shl (i32.eq (local.get $prefix_seg) (i32.const 5)) (i32.const 1))))))
+          (else (if (local.get $prefix_rep) (then (call $te (i32.const 169) (i32.or (i32.sub (local.get $prefix_rep) (i32.const 1)) (i32.shl (i32.eq (local.get $prefix_seg) (i32.const 5)) (i32.const 1))))) (else (call $te (i32.const 171) (i32.shl (i32.eq (local.get $prefix_seg) (i32.const 5)) (i32.const 1)))))))
           (br $decode)))
       (if (i32.eq (local.get $op) (i32.const 0xAE)) ;; SCASB
         (then (if (local.get $prefix_rep) (then (call $te (i32.const 93) (i32.sub (local.get $prefix_rep) (i32.const 1)))) (else (call $te (i32.const 95) (i32.const 0)))) (br $decode)))
@@ -4996,9 +5246,29 @@
           (else (if (local.get $prefix_rep) (then (call $te (i32.const 170) (i32.sub (local.get $prefix_rep) (i32.const 1)))) (else (call $te (i32.const 172) (i32.const 0))))))
           (br $decode)))
 
+      ;; DAA/DAS are byte-only in either operand-size mode. LOCK retains
+      ;; the existing invalid-opcode route; no other opcode is admitted.
+      (if (i32.and (i32.eqz (local.get $prefix_lock))
+        (i32.or (i32.eq (local.get $op) (i32.const 0x27))
+          (i32.eq (local.get $op) (i32.const 0x2F))))
+        (then (call $te (i32.const 512)
+          (i32.eq (local.get $op) (i32.const 0x2F))) (br $decode)))
+
+      ;; AAA/AAS have fixed AX/AL operands, independent of operand size.
+      ;; LOCK retains the existing invalid-opcode route.
+      (if (i32.and (i32.eqz (local.get $prefix_lock))
+        (i32.or (i32.eq (local.get $op) (i32.const 0x37))
+          (i32.eq (local.get $op) (i32.const 0x3F))))
+        (then (call $te (i32.const 513)
+          (i32.eq (local.get $op) (i32.const 0x3F))) (br $decode)))
+
+      (if (i32.and (i32.eqz (local.get $prefix_lock))
+        (i32.eq (local.get $op) (i32.const 0xD5)))
+        (then (call $te (i32.const 514) (call $d_fetch8)) (br $decode))) ;; AAD imm8
+
       ;; ---- Misc single-byte ----
-      (if (i32.eq (local.get $op) (i32.const 0x60)) (then (call $te (i32.const 35) (i32.const 0)) (br $decode))) ;; PUSHAD
-      (if (i32.eq (local.get $op) (i32.const 0x61)) (then (call $te (i32.const 36) (i32.const 0)) (br $decode))) ;; POPAD
+      (if (i32.eq (local.get $op) (i32.const 0x60)) (then (call $te (i32.const 35) (local.get $prefix_66)) (br $decode))) ;; PUSHA / PUSHAD
+      (if (i32.eq (local.get $op) (i32.const 0x61)) (then (call $te (i32.const 36) (local.get $prefix_66)) (br $decode))) ;; POPA / POPAD
       (if (i32.eq (local.get $op) (i32.const 0x9C)) ;; PUSHFD / PUSHF with 66h
         (then (if (local.get $prefix_66)
           (then (call $te (i32.const 253) (i32.const 0)))
@@ -5011,8 +5281,8 @@
           (br $decode)))
       (if (i32.eq (local.get $op) (i32.const 0x9E)) (then (call $te (i32.const 212) (i32.const 0)) (br $decode))) ;; SAHF
       (if (i32.eq (local.get $op) (i32.const 0x9F)) (then (call $te (i32.const 213) (i32.const 0)) (br $decode))) ;; LAHF
-      (if (i32.eq (local.get $op) (i32.const 0xD4)) (then (call $te (i32.const 397) (call $d_fetch8)) (br $decode))) ;; AAM imm8
-      (if (i32.eq (local.get $op) (i32.const 0xD7)) (then (call $te (i32.const 280) (i32.const 0)) (br $decode))) ;; XLAT
+      (if (i32.and (i32.eqz (local.get $prefix_lock)) (i32.eq (local.get $op) (i32.const 0xD4))) (then (call $te (i32.const 397) (call $d_fetch8)) (br $decode))) ;; AAM imm8
+      (if (i32.eq (local.get $op) (i32.const 0xD7)) (then (call $te (i32.const 280) (i32.eq (local.get $prefix_seg) (i32.const 5))) (br $decode))) ;; XLAT
       (if (i32.eq (local.get $op) (i32.const 0x99)) ;; CDQ / CWD
         (then (if (local.get $prefix_66)
           (then (call $te (i32.const 180) (i32.const 0)))  ;; CWD
@@ -5069,7 +5339,7 @@
                     (i32.or (i32.const 9) (i32.shl (local.get $imm) (i32.const 8))))
                   (br $decode)))
           (call $te
-            (if (result i32) (global.get $code16)
+            (if (result i32) (local.get $prefix_66)
               (then (i32.const 383))
               (else (i32.const 399)))
             (local.get $imm))
@@ -5077,7 +5347,7 @@
       (if (i32.eq (local.get $op) (i32.const 0xC9))
         (then (if (i32.and (global.get $code16) (i32.eqz (local.get $prefix_66)))
                 (then (call $te (i32.const 477) (i32.const 10)) (br $decode)))
-              (call $te (if (result i32) (global.get $code16) (then (i32.const 384)) (else (i32.const 113)))
+              (call $te (if (result i32) (local.get $prefix_66) (then (i32.const 384)) (else (i32.const 113)))
                 (i32.const 0))
               (br $decode))) ;; LEAVE
       (if (i32.eq (local.get $op) (i32.const 0xCC)) (then (call $te (i32.const 45) (global.get $d_pc)) (local.set $done (i32.const 1)) (br $decode))) ;; INT3
@@ -5099,6 +5369,14 @@
       (if (i32.eq (local.get $op) (i32.const 0x8F))
         (then
           (call $decode_modrm)
+          ;; POP memory addresses ESP after the operand-sized increment.
+          ;; Bias the precomputed flat EA without changing the old stack read.
+          (if (i32.and
+                (i32.and (i32.eqz (global.get $code16)) (i32.eqz (global.get $d_addr16)))
+                (i32.and (i32.ne (global.get $mr_mod) (i32.const 3))
+                         (i32.eq (global.get $mr_base) (i32.const 4))))
+            (then (global.set $mr_disp (i32.add (global.get $mr_disp)
+              (select (i32.const 2) (i32.const 4) (local.get $prefix_66))))))
           (if (i32.eq (global.get $mr_mod) (i32.const 3))
             (then
               (if (local.get $prefix_66)
@@ -5553,7 +5831,9 @@
 
           ;; 0x0F 0x77: EMMS
           (if (i32.eq (local.get $op) (i32.const 0x77))
-            (then (call $te (i32.const 233) (i32.const 0)) (br $decode)))
+            (then
+              (if (local.get $prefix_lock) (then (unreachable)))
+              (call $te (i32.const 233) (i32.const 0)) (br $decode)))
 
           ;; 0x0F 0xB0: CMPXCHG r/m8, r8
           (if (i32.eq (local.get $op) (i32.const 0xB0))

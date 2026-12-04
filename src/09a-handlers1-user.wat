@@ -665,7 +665,7 @@
   ;; live and both spellings of GetWindowText have to look in all of them, so
   ;; the search lives here and GetWindowTextW widens what it finds.
   (func $window_text_ansi (param $hwnd i32) (param $buf i32) (param $max i32) (result i32)
-    (local $src i32) (local $len i32) (local $copy_len i32) (local $buf_wa i32)
+    (local $src i32) (local $len i32) (local $copy_len i32) (local $i i32)
     ;; Child controls own their text in their WAT-side wndproc state. Route
     ;; the read through WM_GETTEXT so edit/button/static text stays consistent
     ;; with GetDlgItemTextA and SetWindowTextA.
@@ -686,8 +686,15 @@
         (local.set $copy_len (local.get $len))
         (if (i32.ge_u (local.get $copy_len) (local.get $max))
           (then (local.set $copy_len (i32.sub (local.get $max) (i32.const 1)))))
-        (local.set $buf_wa (call $g2w (local.get $buf))) (call $memcpy (local.get $buf_wa) (local.get $src) (local.get $copy_len))
-        (i32.store8 (i32.add (local.get $buf_wa) (local.get $copy_len)) (i32.const 0))
+        ;; The title is linear USER storage; the caller's output may belong
+        ;; to HEAP_SHARED or have separately backed guest pages.
+        (block $done (loop $copy
+          (br_if $done (i32.ge_u (local.get $i) (local.get $copy_len)))
+          (call $gs8 (i32.add (local.get $buf) (local.get $i))
+            (i32.load8_u (i32.add (local.get $src) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $copy)))
+        (call $gs8 (i32.add (local.get $buf) (local.get $copy_len)) (i32.const 0))
         (return (local.get $copy_len))))
     (call $host_get_window_text
       (local.get $hwnd) (call $g2w (local.get $buf)) (local.get $max)))
@@ -1503,6 +1510,13 @@
       (i32.ne
         (i32.and (local.get $style) (i32.const 0x08000000))
         (i32.const 0)))
+    ;; Disabling cancels the target's modal input state before WM_ENABLE.
+    ;; MFC's modeless modal loops depend on this to release owner capture;
+    ;; otherwise every press remains aimed at the now-disabled owner.
+    (if (i32.eqz (local.get $enable))
+      (then
+        (drop (call $wnd_send_message
+          (local.get $hwnd) (i32.const 0x001F) (i32.const 0) (i32.const 0)))))
     (if (local.get $enable)
       (then
         (local.set $new_style
@@ -1623,7 +1637,15 @@
   ;; that shortcut is gone and its BeginPaint now owns the far callback.
   (func $invalidate_rect_core (param $hwnd i32)
     (param $l i32) (param $t i32) (param $r i32) (param $b i32) (param $erase i32)
-    (call $update_invalidate_rect (local.get $hwnd) (local.get $l) (local.get $t) (local.get $r) (local.get $b))
+    (if (i32.eqz (call $invalidate_rect_try_core (local.get $hwnd)
+          (local.get $l) (local.get $t) (local.get $r) (local.get $b) (local.get $erase)))
+      (then (unreachable))))
+
+  (func $invalidate_rect_try_core (param $hwnd i32)
+    (param $l i32) (param $t i32) (param $r i32) (param $b i32) (param $erase i32) (result i32)
+    (if (i32.eqz (call $update_apply_rect (local.get $hwnd) (local.get $l) (local.get $t)
+          (local.get $r) (local.get $b) (i32.const 2)))
+      (then (return (i32.const 0))))
     (if (local.get $erase)
       (then
         (call $nc_flags_set (local.get $hwnd) (i32.const 2))
@@ -1632,7 +1654,8 @@
     (if (i32.eq (local.get $hwnd) (global.get $main_hwnd))
       (then (global.set $paint_pending (i32.const 1)))
       (else (call $paint_flag_set (local.get $hwnd))))
-    (call $host_invalidate (local.get $hwnd)))
+    (call $host_invalidate (local.get $hwnd))
+    (i32.const 1))
 
   ;; 115: InvalidateRect(hwnd, lprc, bErase). lprc=NULL → full client rect.
   (func $handle_InvalidateRect (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
@@ -1653,9 +1676,9 @@
         (local.set $l (i32.const 0)) (local.set $t (i32.const 0))
         (local.set $r (i32.and (local.get $cs) (i32.const 0xFFFF)))
         (local.set $b (i32.shr_u (local.get $cs) (i32.const 16)))))
-    (call $invalidate_rect_core (local.get $arg0)
-      (local.get $l) (local.get $t) (local.get $r) (local.get $b) (local.get $arg2))
-    (i32.store offset=0 (global.get $reg_base) (i32.const 1))
+    (i32.store offset=0 (global.get $reg_base)
+      (call $invalidate_rect_try_core (local.get $arg0)
+        (local.get $l) (local.get $t) (local.get $r) (local.get $b) (local.get $arg2)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))) (return)
   )
 
@@ -2551,14 +2574,9 @@
 
 ;; 142: DrawTextA(hdc, lpString, nCount, lpRect, uFormat)
   (func $handle_DrawTextA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (i32.store offset=0 (global.get $reg_base) (call $gdi_native_draw_text
-      (local.get $arg0)
-      (call $g2w (local.get $arg1))
-      (local.get $arg2)
-      (call $g2w (local.get $arg3))
-      (local.get $arg4)
-      (i32.const 0) ;; isWide = 0
-    ))
+    (i32.store offset=0 (global.get $reg_base) (call $draw_text_ex
+      (local.get $arg0) (local.get $arg1) (local.get $arg2)
+      (local.get $arg3) (local.get $arg4) (i32.const 0) (i32.const 0)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))  ;; stdcall, 5 args
   )
 
@@ -2573,12 +2591,55 @@
     (local $left i32) (local $top i32) (local $right i32) (local $bottom i32)
     (local $left_margin i32) (local $right_margin i32) (local $tab_chars i32)
     (local $result i32) (local $drawn i32) (local $calculated_right i32)
-    (local.set $text (call $g2w (local.get $text_guest)))
-    (local.set $rect (call $g2w (local.get $rect_guest)))
+    (local $text_bytes i32) (local $text_copy i32) (local $i i32)
+    ;; Resolve -1 through guest loads before handing a contiguous buffer to
+    ;; the physical backend. Counts remain ANSI bytes or UTF-16 code units.
+    (if (local.get $text_guest)
+      (then (local.set $text (call $g2w (local.get $text_guest)))))
+    (if (i32.and (i32.ne (local.get $text_guest) (i32.const 0))
+          (i32.eq (local.get $count) (i32.const -1)))
+      (then
+        (local.set $count (i32.const 0))
+        (block $length_done (loop $length
+          (br_if $length_done (i32.ge_u (local.get $count) (i32.const 65536)))
+          (br_if $length_done (i32.eqz
+            (if (result i32) (local.get $wide)
+              (then (call $gl16 (i32.add (local.get $text_guest)
+                (i32.shl (local.get $count) (i32.const 1)))))
+              (else (call $gl8 (i32.add (local.get $text_guest) (local.get $count)))))))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (br $length)))))
+    (if (i32.and (i32.ne (local.get $text_guest) (i32.const 0))
+          (i32.le_u (local.get $count) (i32.const 65536)))
+      (then
+        (local.set $text_bytes (local.get $count))
+        ;; DT_MODIFYSTRING permits four extra characters, including NUL.
+        (if (i32.and (local.get $format) (i32.const 0x10000))
+          (then (local.set $text_bytes (i32.add (local.get $text_bytes) (i32.const 4)))))
+        (local.set $text_bytes (i32.shl (local.get $text_bytes) (local.get $wide)))
+        (if (local.get $text_bytes) (then
+          (local.set $text (call $g2w_affine_span (local.get $text_guest) (local.get $text_bytes)))
+          (if (i32.eq (local.get $text) (global.get $NULL_SENTINEL)) (then
+            ;; Leave room for RECT/params leases. Long or nested calls use a
+            ;; private heap copy rather than overflowing the fixed span arena.
+            (if (i32.le_u (i32.add (local.get $text_bytes) (i32.const 36))
+                  (i32.sub (global.get $GUEST_SPAN_SCRATCH_SIZE) (global.get $guest_span_cursor)))
+              (then (local.set $text (call $guest_span_in (local.get $text_guest) (local.get $text_bytes))))
+              (else
+                (local.set $text_copy (call $heap_alloc (local.get $text_bytes)))
+                (if (i32.eqz (local.get $text_copy)) (then (return (i32.const 0))))
+                (local.set $text (call $g2w (local.get $text_copy)))
+                (loop $copy_text
+                  (i32.store8 (i32.add (local.get $text) (local.get $i))
+                    (call $gl8 (i32.add (local.get $text_guest) (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $copy_text (i32.lt_u (local.get $i) (local.get $text_bytes))))))))))))
+    (local.set $rect (call $guest_span_in (local.get $rect_guest) (size-of Rect)))
     (if (local.get $params_guest)
       (then
-        (local.set $params (call $g2w (local.get $params_guest)))
-        (local.set $valid (i32.ge_u (i32.load (local.get $params)) (i32.const 20)))))
+        (local.set $valid (i32.ge_u (call $gl32 (local.get $params_guest)) (i32.const 20)))
+        (if (local.get $valid) (then
+          (local.set $params (call $guest_span_in (local.get $params_guest) (i32.const 20)))))))
     (if (i32.and (local.get $valid) (i32.ne (local.get $rect_guest) (i32.const 0)))
       (then
         (local.set $left (load.field Rect left (local.get $rect)))
@@ -2628,6 +2689,25 @@
             (store.field.memarg Rect top (local.get $rect) (local.get $top))
             (store.field.memarg Rect right (local.get $rect) (local.get $right))
             (store.field.memarg Rect bottom (local.get $rect) (local.get $bottom))))))
+    (if (local.get $valid)
+      (then (call $guest_span_writeback (local.get $params_guest) (local.get $params) (i32.const 20))))
+    (if (i32.and (local.get $format) (i32.const 0x400))
+      (then (call $guest_span_writeback (local.get $rect_guest) (local.get $rect) (size-of Rect)))
+      (else (call $guest_span_release (local.get $rect) (size-of Rect))))
+    (if (local.get $text_copy)
+      (then
+        (if (i32.and (local.get $format) (i32.const 0x10000)) (then
+          (local.set $i (i32.const 0))
+          (loop $write_text
+            (call $gs8 (i32.add (local.get $text_guest) (local.get $i))
+              (i32.load8_u (i32.add (local.get $text) (local.get $i))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $write_text (i32.lt_u (local.get $i) (local.get $text_bytes))))))
+        (call $heap_free (local.get $text_copy)))
+      (else
+        (if (i32.and (local.get $format) (i32.const 0x10000))
+          (then (call $guest_span_writeback (local.get $text_guest) (local.get $text) (local.get $text_bytes)))
+          (else (call $guest_span_release (local.get $text) (local.get $text_bytes))))))
     (local.get $result))
 
   ;; DrawTextExA(hdc, lpString, nCount, lpRect, uFormat, lpDTParams)
@@ -2689,19 +2769,22 @@
 
   ;; 188: SetTimer
   (func $timer_next_auto_id (result i32)
-    (i32.add (i32.const 0x1001)
-      (i32.atomic.rmw.add offset=4 (global.get $TIMER_SHARED) (i32.const 1))))
+    (local $id i32)
+    (loop $next
+      (local.set $id (i32.add (i32.const 0x1001)
+        (i32.atomic.rmw.add offset=4 (global.get $TIMER_SHARED) (i32.const 1))))
+      ;; Zero denotes an empty NULL-hwnd slot, even when the counter wraps.
+      (br_if $next (i32.eqz (local.get $id))))
+    (local.get $id))
 
   (func $handle_SetTimer (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $tid i32)
-    (local.set $tid (local.get $arg1))
     ;; Only thread timers need an auto-generated ID. A window timer retains
     ;; the caller's ID verbatim, including zero, because WM_TIMER and
     ;; KillTimer identify it with that same value.
-    (if (i32.and (i32.eqz (local.get $arg0)) (i32.eqz (local.get $tid)))
-      (then
-        (local.set $tid (call $timer_next_auto_id))))
-    (call $timer_set (local.get $arg0) (local.get $tid) (local.get $arg2) (local.get $arg3))
+    ;; Resolve automatic IDs under the same lock as table insertion.
+    (local.set $tid (call $timer_set_id (local.get $arg0) (local.get $arg1)
+      (local.get $arg2) (local.get $arg3)))
     ;; Window-timer success is boolean; do not turn an ID-zero timer into an
     ;; apparent failure even though its delivered/stored ID stays zero.
     (i32.store offset=0 (global.get $reg_base) (select (i32.const 1) (local.get $tid)

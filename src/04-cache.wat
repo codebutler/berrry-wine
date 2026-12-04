@@ -831,9 +831,14 @@
                 (br $os)))))))
       (local.set $page (i32.add (local.get $page) (i32.const 0x1000)))
       (br $ps)))
+    ;; the bytes a Delphi helper's native form rests on (10-helpers-delphi-fold)
+    (call $dfold_code_write (local.get $ga) (local.get $len))
     (global.set $in_code_write (i32.const 0))
     (if (i32.ne (global.get $cache_inval_hits) (local.get $hits0))
       (then (global.set $store_invalidation_pending (i32.const 1))))
+    ;; --uop-opt 0x080: a dword ANY instance folded (07d $uop_fold_hit)
+    (if (i32.and (global.get $uop_opt) (i32.const 0x80))
+      (then (call $uop_fold_hit (local.get $ga) (local.get $len))))
     (if (global.get $uop_nranges)
       (then (call $uop_code_write (local.get $ga) (local.get $len))))
     ;; --trace-code-writes: every write that actually retired decoded code,
@@ -2169,7 +2174,11 @@
 
   (func $branch_end_at (param $patch_at i32) (param $shift i32) (param $tag i32)
      (local $nx_fn i32) (local $nx_op i32) (local $t i32)
-    (call $pending_entry (global.get $eip) (i32.load offset=16 (global.get $reg_base)))
+    ;; $pending_entry returns at once, touching nothing, while unarmed; test
+    ;; the global here so the desk does not pay a call (and Chrome does not
+    ;; inline the whole observer into every desk trip) for an off observer.
+    (if (global.get $pending_armed)
+      (then (call $pending_entry (global.get $eip) (i32.load offset=16 (global.get $reg_base)))))
     (if (global.get $be_gate_on) (then (call $branch_end_diag)))
     ;; ROUND 19: how many desk trips came out of a block-executor tail. $ip is
     ;; still inside the stream the terminator was read from, so the descriptor
@@ -2648,7 +2657,7 @@
     ;; whole cache and restart at $eip. The fresh decode will produce
     ;; valid threaded code. This recovers from rare corruption rather
     ;; than trapping with wasm "table index out of bounds".
-    (if (i32.ge_u (local.get $nx_fn) (i32.const 512))
+    (if (i32.ge_u (local.get $nx_fn) (i32.const 515))
       (then
         (return_call $dispatch_bad (local.get $nx_fn))))
     (if (global.get $handler_hist_enabled)
@@ -2827,7 +2836,9 @@
       (then
         (call $edge_hist_record (global.get $edge_hist_prev) (local.get $addr))
         (global.set $edge_hist_prev (local.get $addr))))
-    ;; Four-way direct bucket keyed by block-entry EIP.
+    ;; Start at the historical four-way bucket, then probe the whole table.
+    ;; A full bucket is not a full histogram: simultaneous instance collection
+    ;; otherwise loses blocks even with almost all of the table still empty.
     (local.set $slot
       (i32.and
         (i32.shr_u (local.get $addr) (i32.const 2))
@@ -2848,10 +2859,13 @@
             (i32.add (i32.load offset=4 (local.get $ptr)) (i32.const 1)))
           (br $done)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
-      (br_if $done (i32.ge_u (local.get $i) (i32.const 4)))
-      (local.set $ptr (i32.add (local.get $ptr) (i32.const 8)))
+      (br_if $done (i32.ge_u (local.get $i) (global.get $HOT_BLOCK_HIST_COUNT)))
+      (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1))
+        (i32.sub (global.get $HOT_BLOCK_HIST_COUNT) (i32.const 1))))
+      (local.set $ptr (i32.add (global.get $HOT_BLOCK_HIST)
+        (i32.shl (local.get $slot) (i32.const 3))))
       (br $probe)))
-    (if (i32.ge_u (local.get $i) (i32.const 4))
+    (if (i32.ge_u (local.get $i) (global.get $HOT_BLOCK_HIST_COUNT))
       (then
         (global.set $hot_block_hist_collisions
           (i32.add (global.get $hot_block_hist_collisions) (i32.const 1))))))

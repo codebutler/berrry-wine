@@ -42103,27 +42103,458 @@
   },
   {
     "id": 4989,
+    "name": "CreateFileMappingW",
+    "nargs": 6,
+    "convention": "stdcall",
+    "hash": 4289864568,
+    "args": [
+      {
+        "name": "hFile",
+        "type": "HANDLE"
+      },
+      {
+        "name": "lpAttributes",
+        "type": "LPVOID"
+      },
+      {
+        "name": "flProtect",
+        "type": "DWORD"
+      },
+      {
+        "name": "dwMaximumSizeHigh",
+        "type": "DWORD"
+      },
+      {
+        "name": "dwMaximumSizeLow",
+        "type": "DWORD"
+      },
+      {
+        "name": "lpName",
+        "type": "LPCWSTR"
+      }
+    ],
+    "ret": "HANDLE"
+  },
+  {
+    "id": 4990,
+    "name": "LookupPrivilegeValueW",
+    "nargs": 3,
+    "convention": "stdcall",
+    "hash": 44817076,
+    "args": [
+      {
+        "name": "lpSystemName",
+        "type": "LPCWSTR"
+      },
+      {
+        "name": "lpName",
+        "type": "LPCWSTR"
+      },
+      {
+        "name": "lpLuid",
+        "type": "LPVOID"
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 4991,
+    "name": "VerSetConditionMask",
+    "nargs": 4,
+    "convention": "stdcall",
+    "hash": 3946904723,
+    "args": [
+      {
+        "name": "ConditionMaskLo",
+        "type": "DWORD"
+      },
+      {
+        "name": "ConditionMaskHi",
+        "type": "DWORD"
+      },
+      {
+        "name": "TypeMask",
+        "type": "DWORD"
+      },
+      {
+        "name": "Condition",
+        "type": "DWORD"
+      }
+    ],
+    "ret": "DWORD"
+  },
+  {
+    "id": 4992,
+    "name": "UuidFromStringA",
+    "nargs": 2,
+    "convention": "stdcall",
+    "hash": 416456978,
+    "args": [
+      {
+        "name": "StringUuid",
+        "type": "LPCSTR"
+      },
+      {
+        "name": "Uuid",
+        "type": "LPVOID",
+        "out": true
+      }
+    ],
+    "ret": "DWORD"
+  },
+  {
+    "id": 4993,
+    "name": "VerifyVersionInfoW",
+    "nargs": 4,
+    "convention": "stdcall",
+    "hash": 3945885385,
+    "args": [
+      {
+        "name": "lpVersionInformation",
+        "type": "LPVOID"
+      },
+      {
+        "name": "dwTypeMask",
+        "type": "DWORD"
+      },
+      {
+        "name": "dwlConditionMaskLo",
+        "type": "DWORD"
+      },
+      {
+        "name": "dwlConditionMaskHi",
+        "type": "DWORD"
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 4994,
+    "name": "CharUpperBuffW",
+    "nargs": 2,
+    "convention": "stdcall",
+    "hash": 4065595103,
+    "args": [
+      {
+        "name": "lpsz",
+        "type": "LPWSTR"
+      },
+      {
+        "name": "cchLength",
+        "type": "DWORD"
+      }
+    ],
+    "ret": "DWORD"
+  },
+  {
+    "id": 4995,
+    "name": "CompareStringOrdinal",
+    "nargs": 5,
+    "convention": "stdcall",
+    "hash": 496110642,
+    "args": [
+      {
+        "name": "lpString1",
+        "type": "LPCWSTR"
+      },
+      {
+        "name": "cchCount1",
+        "type": "int"
+      },
+      {
+        "name": "lpString2",
+        "type": "LPCWSTR"
+      },
+      {
+        "name": "cchCount2",
+        "type": "int"
+      },
+      {
+        "name": "bIgnoreCase",
+        "type": "BOOL"
+      }
+    ],
+    "ret": "int"
+  },
+  {
+    "id": 4996,
+    "name": "GetFileSizeEx",
+    "nargs": 2,
+    "convention": "stdcall",
+    "hash": 4257869773,
+    "args": [
+      {
+        "name": "hFile",
+        "type": "HANDLE"
+      },
+      {
+        "name": "lpFileSize",
+        "type": "LPVOID",
+        "out": true
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 4997,
+    "name": "SetFilePointerEx",
+    "nargs": 5,
+    "convention": "stdcall",
+    "hash": 3865219911,
+    "args": [
+      {
+        "name": "hFile",
+        "type": "HANDLE"
+      },
+      {
+        "name": "liDistanceToMoveLo",
+        "type": "DWORD"
+      },
+      {
+        "name": "liDistanceToMoveHi",
+        "type": "DWORD"
+      },
+      {
+        "name": "lpNewFilePointer",
+        "type": "LPVOID",
+        "out": true
+      },
+      {
+        "name": "dwMoveMethod",
+        "type": "DWORD"
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 4998,
+    "name": "GetCPInfoExW",
+    "nargs": 3,
+    "convention": "stdcall",
+    "hash": 1252489070,
+    "args": [
+      {
+        "name": "CodePage",
+        "type": "UINT"
+      },
+      {
+        "name": "dwFlags",
+        "type": "DWORD"
+      },
+      {
+        "name": "lpCPInfoEx",
+        "type": "LPVOID",
+        "out": true
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 4999,
+    "name": "EnumSystemLocalesW",
+    "nargs": 2,
+    "convention": "stdcall",
+    "hash": 2580403173,
+    "args": [
+      {
+        "name": "lpLocaleEnumProc",
+        "type": "LPVOID"
+      },
+      {
+        "name": "dwFlags",
+        "type": "DWORD"
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 5000,
+    "name": "SendMessageCallbackA",
+    "nargs": 6,
+    "convention": "stdcall",
+    "hash": 492799888,
+    "args": [
+      {
+        "name": "hWnd",
+        "type": "HWND"
+      },
+      {
+        "name": "Msg",
+        "type": "UINT"
+      },
+      {
+        "name": "wParam",
+        "type": "WPARAM"
+      },
+      {
+        "name": "lParam",
+        "type": "LPARAM"
+      },
+      {
+        "name": "lpResultCallBack",
+        "type": "LPVOID"
+      },
+      {
+        "name": "dwData",
+        "type": "ULONG_PTR"
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 5001,
+    "name": "TransparentBlt",
+    "nargs": 11,
+    "convention": "stdcall",
+    "hash": 2128011313,
+    "args": [
+      {
+        "name": "hdcDest",
+        "type": "HDC"
+      },
+      {
+        "name": "xoriginDest",
+        "type": "int"
+      },
+      {
+        "name": "yoriginDest",
+        "type": "int"
+      },
+      {
+        "name": "wDest",
+        "type": "int"
+      },
+      {
+        "name": "hDest",
+        "type": "int"
+      },
+      {
+        "name": "hdcSrc",
+        "type": "HDC"
+      },
+      {
+        "name": "xoriginSrc",
+        "type": "int"
+      },
+      {
+        "name": "yoriginSrc",
+        "type": "int"
+      },
+      {
+        "name": "wSrc",
+        "type": "int"
+      },
+      {
+        "name": "hSrc",
+        "type": "int"
+      },
+      {
+        "name": "crTransparent",
+        "type": "UINT"
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 5002,
+    "name": "ScrollDC",
+    "nargs": 7,
+    "convention": "stdcall",
+    "hash": 1798695361,
+    "args": [
+      {
+        "name": "hdc",
+        "type": "HDC"
+      },
+      {
+        "name": "dx",
+        "type": "int"
+      },
+      {
+        "name": "dy",
+        "type": "int"
+      },
+      {
+        "name": "scroll",
+        "type": "LPCRECT"
+      },
+      {
+        "name": "clip",
+        "type": "LPCRECT"
+      },
+      {
+        "name": "hrgnUpdate",
+        "type": "HRGN"
+      },
+      {
+        "name": "rectUpdate",
+        "type": "LPRECT"
+      }
+    ],
+    "ret": "BOOL"
+  },
+  {
+    "id": 5003,
+    "name": "ExcludeUpdateRgn",
+    "convention": "stdcall",
+    "hash": 3927824383,
+    "ret": "int",
+    "nargs": 2,
+    "args": [
+      {
+        "name": "hdc",
+        "type": "HDC"
+      },
+      {
+        "name": "hwnd",
+        "type": "HWND"
+      }
+    ]
+  },
+  {
+    "id": 5004,
+    "name": "_clearfp",
+    "nargs": 0,
+    "convention": "cdecl",
+    "hash": 1685360017
+  },
+  {
+    "id": 5005,
+    "name": "_control87",
+    "nargs": 2,
+    "convention": "cdecl",
+    "hash": 1235328578
+  },
+  {
+    "id": 5006,
+    "name": "_ismbcspace",
+    "nargs": 1,
+    "convention": "cdecl",
+    "hash": 1370401508
+  },
+  {
+    "id": 5007,
     "name": "ImmSetCompositionWindow",
     "nargs": 2,
     "convention": "stdcall",
     "hash": 915565444
   },
   {
-    "id": 4990,
+    "id": 5008,
     "name": "ImmSetCompositionFontA",
     "nargs": 2,
     "convention": "stdcall",
     "hash": 821956012
   },
   {
-    "id": 4991,
+    "id": 5009,
     "name": "ImmGetCompositionStringW",
     "nargs": 4,
     "convention": "stdcall",
     "hash": 708737070
   },
   {
-    "id": 4992,
+    "id": 5010,
     "name": "htonl",
     "nargs": 1,
     "convention": "stdcall",
@@ -42131,7 +42562,7 @@
     "test_call": true
   },
   {
-    "id": 4993,
+    "id": 5011,
     "name": "inet_pton",
     "nargs": 3,
     "convention": "stdcall",
@@ -42139,7 +42570,7 @@
     "test_call": true
   },
   {
-    "id": 4994,
+    "id": 5012,
     "name": "inet_ntop",
     "nargs": 4,
     "convention": "stdcall",
@@ -42147,42 +42578,42 @@
     "test_call": true
   },
   {
-    "id": 4995,
+    "id": 5013,
     "name": "WSAHtons",
     "nargs": 3,
     "convention": "stdcall",
     "hash": 3267209284
   },
   {
-    "id": 4996,
+    "id": 5014,
     "name": "WSANtohs",
     "nargs": 3,
     "convention": "stdcall",
     "hash": 3921936444
   },
   {
-    "id": 4997,
+    "id": 5015,
     "name": "WSAHtonl",
     "nargs": 3,
     "convention": "stdcall",
     "hash": 3384652617
   },
   {
-    "id": 4998,
+    "id": 5016,
     "name": "WSANtohl",
     "nargs": 3,
     "convention": "stdcall",
     "hash": 3770937873
   },
   {
-    "id": 4999,
+    "id": 5017,
     "name": "gethostbyaddr",
     "nargs": 3,
     "convention": "stdcall",
     "hash": 3907152291
   },
   {
-    "id": 5000,
+    "id": 5018,
     "name": "getaddrinfo",
     "nargs": 4,
     "convention": "stdcall",
@@ -42190,63 +42621,63 @@
     "test_call": true
   },
   {
-    "id": 5001,
+    "id": 5019,
     "name": "freeaddrinfo",
     "nargs": 1,
     "convention": "stdcall",
     "hash": 918316552
   },
   {
-    "id": 5002,
+    "id": 5020,
     "name": "getservbyport",
     "nargs": 2,
     "convention": "stdcall",
     "hash": 3864718989
   },
   {
-    "id": 5003,
+    "id": 5021,
     "name": "getprotobynumber",
     "nargs": 1,
     "convention": "stdcall",
     "hash": 3358182331
   },
   {
-    "id": 5004,
+    "id": 5022,
     "name": "WSASetBlockingHook",
     "nargs": 1,
     "convention": "stdcall",
     "hash": 4164697230
   },
   {
-    "id": 5005,
+    "id": 5023,
     "name": "WSAUnhookBlockingHook",
     "nargs": 0,
     "convention": "stdcall",
     "hash": 1244460290
   },
   {
-    "id": 5006,
+    "id": 5024,
     "name": "WSAAsyncGetHostByName",
     "nargs": 5,
     "convention": "stdcall",
     "hash": 1834724666
   },
   {
-    "id": 5007,
+    "id": 5025,
     "name": "WSAAsyncGetHostByAddr",
     "nargs": 7,
     "convention": "stdcall",
     "hash": 2364661438
   },
   {
-    "id": 5008,
+    "id": 5026,
     "name": "WSACancelAsyncRequest",
     "nargs": 1,
     "convention": "stdcall",
     "hash": 4084317733
   },
   {
-    "id": 5009,
+    "id": 5027,
     "name": "PathFindExtensionA",
     "nargs": 1,
     "test_call": true,
@@ -42254,7 +42685,7 @@
     "hash": 3873328397
   },
   {
-    "id": 5010,
+    "id": 5028,
     "name": "DrawStateA",
     "nargs": 10,
     "convention": "stdcall",

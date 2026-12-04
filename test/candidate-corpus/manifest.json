@@ -1047,6 +1047,35 @@
       }
     },
     {
+      "id": "captain-claw-demo",
+      "name": "Captain Claw Demo",
+      "kind": "game",
+      "version": "Original 1997 Windows demo (Monolith Productions), La Roca",
+      "executables": [
+        "installed/clawdemo.exe"
+      ],
+      "sourcePage": "https://archive.org/details/CaptainClaw",
+      "license": "Proprietary Monolith demo; no redistribution permission established. Local compatibility fixture only, not a deployment input.",
+      "localOnly": true,
+      "packages": [],
+      "manual": "Preserve the existing original 11275313-byte claw_demo.exe and its Wine-Assembly InstallShield self-extraction -> Win16 bootstrap -> 32-bit setup engine -> installed/ output, documented in sources.md (2026-08-23 Captain Claw demo gameplay) and docs/re-notes/captain-claw-demo.md. The wizard installs to C:\\GAMES\\CLAWDEMO; do not substitute a repack or host-extracted payload. Launch existing registered app captain_claw_demo for the full manifest, native bundled Miles DLL and startup registry options. No automatic acquisition/extraction recipe is added.",
+      "browser": {
+        "fileRoot": "installed",
+        "exe": "installed/clawdemo.exe"
+      },
+      "cli": {
+        "exeGuestPath": "C:\\clawdemo.exe",
+        "cwd": "C:\\",
+        "dlls": [
+          "installed/mss32.dll"
+        ],
+        "vfsInclude": [
+          "**/*"
+        ]
+      },
+      "notes": "Registration only: links existing captain_claw_demo by its installed executable. sources.md pins the three installer-produced files: clawdemo.exe (1227776 bytes, SHA-256 16021c5b6c5566650af364edd6468f1384e19de5d0941346858d564c7a361376), clawdemo.rez (16414408 bytes, SHA-256 7e9da15bfbeca783f638e2162d2f1184046d6ef0d9c2546f811f3c65089af97c), mss32.dll (159232 bytes, SHA-256 cc7e8d381b21049175ff25f2f628347718df7c8070661dfb31ec4c71fc47ab85). Prior checkpoint c9f1fb5a8 and docs/re-notes/claw-first-checkpoint-20261202.md record ordinary visible La Roca gameplay and raised skull flag; respawn, level completion, browser and audio remain unqualified. That run's candidateId is null and is preserved unchanged. This registration performs no new playability/performance qualification or promotion, changes no readiness gates, and inherits no timing. Existing scratch/perf-suite/captain_claw_demo/ is read-only. Generic corpus smoke is not the registered gameplay route."
+    },
+    {
       "id": "jazz-jackrabbit-2-demo-installer",
       "name": "Jazz Jackrabbit 2 demo installer",
       "kind": "installer",
@@ -1738,6 +1767,35 @@
           "**/*"
         ]
       }
+    },
+    {
+      "id": "caesar-3-demo",
+      "name": "Caesar III Demo",
+      "kind": "game",
+      "version": "1998 Windows demo (Impressions Games / Sierra On-Line)",
+      "executables": [
+        "installed/c3.exe"
+      ],
+      "sourcePage": "https://archive.org/details/CaesarIiiDemo",
+      "license": "Proprietary Sierra demo; no redistribution permission established. Local compatibility fixture only, not a deployment input.",
+      "localOnly": true,
+      "packages": [],
+      "manual": "Use the existing original caesar3.exe ZipMagic wrapper -> Win16 setup.exe -> InstallShield _ins5176._mp -> installed/ payload documented in sources.md (2026-08-22 Caesar III demo) and docs/re-notes/caesar3-demo.md. Wrapper: 25035493 bytes, SHA-1 0f342a7722a0819bcfb225d51148ceb3c8f309d5. Preserve the complete installed tree and bundled SMACKW32.DLL; the completed Wavs/rome1.wav comes from the same original cabinet, replacing the interrupted installer write. Launch the existing registered app caesar3_demo for its full manifest and compatibility profile. No automatic acquisition/extraction recipe is added.",
+      "browser": {
+        "fileRoot": "installed",
+        "exe": "installed/c3.exe"
+      },
+      "cli": {
+        "exeGuestPath": "C:\\c3.exe",
+        "cwd": "C:\\",
+        "dlls": [
+          "installed/SMACKW32.DLL"
+        ],
+        "vfsInclude": [
+          "**/*"
+        ]
+      },
+      "notes": "Registration only: existing caesar3_demo route declares 114 files (EXE, bundled DLL, 112 data/audio files). sources.md pins installed/c3.exe at 1343488 bytes, SHA-256 d7c73f21d3837b1fc465a6035f4fea6ab5a7eddf62907c72c4dd076a5193d236, and Wavs/rome1.wav at 5544566 bytes, SHA-256 0be017cae367622e1e5e15548b383f58f4abd8a7af6fd2fd1130f7d207aece1a. Historical title/Assignment 1/city observations do not qualify current main. docs/re-notes/caesar3-well-footprint-20261202.md reports static media checks only after disk admission refused; no game launched there, and a functioning well, service consequence and population 150 remain unproved. Current gameplay/browser/audio readiness and gameplay gates are unqualified by this registration; no promotion or current performance claim, and no historical timing inherited."
     },
     {
       "id": "pharaoh-demo",
@@ -3443,6 +3501,37 @@
           "**/*"
         ]
       }
+    },
+    {
+      "id": "civilization-3-demo",
+      "name": "Civilization III Game of the Year (trial)",
+      "kind": "game",
+      "version": "Game of the Year 60-minute Windows trial (listed May 2003); exact game build unverified",
+      "executables": [
+        "Civ3-GameoftheYear.exe",
+        "CIVILIZATION3.EXE"
+      ],
+      "sourcePage": "https://www.gamepressure.com/download/sid-meiers-civilization-iii-game-of-the-year-edition-demo/zfaf8",
+      "license": "Proprietary time-limited trial; local research only, redistribution rights not verified",
+      "localOnly": true,
+      "packages": [],
+      "manual": "Corpus fixture preparation pending. Refresh the Gamepressure download form to obtain its session-generated gameplay.pl URL for Civ3-GameoftheYear.exe; verify 398157168 bytes, SHA-1 f9dfca4e525df25ce0667588da6fb51246fb3ba1 and SHA-256 d0207027cf0ace1818d299db8c2b65f3a57067867cbe756d4dc6fa6d3aa96aad (root measured the complete installer on 2026-11-27; retained copy is volatile tmpfs, not a corpus fixture). All 3480 raw archive records were independently recovered and CRC/size verified; All 635 destination WAVs were separately reconstructed and format/frame/hash validated using host FFmpeg; exact historical decoder PCM equivalence and installer state remain unverified. The endpoint rejects HEAD and ignores Range. See docs/re-notes/civilization-3-demo.md for the source page and form workflow.",
+      "notes": "Candidate registration only. The Wise installer has 3480 raw records, independently recovered with expanded-size/CRC32 and on-disk SHA256 checks; 3465 mapped game files retain original relative paths. CIVILIZATION3.EXE is 1787905 bytes with no version resource; both executable names remain discovery hints. This GOTY 60-minute trial is distinct from the Gold three-hour trial. Embedded EULA mentions Play the World and README mentions v1.29f, neither establishes the game PE version. All 635 Ogg audio jobs have separately reconstructed PCM16 WAV destinations with original channels/rates, validated frames and hashes; exact historical decoder sample/frame identity is unknown. The earlier 7z integrity test exits 2 on 22 entries; independent recovery verifies their expanded size/CRC and single trailing zero suffix. Preserve original trial components. No installed corpus fixture, launch registration or gameplay qualification is established; installed state, dependency closure and present-day trial activation remain unknown."
+    },
+    {
+      "id": "civilization-4-demo",
+      "name": "Sid Meier's Civilization IV Demo",
+      "kind": "game",
+      "version": "2005 base-game demo; PE version strings 0, 21, 0, 1688, (40976); fixed file 0.21.1.0 / product 0.21.0.1688",
+      "executables": [
+        "Civilization4.exe"
+      ],
+      "sourcePage": "https://archive.org/details/SidMeiersCivilizationIvDemo",
+      "license": "Proprietary publisher demo; local research only, redistribution rights not verified",
+      "localOnly": true,
+      "packages": [],
+      "manual": "Corpus fixture preparation pending. Recover https://archive.org/download/SidMeiersCivilizationIvDemo/Civ4_Demo.zip and verify 329530194 bytes, SHA-1 4fd521d55c312c357ed415e6b2e5ca49fa42e765 and SHA-256 a4e125748ddf2ece6e25c91a8fc0ae68d833654d9abbd63bb92e68ca998d9ce1 (root measured the complete archive on 2026-11-27; retained copy is volatile tmpfs, not a corpus fixture). Complete raw payload and both original VC7.1 CRT DLLs from the nested MSI are recovered; first emulator startup fails at unimplemented SendMessageCallbackA before any screen. Installed fixture preparation remains pending. Do not substitute the differently sized ModDB Civilization4_Demo.zip. See docs/re-notes/civilization-4-demo.md.",
+      "notes": "Candidate registration only for the base-game demo, not an expansion. Original Civilization4.exe is 12357632 bytes, PE32/i386; its basename remains a discovery hint, not a registered installed path. Complete raw InstallShield extraction recovered 3484 files. Both original MSVCR71.dll and MSVCP71.dll are inside the embedded MSI cabinet and cover all 217 game CRT imports; they are not missing external prerequisites. Original D3DX9_26 and the CRT pair mapped during one bounded emulator startup, which exited 1 at unimplemented SendMessageCallbackA before any screen. The test used a raw app-local VFS with pinned published WASM and separately recorded dirty host sources, not an installed fixture. No installed corpus fixture, launch registration, menu or gameplay qualification is established. Setup state and remaining dependency/API closure remain unverified."
     },
     {
       "id": "civilization-2-win16",

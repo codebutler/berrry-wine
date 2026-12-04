@@ -715,10 +715,12 @@
     (local.set $class_name_wa (call $g2w (call $gl32 (i32.add (local.get $arg0) (i32.const 40)))))
     ;; WNDCLASSEX without cbSize/hIconSm is exactly WNDCLASSA.  Copy and
     ;; publish it while the class-table writer lock is still held.
-    (local.set $src (call $g2w (i32.add (local.get $arg0) (i32.const 4))))
+    (local.set $src (call $guest_span_in (i32.add (local.get $arg0) (i32.const 4)) (i32.const 40)))
     ;; Share the W registration core directly; ANSI owns encoding flag zero.
-    (i32.store offset=0 (global.get $reg_base) (call $class_table_register_encoded
-      (local.get $class_name_wa) (local.get $src) (i32.const 0)))
+    (i32.store offset=0 (global.get $reg_base) (call $class_table_register_icons
+      (local.get $class_name_wa) (local.get $src) (i32.const 0)
+      (call $gl32 (i32.add (local.get $arg0) (i32.const 44)))))
+    (call $guest_span_release (local.get $src) (i32.const 40))
     ;; Store first EXE-space wndproc as main (skip DLL-registered classes)
     (if (i32.and (i32.eqz (global.get $wndproc_addr))
       (i32.and (i32.ge_u (local.get $tmp) (global.get $image_base))
@@ -769,12 +771,27 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))) (return)
   )
 
+  ;; Consume only this erase request before entering the wndproc. Both
+  ;; BeginPaint and nonvalidating update queries use the same synchronous
+  ;; delivery; a callback's new invalidation must retain its own erase bit.
+  (func $paint_send_erase (param $hwnd i32) (param $hdc i32) (result i32)
+    (local $handled i32)
+    (call $nc_flags_clear (local.get $hwnd) (i32.const 2))
+    (local.set $handled (call $wnd_send_message (local.get $hwnd) (i32.const 0x14)
+      (local.get $hdc) (i32.const 0)))
+    (if (i32.and (i32.eqz (local.get $handled))
+          (i32.ge_s (call $wnd_table_find (local.get $hwnd)) (i32.const 0)))
+      (then (call $nc_flags_set (local.get $hwnd) (i32.const 2))))
+    (local.get $handled))
+
   ;; Shared paint preparation; the ABI caller owns its frame and result.
   ;; win16_bridge selects the far caller's clip preparation and leaves erase
   ;; dispatch to its continuation, without a mutable global ABI mode.
   (func $begin_paint_core (param $arg0 i32) (param $arg1 i32) (param $win16_bridge i32) (result i32)
     (local $cs i32) (local $hdc i32) (local $wa i32) (local $partial i32)
     (local $erase_pending i32) (local $erase_result i32)
+    (local $internal_empty i32)
+    (local.set $internal_empty (call $internalpaint_empty (local.get $arg0)))
     ;; The window procedure, not the class brush alone, decides whether an
     ;; outstanding erase is handled. Its default procedure owns brush lookup.
     (local.set $erase_pending
@@ -792,7 +809,7 @@
     ;; update exists, return the full client rect like Win32's empty fallback.
     (local.set $wa (i32.add (local.get $wa) (i32.const 8)))
     (local.set $partial (call $update_get_rect (local.get $arg0) (local.get $wa)))
-	    (if (i32.eqz (local.get $partial))
+	    (if (i32.and (i32.eqz (local.get $partial)) (i32.eqz (local.get $internal_empty)))
 	      (then
 	        ;; Empty update rect: rcPaint = full client.
 	        (local.set $cs (call $host_get_window_client_size (local.get $arg0)))
@@ -839,24 +856,36 @@
     ;; rectangle at a time; keeping rcPaint in the app clip let those selects
     ;; erase Hearts' three already-dealt opponent hands outside the update.
     (call $dc_apply_client_clip (local.get $hdc) (local.get $arg0))
+    (if (local.get $internal_empty)
+      (then
+        (if (i32.eqz (call $gdi_dc_system_clip_rect (local.get $hdc)
+              (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1)))
+          (then
+            (drop (call $host_release_dc (local.get $hdc)))
+            (if (local.get $hdc) (then (call $host_paint_end (local.get $arg0))))
+            (call $gs32 (local.get $arg1) (i32.const 0))
+            (return (i32.const 0))))
+        (local.set $erase_pending (i32.const 0))))
     (if (i32.and
           (i32.eqz
             (i32.or (global.get $code16) (local.get $win16_bridge)))
           (local.get $partial))
       (then
-        (drop (call $gdi_dc_system_clip_rect
-          (local.get $hdc)
-          (i32.load (local.get $wa))
-          (i32.load offset=4 (local.get $wa))
-          (i32.load offset=8 (local.get $wa))
-          (i32.load offset=12 (local.get $wa))
-          (i32.const 1))))) ;; RGN_AND
+        (if (i32.eqz (call $update_clip_dc (local.get $arg0) (local.get $hdc)))
+          (then
+            ;; Clip capacity/allocation failure must leave pending damage
+            ;; intact and must never expose an unclipped painting DC.
+            (drop (call $host_release_dc (local.get $hdc)))
+            (if (local.get $hdc) (then (call $host_paint_end (local.get $arg0))))
+            (call $gs32 (local.get $arg1) (i32.const 0))
+            (return (i32.const 0))))))
     ;; Snapshot damage into PAINTSTRUCT/DC, then validate before entering any
     ;; callback. UpdateWindow from inside WM_PAINT must not recursively paint
     ;; this same damage. Later invalidations belong to a new paint cycle and
     ;; EndPaint must not erase them using this snapshot's rectangle.
     (if (local.get $hdc)
       (then
+        (call $nc_flags_clear (local.get $arg0) (i32.const 48))
         (call $update_clear_hwnd (local.get $arg0))
         (call $paint_flag_clear_hwnd (local.get $arg0))
         (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
@@ -873,15 +902,8 @@
       (then
         (if (local.get $erase_pending)
           (then
-            (call $nc_flags_clear (local.get $arg0) (i32.const 2))
-            (local.set $erase_result (call $wnd_send_message (local.get $arg0) (i32.const 0x14)
-              (local.get $hdc) (i32.const 0)))
-            (call $gs32 (i32.add (local.get $arg1) (i32.const 4)) (i32.eqz (local.get $erase_result)))
-            ;; Returning zero explicitly leaves the window marked for erase.
-            ;; Do not discard that state when the current paint completes.
-            (if (i32.and (i32.eqz (local.get $erase_result))
-                  (i32.ge_s (call $wnd_table_find (local.get $arg0)) (i32.const 0)))
-              (then (call $nc_flags_set (local.get $arg0) (i32.const 2))))))
+            (local.set $erase_result (call $paint_send_erase (local.get $arg0) (local.get $hdc)))
+            (call $gs32 (i32.add (local.get $arg1) (i32.const 4)) (i32.eqz (local.get $erase_result)))))
         (return (local.get $hdc))))
     (local.get $hdc))
 

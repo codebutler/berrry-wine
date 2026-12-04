@@ -36,7 +36,9 @@
   (import "host" "read_file" (func $host_read_file (param i32 i32 i32) (result i32)))
   (import "host" "shell_extract_icon_resource" (func $host_shell_extract_icon_resource
     (param i32 i32 i32 i32 i32 i32) (result i32)))
-  (import "host" "get_ticks" (func $host_get_ticks (result i32)))
+  ;; Every WAT reader calls $host_get_ticks (13-exports.wat), which answers
+  ;; the CLI service clock without crossing and calls this otherwise.
+  (import "host" "get_ticks" (func $host_get_ticks_import (result i32)))
   ;; Wall clock, as against the guest clock above, which a harness may
   ;; synthesise — test/run.js derives get_ticks from the batch counter. Use
   ;; this only to bound a wait on something outside this instance.
@@ -72,6 +74,9 @@
   ;; create_window(hwnd, style, x, y, cx, cy, title_ptr, menu_id) → hwnd
   (import "host" "show_window" (func $host_show_window (param i32 i32) (result i32)))
   (import "host" "set_cursor" (func $host_set_cursor (param i32)))
+  ;; Synchronous USER state publication to the page input owner's instance.
+  (import "host" "publish_clip_cursor"
+    (func $host_publish_clip_cursor (param i32 i32 i32 i32 i32)))
   ;; set_cursor_image(hcur, width, height, hot_x, hot_y, bgra_wa) — present a
   ;; cursor the guest BUILT rather than loaded: CreateIconIndirect hands over
   ;; bitmaps, and WAT composites their AND/XOR planes into premultiplied BGRA
@@ -528,8 +533,9 @@
   ;; fs_search_path(pathWA, fileNameWA, extWA, bufLen, bufGA, filePartPtrGA, isWide) → len or 0
   (import "host" "fs_get_short_path_name" (func $host_fs_get_short_path_name (param i32 i32 i32 i32) (result i32)))
   (import "host" "fs_create_file_mapping" (func $host_fs_create_file_mapping (param i32 i32 i32 i32 i32) (result i32)))
-  (import "host" "fs_create_file_mapping_result" (func $host_fs_create_file_mapping_result (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "host" "fs_create_file_mapping_result" (func $host_fs_create_file_mapping_result (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
   ;; fs_create_file_mapping(hFile, protect, sizeHi, sizeLo, nameWA) → mapping handle
+  ;; The _result form adds resultWA (handle out) and wide (nameWA is UTF-16).
   ;; nameWA is 0 for an unnamed section. A named one can be reopened by name,
   ;; which is how an app asks "is my other instance already running?".
   (import "host" "fs_open_file_mapping" (func $host_fs_open_file_mapping (param i32) (result i32)))
@@ -658,6 +664,8 @@
   ;; voice_write_stream(id, pcmDataWA, byteLength) → 0
   (import "host" "voice_play_ring" (func $host_voice_play_ring (param i32 i32 i32 i32 i32) (result i32)))
   ;; voice_play_ring(id, pcmDataWA, byteLength, startOffset, loop) → 0
+  (import "host" "voice_refresh_ring" (func $host_voice_refresh_ring (param i32 i32 i32 i32 i32) (result i32)))
+  ;; voice_refresh_ring(id, pcmDataWA, byteLength, writeOffset, writeBytes) → 0
   (import "host" "voice_stop" (func $host_voice_stop (param i32) (result i32)))
   (import "host" "voice_close" (func $host_voice_close (param i32) (result i32)))
   (import "host" "voice_get_pos" (func $host_voice_get_pos (param i32) (result i32)))
@@ -1173,6 +1181,12 @@
   ;; into the guest heap and then appends LAUNCH_ENV_OVERRIDES over its final
   ;; NUL, so the two together are the environment an app is handed.
   (global $ENV_DEFAULTS i32 (region.addr $ENV_DEFAULTS 0))
+  (global $SERVICE_CLOCK i32 (region.addr $SERVICE_CLOCK 0))
+  (global $SERVICE_CLOCK_SIZE i32 (region.size $SERVICE_CLOCK))
+  ;; Service clock, per instance: blocks_now at this instance's last flush
+  ;; into $SERVICE_CLOCK, and the clock's blocks/second (0 = ask the host).
+  (global $svc_last (mut i32) (i32.const 0))
+  (global $svc_bps (mut i32) (i32.const 0))
   (global $ENV_DEFAULTS_SIZE i32 (region.size $ENV_DEFAULTS))
   ;; ENV_DEFAULTS — the process environment a freshly booted Win98 hands an
   ;; app, as one "NAME=VALUE\0"... run ending in a second NUL. Copied into the
@@ -1718,9 +1732,14 @@
   ;; reads these tables lock-free over shared memory, which needs them not to
   ;; move. $gdi_rgn_window_owner_set packs slot + 1 into 16 bits, so this must
   ;; stay below 0xFFFF.
+  ;; What bounds it today is room below 0x08000000, not handle bits: each slot
+  ;; carries an inline update region ($UPDATE_RECT, 0xD10 bytes), and 768 is
+  ;; the largest round capacity at which every `region-alloc --shake-all` mode
+  ;; still places the map (800 places, 832 does not). Raising it means moving
+  ;; the update bands out of the per-slot record or shrinking another region.
   (global $WND_RECORDS   i32 (region.addr $WND_RECORDS 0))
   (global $WND_RECORDS_SIZE i32 (region.size $WND_RECORDS))
-  (global $MAX_WINDOWS   i32 (i32.const 4096))
+  (global $MAX_WINDOWS   i32 (i32.const 768))
   (global $WND_SLOT_END i32 (region.addr $WND_SLOT_END 0))
   (global $WND_NORMAL_RECT i32 (region.addr $WND_NORMAL_RECT 0))
   (global $MENU_BAR_TABLE i32 (region.addr $MENU_BAR_TABLE 0))
@@ -1747,8 +1766,9 @@
   ;; its own", so the default handler must leave it alone.
   (global $WND_CLASS_CURSOR_TABLE i32 (region.addr $WND_CLASS_CURSOR_TABLE 0))
   (global $WND_CLASS_CURSOR_TABLE_SIZE i32 (region.size $WND_CLASS_CURSOR_TABLE))
-  ;; UPDATE_RECT / UPDATE_FLAGS: WAT-owned Win32 update-region state. We store
-  ;; a bounding RECT per hwnd slot; JS is only asked to schedule canvas work.
+  ;; UPDATE_RECT / UPDATE_FLAGS: each slot holds a bbox plus 208 canonical
+  ;; band RECTs; its byte is the band count (0..208), also the dirty predicate.
+  ;; Slot reset invalidates the bands by zeroing this count. No HRGN is owned.
   (global $UPDATE_RECT    i32 (region.addr $UPDATE_RECT 0))
   (global $UPDATE_RECT_SIZE i32 (region.size $UPDATE_RECT))
   (global $UPDATE_FLAGS   i32 (region.addr $UPDATE_FLAGS 0))
@@ -1922,8 +1942,12 @@
   (global $CLASS_EXTRA_TABLE i32 (region.addr $CLASS_EXTRA_TABLE 0))
   (global $CLASS_NAME_WIDE i32 (region.addr $CLASS_NAME_WIDE 0))
   (global $CLASS_NAME_WIDE_SIZE i32 (region.size $CLASS_NAME_WIDE))
+  (global $CLASS_SMALL_ICON i32 (region.addr $CLASS_SMALL_ICON 0))
+  (global $CLASS_SMALL_ICON_SIZE i32 (region.size $CLASS_SMALL_ICON))
   (global $WND_LOOKUP_RETIRED i32 (region.addr $WND_LOOKUP_RETIRED 0))
   (global $WND_LOOKUP_RETIRED_SIZE i32 (region.size $WND_LOOKUP_RETIRED))
+  (global $WND_LOOKUP_SERIAL i32 (region.addr $WND_LOOKUP_SERIAL 0))
+  (global $WND_LOOKUP_SERIAL_SIZE i32 (region.size $WND_LOOKUP_SERIAL))
   (global $WND_LOOKUP_GENERATIONS i32 (region.addr $WND_LOOKUP_GENERATIONS 0))
   (global $WND_LOOKUP_GENERATIONS_SIZE i32 (region.size $WND_LOOKUP_GENERATIONS))
   (global $CLASS_EXTRA_TABLE_SIZE i32 (region.size $CLASS_EXTRA_TABLE))
@@ -2110,7 +2134,7 @@
   ;; table size in 02-thread-table.wat -- $handler_hist_record drops any pair
   ;; involving a handler at or above it, so a stale cap silently hides every
   ;; fused superinstruction from the very table used to pick the next fusion.
-  ;; tools/check-handler-count.js enforces this. 512*512*4 = 1MB.
+  ;; tools/check-handler-count.js enforces this. 515*515*4 fits the page-aligned 0x104000-byte pair region.
   (global $HANDLER_HIST_COUNTS i32 (region.addr $HANDLER_HIST_COUNTS 0))
   (global $HANDLER_HIST_COUNTS_SIZE i32 (region.size $HANDLER_HIST_COUNTS))
   ;; Decode-time op-start index (see docs/loop-idiom-superops-design.md 6.1).
@@ -2146,7 +2170,7 @@
   (global $CODE_PAGE_BITMAP_PAGES i32 (i32.const 65536))
   (global $HANDLER_PAIR_HIST_COUNTS i32 (region.addr $HANDLER_PAIR_HIST_COUNTS 0))
   (global $HANDLER_PAIR_HIST_COUNTS_SIZE i32 (region.size $HANDLER_PAIR_HIST_COUNTS))
-  (global $HANDLER_HIST_COUNT i32 (i32.const 512))
+  (global $HANDLER_HIST_COUNT i32 (i32.const 515))
   (global $BRANCH_CMP_JCC_HIST i32 (region.addr $BRANCH_CMP_JCC_HIST 0))
   (global $BRANCH_CMP_JCC_HIST_SIZE i32 (region.size $BRANCH_CMP_JCC_HIST))
   (global $BRANCH_TEST_JCC_HIST i32 (region.addr $BRANCH_TEST_JCC_HIST 0))
@@ -3343,7 +3367,6 @@
   ;; Registered non-OLE "Rich Text Format" clipboard payload. This is separate
   ;; from embedded-object/OLE transfer; it stores a NUL-terminated RTF byte
   ;; string and uses a stable registered format id for the process.
-  (global $clipboard_rtf_format_id (mut i32) (i32.const 0))
   (global $clipboard_rtf_ptr (mut i32) (i32.const 0))
   (global $clipboard_rtf_cap (mut i32) (i32.const 0))
   (global $clipboard_rtf_len (mut i32) (i32.const 0))
@@ -3476,15 +3499,67 @@
   ;;
   ;; $vblank_deadline_ms is meaningful in both: host-driven it is only the
   ;; no-rAF escape hatch (a hidden tab gets no callbacks at all).
+  ;;
+  ;; GetScanLine and GetVerticalBlankStatus read the phase of the same
+  ;; guest-clock grid in both hosts, and a pending Flip completes at a
+  ;; boundary of it (or, host-driven, on the display tick that ends its
+  ;; park, whichever is first) -- see $flip_pending_done.
   (global $vblank_counter (mut i32) (i32.const 0))      ;; bumped by the host's vblank_tick()
   (global $vblank_host_driven (mut i32) (i32.const 0))  ;; latched by the first vblank_tick()
   (global $vblank_wait_active (mut i32) (i32.const 0))  ;; a WaitForVerticalBlank/Flip is parked
   (global $vblank_wait_counter (mut i32) (i32.const 0)) ;; $vblank_counter when it parked
   (global $vblank_deadline_ms (mut i32) (i32.const 0))  ;; guest-ms boundary it parked for
-  ;; Off by default. A vsync'd Flip is what real hardware does, but it changes
-  ;; the pacing of every Flip-presenting game at once, so it is opt-in
-  ;; (test/run.js --flip-vsync) until each of them has been measured.
-  (global $dx_flip_vsync (mut i32) (i32.const 0))
+  ;; ---- vsync'd Flip (src/09a8-handlers-directx.wat $flip_gate) ----
+  ;;
+  ;; On by default: IDirectDrawSurface::Flip behaves as on a Win98 display
+  ;; driver. A Flip is QUEUED for the next vertical blank (DDFLIP_NOVSYNC and
+  ;; DDFLIP_INTERVALn only count when $dx_flip_caps reports the matching
+  ;; DDCAPS2 bit, as on a driver); until that blank the flip is
+  ;; "pending". A second Flip while one is pending waits (DDFLIP_WAIT, the
+  ;; Surface7 default) or returns DDERR_WASSTILLDRAWING, and so do Lock, Blt
+  ;; and BltFast on the memory the pending flip is moving AWAY from (the old
+  ;; front buffer, still being scanned out) -- the DDK sample driver's
+  ;; updateFlipStatus rule. So a flip loop runs at the refresh rate. The
+  ;; pending deadline is a boundary of the same guest-clock grid
+  ;; GetScanLine/GetVerticalBlankStatus/WaitForVerticalBlank use; a waiting
+  ;; call parks on yield 13 exactly like WaitForVerticalBlank.
+  ;;
+  ;; Per instance, so per guest thread: two threads flipping at once are
+  ;; paced independently (not observed in the corpus). 0 restores the old
+  ;; unpaced Flip (test/run.js --no-flip-vsync), the A/B arm.
+  (global $dx_flip_vsync (mut i32) (i32.const 1))
+  (global $flip_pending (mut i32) (i32.const 0))         ;; a vsync'd flip is queued
+  (global $flip_pending_from (mut i32) (i32.const 0))    ;; WASM addr of the DIB it flips away from
+  (global $flip_pending_due_ms (mut i32) (i32.const 0))  ;; guest ms of the blank it completes at
+  (global $flip_pending_counter (mut i32) (i32.const 0)) ;; host-driven: $vblank_counter it completes at
+  ;; DDCAPS2_FLIPINTERVAL (0x00200000) | DDCAPS2_FLIPNOVSYNC (0x00400000) as
+  ;; GetCaps reports them: the driver features that make DDFLIP_INTERVALn and
+  ;; DDFLIP_NOVSYNC mean anything. 0 by default (what GetCaps always said);
+  ;; test/run.js --flip-caps=interval,novsync emulates a DX6 driver with them.
+  (global $dx_flip_caps (mut i32) (i32.const 0))
+  ;; The pending flip's due ms when the gate last refused a non-waiting
+  ;; caller, and the guest return address it refused: a second refusal of
+  ;; the same flip at the same site is a spin and parks instead.
+  (global $flip_refused_due (mut i32) (i32.const 0))
+  (global $flip_refused_site (mut i32) (i32.const 0))
+  ;; Census (get_flip_vsync_stat): 0 vsync'd flips queued, 1 flips passing
+  ;; DDFLIP_NOVSYNC, 2 parks (any gated call), 3 DDERR_WASSTILLDRAWING
+  ;; answers, 4 Flip parks, 5 Lock parks, 6 Blt/BltFast parks, 7 frame ends
+  ;; left to the vsync (not also present-capped), 8 NOVSYNC flips honoured
+  ;; (cap reported), 9 parks of a non-waiting caller's repeated refusal.
+  (global $flip_stat_queued (mut i32) (i32.const 0))
+  (global $flip_stat_novsync (mut i32) (i32.const 0))
+  (global $flip_stat_parks (mut i32) (i32.const 0))
+  (global $flip_stat_stilldrawing (mut i32) (i32.const 0))
+  (global $flip_stat_flip_parks (mut i32) (i32.const 0))
+  (global $flip_stat_lock_parks (mut i32) (i32.const 0))
+  (global $flip_stat_blt_parks (mut i32) (i32.const 0))
+  (global $flip_stat_uncapped (mut i32) (i32.const 0))
+  (global $flip_stat_novsync_honoured (mut i32) (i32.const 0))
+  (global $flip_stat_spin_parks (mut i32) (i32.const 0))
+  ;; Set by a vsync'd Flip right before it reports its frame end, so the
+  ;; present cap does not pace a frame the display already paced.
+  (global $flip_vsync_frame (mut i32) (i32.const 0))
   ;; ---- spin parking (see $clock_spin_step in src/09a-handlers.wat) ----
   ;;
   ;; Eight of the twenty-two games in docs/frame-pacing-census.md hold their
@@ -3585,6 +3660,16 @@
   (global $peek_spin_seq (mut i32) (i32.const 0))
   (global $peek_spin_ret (mut i32) (i32.const 0))
   (global $peek_spin_esp (mut i32) (i32.const 0))
+  ;; $blocks_now at the previous empty peek: the work condition of the clock
+  ;; detector ($spin_work_max), applied to the peek twin as well.
+  (global $peek_spin_blk (mut i32) (i32.const 0))
+  ;; Fingerprint of the guest stack above the peek's frame at the previous
+  ;; empty peek ($peek_spin_stack_hash). A loop that only waits for a message
+  ;; leaves its frames alone; a loop that pumps between units of real work
+  ;; advances locals there. $peek_spin_stack_bytes is how much is hashed;
+  ;; 0 disables the check.
+  (global $peek_spin_stack (mut i32) (i32.const 0))
+  (global $peek_spin_stack_bytes (mut i32) (i32.const 256))
   (global $peek_spin_parks (mut i32) (i32.const 0))
   ;; Parameters published when SendMessage parks on an HWND owned by another
   ;; guest thread.  They are per-instance because only that sender consumes
@@ -3873,9 +3958,7 @@
   (global $help_title_len   (mut i32) (i32.const 0))  ;; Length of help title
   (global $help_topic_count (mut i32) (i32.const 0))  ;; Total topics from HLP
   (global $help_cur_topic   (mut i32) (i32.const 0))  ;; Current topic (0=Contents)
-  (global $help_scroll_y    (mut i32) (i32.const 0))  ;; Scroll offset pixels
   (global $help_back_stack  (mut i32) (i32.const 0))  ;; WASM addr of back-stack
-  (global $help_back_count  (mut i32) (i32.const 0))  ;; Back stack size
 
   ;; Watchpoint: break when [watch_addr] changes (0=disabled)
   ;; $watch_size: 1/2/4 bytes (default 4 = dword); 0 also treated as 4
@@ -3982,6 +4065,9 @@
   (global $HIT_COUNT_BASE i32 (region.addr $HIT_COUNT_BASE 0))
   (global $HIT_COUNT_BASE_SIZE i32 (region.size $HIT_COUNT_BASE))
   (global $hit_count_n (mut i32) (i32.const 0))
+  ;; Bit N set: slot N is a --value-probe as well as a counter, and each hit
+  ;; calls $host_log_eip(-256-N) with the registers still at block entry.
+  (global $count_probe_mask (mut i32) (i32.const 0))
   ;; Slot 0 of the hit counters also remembers WHO reached the address: the
   ;; first and most recent $dbg_prev_eip seen there. A count answers "is this
   ;; reached"; a virtual call reached through a vtable slot has no static
@@ -4008,7 +4094,6 @@
   (global $hit0_f3 (mut i32) (i32.const 0))
   (global $hit0_f4 (mut i32) (i32.const 0))
 
-  (global $clipboard_fmt_counter (mut i32) (i32.const 0))
 
   ;; ---- Win16 / NE loader state (src/08c-ne-loader.wat) ----
   ;; WIN16_SEG_TABLE has one spare entry at WIN16_SEG_MAX, used as scratch by
@@ -4420,11 +4505,8 @@
   ;; The payloads are in $FPU_FILE at $fpu_base+64.
   (global $fpu_raw_tag (mut i32) (i32.const 0)) ;; bit i = physical ST(i) has raw_i64
 
-  ;; MMX registers. On real hardware these alias the x87 mantissas; we keep them
-  ;; separate because no guest reads one through the other without an EMMS in
-  ;; between, and an independent file costs nothing. i64 rather than v128: the
-  ;; MMX code we run is overwhelmingly whole-register moves, boolean ops and
-  ;; 64-bit shifts, which are one exact i64 instruction each. See src/06c-mmx.wat.
+  ;; MMX_FILE stores the canonical physical low64 mantissas shared with x87.
+  ;; FPU_FILE retains f64 arithmetic approximations and signed-integer shadows.
   ;; They live in this thread's slice of $MMX_FILE (below): MMn is
   ;; the i64 at $mmx_base + n*8, +64 is uop-tier scratch. They were eight
   ;; globals behind an eight-way branch; a file makes a register one load and
@@ -4555,3 +4637,14 @@
   (global $getmessage_owner_generation (mut i32) (i32.const 0))
   (global $GETMESSAGE_HOOKS i32 (region.addr $GETMESSAGE_HOOKS 0))
   (global $GETMESSAGE_HOOKS_SIZE i32 (region.size $GETMESSAGE_HOOKS))
+
+  (global $FPU_IMAGE_META i32 (region.addr $FPU_IMAGE_META 0))
+  (global $FPU_IMAGE_META_SIZE i32 (region.size $FPU_IMAGE_META))
+  (global $CLIPBOARD_STATE i32 (region.addr $CLIPBOARD_STATE 0))  ;; S12 STATE, tools/state-moves/clipboard.json
+  (global $CLIPBOARD_STATE_SIZE i32 (i32.const 16))
+  (global $HELP_STATE i32 (region.addr $HELP_STATE 0))  ;; S12 STATE, tools/state-moves/help.json
+  (global $HELP_STATE_SIZE i32 (i32.const 48))
+  (global $FPU_IMAGE_META_STRIDE i32 (i32.const 32))
+  (global $fpu_image_base (mut i32) (region.addr $FPU_IMAGE_META 0))
+  ;; Bridge header owns [0,1024); FPU/MMX/XMM occupy [512,896).
+  (global $WIN16_BRIDGE_IMAGE_OFFSET i32 (i32.const 896))

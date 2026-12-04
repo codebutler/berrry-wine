@@ -327,15 +327,22 @@
       (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
   )
 
-  ;; 614: CallWindowProcW — same ABI as CallWindowProcA
+  ;; 614: CallWindowProcW — same ABI as CallWindowProcA. When the previous
+  ;; proc is one of our ANSI native procs, the W payload is converted around
+  ;; the synchronous call ($wmsg_narrow_in); guest procs get it untouched.
   (func $handle_CallWindowProcW (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $buf i32)
+    (if (call $cwp_w_target_is_native (local.get $arg0))
+      (then (local.set $buf
+        (call $wmsg_narrow_in (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4)))))
     (call $handle_CallWindowProcA
       (local.get $arg0)
       (local.get $arg1)
       (local.get $arg2)
       (local.get $arg3)
-      (local.get $arg4)
+      (select (local.get $buf) (local.get $arg4) (local.get $buf))
       (local.get $name_ptr))
+    (call $wmsg_widen_out (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $buf))
   )
 
   ;; Is ADDR one of the wndproc markers GetWindowLong/GetClassLong/GetClassInfo
@@ -1156,9 +1163,9 @@ GetTopWindow(hWnd) — 1 arg stdcall
         (local.set $wmin (i32.load offset=4 (local.get $base)))
         (local.set $wmax (i32.load offset=8 (local.get $base)))))
     (if (local.get $arg2)
-      (then (i32.store (call $g2w (local.get $arg2)) (local.get $wmin))))
+      (then (call $gs32 (local.get $arg2) (local.get $wmin))))
     (if (local.get $arg3)
-      (then (i32.store (call $g2w (local.get $arg3)) (local.get $wmax))))
+      (then (call $gs32 (local.get $arg3) (local.get $wmax))))
     (i32.store offset=0 (global.get $reg_base) (i32.const 1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))))
 
@@ -1234,6 +1241,7 @@ GetTopWindow(hWnd) — 1 arg stdcall
   (func $handle_SetScrollInfo (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $slot i32) (local $base i32) (local $aux i32) (local $lpsi i32) (local $fMask i32)
     (local $smin i32) (local $smax i32) (local $page i32) (local $pos i32) (local $max_pos i32)
+    (local $range_size i64)
     (local $style i32) (local $new_style i32) (local $bar_bit i32)
     (local $is_ctl i32) (local $vert i32) (local $scrollable i32) (local $arrows_changed i32)
     (local.set $slot (call $wnd_table_find (local.get $arg0)))
@@ -1277,6 +1285,19 @@ GetTopWindow(hWnd) — 1 arg stdcall
         (local.set $smin (i32.load offset=4 (local.get $base)))
         (local.set $smax (i32.load offset=8 (local.get $base)))
         (local.set $page (i32.load (local.get $aux)))
+        ;; Signed endpoints give an inclusive size of 1..2^32 for an ordered
+        ;; range. Widen before subtracting; nPage is unsigned (0..2^32-1).
+        ;; A full i32 range therefore never clamps/wraps the page to zero.
+        ;; Leave the existing handling of inverted ranges alone.
+        (local.set $range_size
+          (i64.add (i64.sub (i64.extend_i32_s (local.get $smax))
+                            (i64.extend_i32_s (local.get $smin))) (i64.const 1)))
+        (if (i32.and
+              (i32.le_s (local.get $smin) (local.get $smax))
+              (i64.gt_u (i64.extend_i32_u (local.get $page)) (local.get $range_size)))
+          (then
+            (local.set $page (i32.wrap_i64 (local.get $range_size)))
+            (i32.store (local.get $aux) (local.get $page))))
         (local.set $max_pos (local.get $smax))
         (if (i32.gt_u (local.get $page) (i32.const 1))
           (then
@@ -1392,10 +1413,105 @@ GetTopWindow(hWnd) — 1 arg stdcall
   ;; delta and fills exposed strips. lpRect/lpClipRect are client-relative and
   ;; are clipped/intersected host-side.
   (func $handle_ScrollWindow (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (i32.store offset=0 (global.get $reg_base) (call $gdi_native_scroll_window
+    (local $copied i32) (local $exposure i32)
+    (local $damage i32) (local $record i32) (local $slot i32) (local $child i32)
+    (local $x i32) (local $y i32) (local $pending i32)
+    ;; Keep the native copy, but publish uncovered bands rather than its
+    ;; bounding scroll rectangle. Share ScrollWindowEx's atomic exact union.
+    ;; NULL additionally translates existing damage. Prepare the entire union
+    ;; first, so bounded-store failure moves neither pixels nor children.
+    (if (i32.eqz (local.get $arg3)) (then
+      (local.set $damage (call $scroll_window_null_damage
+        (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg4)))))
+    (if (i32.or (i32.ne (local.get $arg3) (i32.const 0))
+                (i32.ne (local.get $damage) (i32.const 0))) (then
+      (local.set $copied (call $gdi_native_scroll_window
         (local.get $arg0) (local.get $arg1) (local.get $arg2)
-        (local.get $arg3) (local.get $arg4)))
+        (local.get $arg3) (local.get $arg4) (i32.const 0)))))
+    (if (local.get $copied) (then
+      (if (local.get $arg3)
+        (then
+          (local.set $exposure (call $scroll_window_ex_outputs
+            (local.get $arg0) (local.get $arg1) (local.get $arg2)
+            (local.get $arg3) (local.get $arg4)
+            (i32.const 0) (i32.const 0) (i32.const 2))))
+        (else
+          (local.set $record (call $gdi_rgn_record (local.get $damage)))
+          ;; The private region already passed the canonical capacity check.
+          ;; Publish bbox, bands and count together without callbacks or any
+          ;; further fallible operation; retained erase/paint state survives.
+          (local.set $pending (call $update_rect_addr_for_slot (call $wnd_table_find (local.get $arg0))))
+          (memory.copy (local.get $pending) (i32.add (local.get $record) (i32.const 8)) (i32.const 16))
+          (memory.copy (i32.add (local.get $pending) (i32.const 16))
+            (call $gdi_rgn_bands (local.get $record))
+            (i32.shl (i32.load offset=28 (local.get $record)) (i32.const 4)))
+          (i32.store8 (call $update_flag_addr_for_slot (call $wnd_table_find (local.get $arg0)))
+            (i32.load offset=28 (local.get $record)))
+          (local.set $exposure (call $gdi_rgn_complexity_record (local.get $record)))
+          ;; Microsoft ScrollWindow: ALL child positions offset for NULL
+          ;; lpRect, independently of the device-bit clip or intersection.
+          ;; Move direct WS_CHILD windows only; descendants inherit origins.
+          (block $children_done (loop $children
+            (local.set $slot (call $wnd_next_child_slot (local.get $arg0) (local.get $slot)))
+            (br_if $children_done (i32.lt_s (local.get $slot) (i32.const 0)))
+            (local.set $child (call $wnd_slot_hwnd (local.get $slot)))
+            (if (i32.ne (i32.and (call $wnd_get_style (local.get $child))
+                  (i32.const 0x40000000)) (i32.const 0)) (then
+              (local.set $x (i32.add (call $ctrl_get_x_s (local.get $child)) (local.get $arg1)))
+              (local.set $y (i32.add (call $ctrl_get_y_s (local.get $child)) (local.get $arg2)))
+              ;; NOSIZE | NOZORDER | NOREDRAW | NOACTIVATE; preserve copy.
+              (call $host_move_window (local.get $child) (local.get $x) (local.get $y)
+                (i32.const 0) (i32.const 0) (i32.const 0x1D))
+              (call $ctrl_geom_sync (local.get $child) (local.get $x) (local.get $y)
+                (i32.const 0) (i32.const 0) (i32.const 0x1D))))
+            (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+            (br $children)))))
+      (if (i32.gt_u (local.get $exposure) (i32.const 1)) (then
+        (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
+          (then (global.set $paint_pending (i32.const 1)))
+          (else (call $paint_flag_set (local.get $arg0))))))))
+    (if (local.get $damage) (then (drop (call $gdi_rgn_delete (local.get $damage)))))
+    ;; The shared helper returns region complexity; this API returns BOOL.
+    (i32.store offset=0 (global.get $reg_base)
+      (i32.and (i32.ne (local.get $copied) (i32.const 0))
+        (i32.ne (local.get $exposure) (i32.const 0))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
+
+  ;; Microsoft ScrollWindow's NULL-lpRect rule offsets invalid areas, whereas
+  ;; lpClipRect restricts device bits. Clip translated damage to the client,
+  ;; not to lpClipRect, then add the published exact exposure. All temporary
+  ;; regions are private snapshots. No pending store is changed here; every
+  ;; allocation/208-band failure releases temporaries and returns FALSE.
+  (func $scroll_window_null_damage (param $hwnd i32) (param $dx i32)
+      (param $dy i32) (param $clip i32) (result i32)
+    (local $damage i32) (local $client i32) (local $exposed i32) (local $cs i32)
+    (local $ok i32)
+    (if (i32.lt_s (call $wnd_table_find (local.get $hwnd)) (i32.const 0))
+      (then (return (i32.const 0))))
+    (block $failed
+      (local.set $damage (call $gdi_rgn_alloc_rect (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (br_if $failed (i32.eqz (local.get $damage)))
+      (br_if $failed (i32.eqz (call $update_copy_rgn (local.get $hwnd) (local.get $damage))))
+      (drop (call $gdi_rgn_offset (local.get $damage) (local.get $dx) (local.get $dy)))
+      (local.set $cs (call $host_get_window_client_size (local.get $hwnd)))
+      (local.set $client (call $gdi_rgn_alloc_rect (i32.const 0) (i32.const 0)
+        (i32.and (local.get $cs) (i32.const 0xFFFF)) (i32.shr_u (local.get $cs) (i32.const 16))))
+      (br_if $failed (i32.eqz (local.get $client)))
+      (br_if $failed (i32.eqz (call $gdi_rgn_combine
+        (local.get $damage) (local.get $damage) (local.get $client) (i32.const 1))))
+      (local.set $exposed (call $gdi_rgn_alloc_rect (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (br_if $failed (i32.eqz (local.get $exposed)))
+      (br_if $failed (i32.eqz (call $scroll_window_ex_outputs
+        (local.get $hwnd) (local.get $dx) (local.get $dy) (i32.const 0) (local.get $clip)
+        (local.get $exposed) (i32.const 0) (i32.const 0))))
+      (local.set $ok (call $gdi_rgn_combine
+        (local.get $damage) (local.get $damage) (local.get $exposed) (i32.const 2))))
+    (if (local.get $client) (then (drop (call $gdi_rgn_delete (local.get $client)))))
+    (if (local.get $exposed) (then (drop (call $gdi_rgn_delete (local.get $exposed)))))
+    (if (i32.eqz (local.get $ok)) (then
+      (if (local.get $damage) (then (drop (call $gdi_rgn_delete (local.get $damage)))))
+      (return (i32.const 0))))
+    (local.get $damage))
 
   ;; 634: AdjustWindowRectEx(lpRect, dwStyle, bMenu, dwExStyle) — 4 args stdcall
   ;; Same as AdjustWindowRect but with extended style (ignored for now)
@@ -1406,7 +1522,8 @@ GetTopWindow(hWnd) — 1 arg stdcall
     (local.set $frame
       (select (call $defwndproc_style_frame_width (local.get $arg1)) (i32.const 4)
         (i32.eq (i32.and (local.get $arg1) (i32.const 0x00C00000)) (i32.const 0x00C00000))))
-    (local.set $wa (call $g2w (local.get $arg0)))
+    ;; RECT is in/out guest memory, including authority-backed HEAP_SHARED.
+    (local.set $wa (call $guest_span_in (local.get $arg0) (size-of Rect)))
     ;; border (1px) when WS_BORDER|WS_DLGFRAME|WS_THICKFRAME present
     (local.set $border (i32.ne (i32.and (local.get $arg1) (i32.const 0x00CC0000)) (i32.const 0)))
     ;; caption (chrome 20px) only with WS_CAPTION (which == DLGFRAME|BORDER)
@@ -1448,6 +1565,7 @@ GetTopWindow(hWnd) — 1 arg stdcall
       (store.field.memarg Rect right (local.get $wa) (i32.add (load.field.memarg Rect right (local.get $wa)) (i32.const 2)))
       (store.field.memarg Rect bottom (local.get $wa) (i32.add (load.field.memarg Rect bottom (local.get $wa)) (i32.const 2)))
     ))
+    (call $guest_span_writeback (local.get $arg0) (local.get $wa) (size-of Rect))
     (i32.store offset=0 (global.get $reg_base) (i32.const 1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))  ;; stdcall, 4 args
   )
@@ -2859,10 +2977,10 @@ GetTopWindow(hWnd) — 1 arg stdcall
 
 ;; 657: GetDCEx — STUB: unimplemented
   (func $handle_GetDCEx (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $hdc i32)
-    ;; GetDCEx(hwnd, hrgnClip, flags). Minimal USER/GDI compatibility:
-    ;; ignore the optional region for now, but honor DCX_WINDOW enough for MFC
-    ;; toolbar/nonclient update code to choose whole-window vs client origin.
+    (local $hdc i32) (local $x i32) (local $y i32) (local $parentclip i32)
+    (local.set $parentclip (call $gdi_getdcex_parentclip_requested (local.get $arg0) (local.get $arg2)))
+    ;; GetDCEx(hwnd, hrgnClip, flags). USER's screen-coordinate request limits
+    ;; visibility independently of the application clip exposed by GetClipRgn.
     ;; hwnd=NULL and the fixed desktop hwnd both use the host screen DC path.
     (if (i32.or
           (i32.eqz (local.get $arg0))
@@ -2872,7 +2990,8 @@ GetTopWindow(hWnd) — 1 arg stdcall
       (else
         (if (i32.eq (call $wnd_table_find (local.get $arg0)) (i32.const -1))
           (then (local.set $hdc (i32.const 0)))
-          (else (if (i32.and (local.get $arg2) (i32.const 0x00000001)) ;; DCX_WINDOW
+          (else (if (i32.or (local.get $parentclip)
+              (i32.ne (i32.and (local.get $arg2) (i32.const 0x00000001)) (i32.const 0))) ;; DCX_WINDOW / parent origin
           (then
             (local.set $hdc (call $host_alloc_window_dc (local.get $arg0) (i32.const 1)))
             (if (i32.and (local.get $arg2) (i32.const 0x00000400)) ;; DCX_LOCKWINDOWUPDATE
@@ -2883,6 +3002,53 @@ GetTopWindow(hWnd) — 1 arg stdcall
             (if (i32.and (local.get $arg2) (i32.const 0x00000400)) ;; DCX_LOCKWINDOWUPDATE
               (then (call $dc_apply_client_clip_unlocked (local.get $hdc) (local.get $arg0)))
               (else (call $dc_apply_client_clip (local.get $hdc) (local.get $arg0))))))))))
+    ;; Prepare parent visibility before accepting a supplied HRGN. Failure
+    ;; releases only the newly acquired DC and retains caller region ownership.
+    (if (i32.and (i32.ne (local.get $hdc) (i32.const 0)) (i32.ne (local.get $parentclip) (i32.const 0)))
+      (then
+        (if (i32.eqz (call $gdi_getdcex_parentclip_retain (local.get $hdc) (local.get $arg2)))
+          (then (drop (call $host_release_dc (local.get $hdc))) (local.set $hdc (i32.const 0)))
+          (else
+            (if (i32.eqz (call $gdi_dc_system_clip_reset (local.get $hdc)))
+              (then (drop (call $host_release_dc (local.get $hdc))) (local.set $hdc (i32.const 0))))))))
+    (if (i32.and (i32.ne (local.get $hdc) (i32.const 0))
+          (i32.ne (i32.and (local.get $arg2) (i32.const 24)) (i32.const 0)))
+      (then
+        (if (i32.eqz (call $gdi_getdcex_hierarchy_apply (local.get $hdc)
+              (call $gdi_dc_system_clip_handle (local.get $hdc)) (local.get $arg2)))
+          (then
+            (drop (call $host_release_dc (local.get $hdc)))
+            (local.set $hdc (i32.const 0))))))
+    (if (i32.and (i32.ne (local.get $hdc) (i32.const 0))
+          (i32.ne (i32.and (local.get $arg2) (i32.const 0xC0)) (i32.const 0)))
+      (then
+        (if (i32.and (i32.ne (local.get $arg0) (i32.const 0))
+              (i32.ne (local.get $arg0) (i32.const 0x00010000)))
+          (then
+            (if (i32.or (local.get $parentclip)
+                  (i32.ne (i32.and (local.get $arg2) (i32.const 1)) (i32.const 0)))
+              (then
+                (local.set $x (call $wnd_window_screen_x (local.get $arg0)))
+                (local.set $y (call $wnd_window_screen_y (local.get $arg0))))
+              (else
+                (local.set $x (call $wnd_client_screen_x (local.get $arg0)))
+                (local.set $y (call $wnd_client_screen_y (local.get $arg0)))))))
+        (if (i32.eqz (call $gdi_getdcex_clip_install
+              (local.get $hdc) (local.get $arg1)
+              (select (i32.const 1) (i32.const 4)
+                (i32.ne (i32.and (local.get $arg2) (i32.const 0x80)) (i32.const 0)))
+              (local.get $x) (local.get $y)))
+          (then
+            (drop (call $host_release_dc (local.get $hdc)))
+            (local.set $hdc (i32.const 0))))))
+    (if (i32.and (i32.ne (local.get $hdc) (i32.const 0)) (i32.ne (local.get $parentclip) (i32.const 0)))
+      (then (drop (call $gdi_getdcex_parentclip_retain (local.get $hdc) (local.get $arg2)))))
+    (if (local.get $hdc)
+      (then
+        (if (i32.eqz (call $gdi_getdcex_hierarchy_retain (local.get $hdc) (local.get $arg2)))
+          (then
+            (drop (call $host_release_dc (local.get $hdc)))
+            (local.set $hdc (i32.const 0))))))
     (i32.store offset=0 (global.get $reg_base) (local.get $hdc))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
   )
@@ -3031,7 +3197,7 @@ GetTopWindow(hWnd) — 1 arg stdcall
 
   ;; 663: MapDialogRect(hDlg, lpRect) — convert dialog units to pixels.
   (func $handle_MapDialogRect (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $p i32) (local $base_x i32) (local $base_y i32)
+    (local $base_x i32) (local $base_y i32)
     (local $index i32) (local $offset i32)
     (local $product i64) (local $divisor i64) (local $rounded i64)
     (if (i32.eqz (local.get $arg1))
@@ -3039,7 +3205,6 @@ GetTopWindow(hWnd) — 1 arg stdcall
         (i32.store offset=0 (global.get $reg_base) (i32.const 0))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
         (return)))
-    (local.set $p (call $g2w (local.get $arg1)))
     ;; The units of THIS dialog: a DS_SETFONT template's own font, else stock.
     (local.set $base_x
       (i32.and (call $dialog_base_units (local.get $arg0)) (i32.const 0xFFFF)))
@@ -3056,7 +3221,7 @@ GetTopWindow(hWnd) — 1 arg stdcall
       (local.set $divisor
         (select (i64.const 4) (i64.const 8) (i32.lt_u (local.get $index) (i32.const 2))))
       (local.set $product
-        (i64.mul (i64.extend_i32_s (load.field.memarg Rect left (i32.add (local.get $p) (local.get $offset))))
+        (i64.mul (i64.extend_i32_s (call $gl32 (i32.add (local.get $arg1) (local.get $offset))))
           (i64.extend_i32_u
             (select (local.get $base_x) (local.get $base_y)
               (i32.lt_u (local.get $index) (i32.const 2))))))
@@ -3068,7 +3233,7 @@ GetTopWindow(hWnd) — 1 arg stdcall
               (i64.div_u (local.get $divisor) (i64.const 2))
               (i64.lt_s (local.get $product) (i64.const 0))))
           (local.get $divisor)))
-      (store.field.memarg Rect left (i32.add (local.get $p) (local.get $offset))
+      (call $gs32 (i32.add (local.get $arg1) (local.get $offset))
         (select (i32.const -1) (i32.wrap_i64 (local.get $rounded))
           (i32.or (i64.lt_s (local.get $rounded) (i64.const -2147483648))
             (i64.gt_s (local.get $rounded) (i64.const 2147483647)))))
@@ -3244,23 +3409,101 @@ GetTopWindow(hWnd) — 1 arg stdcall
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
   )
 
+  ;; Return the exposed client region separately from window invalidation.
+  ;; S = client AND scroll; exposure = (S AND clip) DIFF offset(S, dx, dy).
+  ;; The source is not clipped before translation: bits may enter the clip
+  ;; from outside it. Canonical region subtraction retains diagonal L shapes.
+  (func $scroll_window_ex_outputs (param $hwnd i32) (param $dx i32) (param $dy i32)
+      (param $scroll i32) (param $clip i32) (param $hrgn i32) (param $rect i32)
+      (param $flags i32) (result i32)
+    (local $l i32) (local $t i32) (local $r i32) (local $b i32)
+    (local $p i32) (local $cs i32) (local $source i32) (local $moved i32)
+    (local $result i32)
+    (local.set $cs (call $host_get_window_client_size (local.get $hwnd)))
+    (local.set $r (i32.and (local.get $cs) (i32.const 0xFFFF)))
+    (local.set $b (i32.shr_u (local.get $cs) (i32.const 16)))
+    (if (local.get $scroll) (then
+      (local.set $p (call $g2w (local.get $scroll)))
+      (if (i32.gt_s (i32.load (local.get $p)) (local.get $l))
+        (then (local.set $l (i32.load (local.get $p)))))
+      (if (i32.gt_s (i32.load offset=4 (local.get $p)) (local.get $t))
+        (then (local.set $t (i32.load offset=4 (local.get $p)))))
+      (if (i32.lt_s (i32.load offset=8 (local.get $p)) (local.get $r))
+        (then (local.set $r (i32.load offset=8 (local.get $p)))))
+      (if (i32.lt_s (i32.load offset=12 (local.get $p)) (local.get $b))
+        (then (local.set $b (i32.load offset=12 (local.get $p)))))))
+    ;; CreateRectRgn normalizes reversed bounds, whereas intersection must
+    ;; keep an empty result empty.
+    (if (i32.or (i32.le_s (local.get $r) (local.get $l))
+                (i32.le_s (local.get $b) (local.get $t)))
+      (then (local.set $r (local.get $l)) (local.set $b (local.get $t))))
+    (local.set $moved (call $gdi_rgn_alloc_rect
+      (local.get $l) (local.get $t) (local.get $r) (local.get $b)))
+    (if (i32.eqz (local.get $moved)) (then (return (i32.const 0))))
+    (drop (call $gdi_rgn_offset (local.get $moved) (local.get $dx) (local.get $dy)))
+    (if (local.get $clip) (then
+      (local.set $p (call $g2w (local.get $clip)))
+      (if (i32.gt_s (i32.load (local.get $p)) (local.get $l))
+        (then (local.set $l (i32.load (local.get $p)))))
+      (if (i32.gt_s (i32.load offset=4 (local.get $p)) (local.get $t))
+        (then (local.set $t (i32.load offset=4 (local.get $p)))))
+      (if (i32.lt_s (i32.load offset=8 (local.get $p)) (local.get $r))
+        (then (local.set $r (i32.load offset=8 (local.get $p)))))
+      (if (i32.lt_s (i32.load offset=12 (local.get $p)) (local.get $b))
+        (then (local.set $b (i32.load offset=12 (local.get $p)))))))
+    (if (i32.or (i32.le_s (local.get $r) (local.get $l))
+                (i32.le_s (local.get $b) (local.get $t)))
+      (then (local.set $r (local.get $l)) (local.set $b (local.get $t))))
+    (local.set $source (call $gdi_rgn_alloc_rect
+      (local.get $l) (local.get $t) (local.get $r) (local.get $b)))
+    (if (local.get $source) (then
+      (local.set $result (call $gdi_rgn_combine
+        (local.get $source) (local.get $source) (local.get $moved) (i32.const 4)))
+      (if (i32.and (i32.ne (local.get $result) (i32.const 0))
+                    (i32.ne (local.get $hrgn) (i32.const 0)))
+        (then (local.set $result (call $gdi_rgn_combine
+          (local.get $hrgn) (local.get $source) (i32.const 0) (i32.const 5)))))
+      (if (i32.and (i32.ne (local.get $result) (i32.const 0))
+                    (i32.ne (local.get $rect) (i32.const 0)))
+        (then (drop (call $gdi_rgn_get_box (local.get $source) (call $g2w (local.get $rect))))))
+      ;; Keep the exact exposure alive independently of either output pointer.
+      ;; One bounded union publishes all bands atomically, including diagonal
+      ;; shapes. Never reread input RECTs after an aliased output was written.
+      (if (i32.and (i32.gt_u (local.get $result) (i32.const 1))
+                    (i32.ne (i32.and (local.get $flags) (i32.const 2)) (i32.const 0)))
+        (then
+          (local.set $p (call $gdi_rgn_record (local.get $source)))
+          (if (i32.eqz (call $update_apply_bands (local.get $hwnd)
+                (call $gdi_rgn_bands (local.get $p)) (i32.load offset=28 (local.get $p)) (i32.const 2)))
+            (then (local.set $result (i32.const 0))))))
+      (drop (call $gdi_rgn_delete (local.get $source)))))
+    (drop (call $gdi_rgn_delete (local.get $moved)))
+    (local.get $result))
+
   ;; 670: ScrollWindowEx(hWnd, dx, dy, prcScroll, prcClip, hrgnUpdate,
-  ;;                     prcUpdate, flags) → region complexity.
-  ;; Scroll the host backing store when possible, report the invalidated area,
-  ;; and mark the window for repaint. Region details are approximated to a
-  ;; single rectangle, but prcScroll/prcClip are intersected in client coords.
+  ;;                     prcUpdate, flags) → exposed region complexity.
   (func $handle_ScrollWindowEx (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $l i32) (local $t i32) (local $r i32) (local $b i32)
-    (local $wa i32) (local $cs i32) (local $prcUpdate i32)
+    (local $wa i32) (local $cs i32) (local $output i32)
+    (local $hrgnUpdate i32) (local $prcUpdate i32)
+    (local $flags i32) (local $slot i32) (local $child i32)
+    (local $x i32) (local $y i32) (local $wh i32)
     (if (i32.eqz (local.get $arg0))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 0))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 36)))
         (return)))
+    (local.set $flags (call $gl32
+      (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 32))))
+    ;; Capture stack arguments before child callbacks.
+    (local.set $hrgnUpdate (call $gl32
+      (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
+    (local.set $prcUpdate (call $gl32
+      (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28))))
     (drop
       (call $gdi_native_scroll_window
         (local.get $arg0) (local.get $arg1) (local.get $arg2)
-        (local.get $arg3) (local.get $arg4)))
+        (local.get $arg3) (local.get $arg4) (i32.const 0)))
     (if (local.get $arg3)
       (then
         (local.set $wa (call $g2w (local.get $arg3)))
@@ -3274,44 +3517,75 @@ GetTopWindow(hWnd) — 1 arg stdcall
         (local.set $t (i32.const 0))
         (local.set $r (i32.and (local.get $cs) (i32.const 0xFFFF)))
         (local.set $b (i32.shr_u (local.get $cs) (i32.const 16)))))
-    (if (local.get $arg4)
+    ;; SW_SCROLLCHILDREN selects direct children against prcScroll, not the
+    ;; device-bit clip below. Descendants travel with their parent's origin;
+    ;; adding the delta to their local geometry too would move them twice.
+    (if (i32.and
+          (i32.ne (i32.and (local.get $flags) (i32.const 1)) (i32.const 0))
+          (i32.and (i32.gt_s (local.get $r) (local.get $l))
+                   (i32.gt_s (local.get $b) (local.get $t))))
       (then
-        (local.set $wa (call $g2w (local.get $arg4)))
-        (if (i32.gt_s (load.field Rect left (local.get $wa)) (local.get $l))
-          (then (local.set $l (load.field Rect left (local.get $wa)))))
-        (if (i32.gt_s (load.field.memarg Rect top (local.get $wa)) (local.get $t))
-          (then (local.set $t (load.field.memarg Rect top (local.get $wa)))))
-        (if (i32.lt_s (load.field.memarg Rect right (local.get $wa)) (local.get $r))
-          (then (local.set $r (load.field.memarg Rect right (local.get $wa)))))
-        (if (i32.lt_s (load.field.memarg Rect bottom (local.get $wa)) (local.get $b))
-          (then (local.set $b (load.field.memarg Rect bottom (local.get $wa)))))))
-    ;; prcUpdate is the 7th argument at [esp+28].
-    (local.set $prcUpdate (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28))))
-    (if (i32.or
-          (i32.le_s (local.get $r) (local.get $l))
-          (i32.le_s (local.get $b) (local.get $t)))
+        (block $children_done (loop $children
+          (local.set $slot (call $wnd_next_child_slot (local.get $arg0) (local.get $slot)))
+          (br_if $children_done (i32.lt_s (local.get $slot) (i32.const 0)))
+          (local.set $child (call $wnd_slot_hwnd (local.get $slot)))
+          ;; Owned popups also retain a parent record, but are not children.
+          (if (i32.eqz (i32.and (call $wnd_get_style (local.get $child)) (i32.const 0x40000000)))
+            (then
+              (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+              (br $children)))
+          (local.set $x (call $ctrl_get_x_s (local.get $child)))
+          (local.set $y (call $ctrl_get_y_s (local.get $child)))
+          (local.set $wh (call $ctrl_get_wh_packed (local.get $child)))
+          (if (i32.and
+                (i32.and
+                  (i32.gt_u (i32.and (local.get $wh) (i32.const 0xFFFF)) (i32.const 0))
+                  (i32.gt_u (i32.shr_u (local.get $wh) (i32.const 16)) (i32.const 0)))
+                (i32.and
+                  (i32.and
+                    (i32.lt_s (local.get $x) (local.get $r))
+                    (i32.gt_s (i32.add (local.get $x)
+                      (i32.and (local.get $wh) (i32.const 0xFFFF))) (local.get $l)))
+                  (i32.and
+                    (i32.lt_s (local.get $y) (local.get $b))
+                    (i32.gt_s (i32.add (local.get $y)
+                      (i32.shr_u (local.get $wh) (i32.const 16))) (local.get $t)))))
+            (then
+              (local.set $x (i32.add (local.get $x) (local.get $arg1)))
+              (local.set $y (i32.add (local.get $y) (local.get $arg2)))
+              ;; Commit both geometry mirrors without repainting/erasing the
+              ;; old child rectangle. ScrollWindowEx owns the copy and damage.
+              ;; NOSIZE | NOZORDER | NOREDRAW | NOACTIVATE = 0x1D.
+              (call $host_move_window (local.get $child) (local.get $x) (local.get $y)
+                (i32.const 0) (i32.const 0) (i32.const 0x1D))
+              (call $ctrl_geom_sync (local.get $child) (local.get $x) (local.get $y)
+                (i32.const 0) (i32.const 0) (i32.const 0x1D))
+              ;; Unlike SetWindowPos's default-proc derived notification,
+              ;; ScrollWindowEx promises WM_MOVE even when dx == dy == 0.
+              (drop (call $wnd_send_message (local.get $child) (i32.const 3)
+                (i32.const 0) (call $window_client_xy_packed (local.get $child))))))
+          (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+          (br $children)))))
+    ;; Write outputs after consuming input RECTs: callers may reuse an input
+    ;; rectangle for prcUpdate without changing the copy or child selection.
+    (local.set $output (call $scroll_window_ex_outputs
+      (local.get $arg0) (local.get $arg1) (local.get $arg2)
+      (local.get $arg3) (local.get $arg4)
+      (local.get $hrgnUpdate) (local.get $prcUpdate) (local.get $flags)))
+    ;; Only a successfully stored, nonempty exposure queues paint or erase.
+    ;; SW_ERASE alone preserves existing damage and its retained erase bit.
+    (if (i32.and (i32.gt_u (local.get $output) (i32.const 1))
+                  (i32.ne (i32.and (local.get $flags) (i32.const 2)) (i32.const 0)))
       (then
-        (if (local.get $prcUpdate)
-          (then
-            (local.set $wa (call $g2w (local.get $prcUpdate)))
-            (i64.store (local.get $wa) (i64.const 0))
-            (i64.store offset=8 (local.get $wa) (i64.const 0))))
-        (i32.store offset=0 (global.get $reg_base) (i32.const 1)) ;; NULLREGION
-        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 36)))
-        (return)))
-    (if (local.get $prcUpdate)
-      (then
-        (local.set $wa (call $g2w (local.get $prcUpdate)))
-        (store.field Rect left (local.get $wa) (local.get $l))
-        (store.field.memarg Rect top (local.get $wa) (local.get $t))
-        (store.field.memarg Rect right (local.get $wa) (local.get $r))
-        (store.field.memarg Rect bottom (local.get $wa) (local.get $b))))
-    (call $update_invalidate_rect (local.get $arg0) (local.get $l) (local.get $t) (local.get $r) (local.get $b))
-    (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
-      (then (global.set $paint_pending (i32.const 1)))
-      (else (call $paint_flag_set (local.get $arg0))))
-    (call $host_invalidate (local.get $arg0))
-    (i32.store offset=0 (global.get $reg_base) (i32.const 2)) ;; SIMPLEREGION
+        ;; SW_ERASE requests BeginPaint erasure only with SW_INVALIDATE.
+        ;; Reuse InvalidateRect's retained bit; do not clear an earlier request.
+        (if (i32.and (local.get $flags) (i32.const 4))
+          (then (call $nc_flags_set (local.get $arg0) (i32.const 2))))
+        (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
+          (then (global.set $paint_pending (i32.const 1)))
+          (else (call $paint_flag_set (local.get $arg0))))
+        (call $host_invalidate (local.get $arg0))))
+    (i32.store offset=0 (global.get $reg_base) (local.get $output))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 36)))
   )
 
@@ -3569,10 +3843,10 @@ Layout(hdc) -> DWORD — return 0 (LTR layout)
           (then (local.set $seen (i32.const 1))))))
 
     (if (i32.and
-          (i32.ne (global.get $clipboard_rtf_format_id) (i32.const 0))
+          (i32.ne (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)) (i32.const 0))
           (i32.ne (global.get $clipboard_rtf_present) (i32.const 0)))
       (then
-        (local.set $candidate (global.get $clipboard_rtf_format_id))
+        (local.set $candidate (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)))
         (if (local.get $seen) (then (return (local.get $candidate))))
         (if (i32.eq (local.get $current) (local.get $candidate))
           (then (local.set $seen (i32.const 1))))))
@@ -3675,8 +3949,8 @@ Layout(hdc) -> DWORD — return 0 (LTR layout)
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
         (return)))
     (if (i32.and
-          (i32.ne (global.get $clipboard_rtf_format_id) (i32.const 0))
-          (i32.eq (local.get $arg0) (global.get $clipboard_rtf_format_id)))
+          (i32.ne (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)) (i32.const 0))
+          (i32.eq (local.get $arg0) (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE))))
       (then
         (i32.store offset=0 (global.get $reg_base) (if (result i32) (call $clipboard_store_rtf_data (local.get $arg1))
             (then (local.get $arg1))
@@ -3779,6 +4053,9 @@ Layout(hdc) -> DWORD — return 0 (LTR layout)
     (if (i32.eqz (local.get $arg0))
       (then
         (global.set $clip_cursor_active (i32.const 0))
+        (call $host_publish_clip_cursor (global.get $clip_cursor_active)
+          (global.get $clip_cursor_l) (global.get $clip_cursor_t)
+          (global.get $clip_cursor_r) (global.get $clip_cursor_b))
         (i32.store offset=0 (global.get $reg_base) (i32.const 1))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)))
         (return)))
@@ -3791,6 +4068,9 @@ Layout(hdc) -> DWORD — return 0 (LTR layout)
       (i32.and
         (i32.lt_s (global.get $clip_cursor_l) (global.get $clip_cursor_r))
         (i32.lt_s (global.get $clip_cursor_t) (global.get $clip_cursor_b))))
+    (call $host_publish_clip_cursor (global.get $clip_cursor_active)
+      (global.get $clip_cursor_l) (global.get $clip_cursor_t)
+      (global.get $clip_cursor_r) (global.get $clip_cursor_b))
     ;; Establish confinement immediately, before any later mouse input.
     ;; Use the existing packed signed-coordinate read and cursor-warp import;
     ;; Worker RPC flushes that warp before the following GetCursorPos read.
@@ -3927,59 +4207,40 @@ Layout(hdc) -> DWORD — return 0 (LTR layout)
 
   ;; 694: InvalidateRgn(hwnd, hrgn, bErase). hrgn=NULL → full client rect.
   (func $handle_InvalidateRgn (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $cs i32) (local $rt i32) (local $box i32)
+    (local $ok i32)
     (if (i32.eqz (local.get $arg0))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 1))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))) (return)))
-    (if (local.get $arg1)
+    (local.set $ok (call $update_add_region (local.get $arg0) (local.get $arg1)))
+    ;; Publish erase/notification state only after a complete exact union.
+    ;; Empty input on a clean window must not manufacture a paint request.
+    (if (i32.and (i32.ne (local.get $ok) (i32.const 0))
+          (call $update_get_rect (local.get $arg0) (i32.const 0)))
       (then
-        (local.set $box (call $paint_scratch_take))
-        (local.set $rt (call $gdi_rgn_get_box (local.get $arg1) (local.get $box)))
-        (if (local.get $rt)
-          (then
-            (call $update_invalidate_rect (local.get $arg0)
-              (load.field PaintRect left (local.get $box))
-              (load.field.memarg PaintRect top (local.get $box))
-              (load.field.memarg PaintRect right (local.get $box))
-              (load.field.memarg PaintRect bottom (local.get $box))))))
-      (else
-        (local.set $cs (call $host_get_window_client_size (local.get $arg0)))
-        (call $update_invalidate_rect (local.get $arg0) (i32.const 0) (i32.const 0)
-          (i32.and (local.get $cs) (i32.const 0xFFFF))
-          (i32.shr_u (local.get $cs) (i32.const 16)))))
-    (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
-      (then (global.set $paint_pending (i32.const 1)))
-      (else (call $paint_flag_set (local.get $arg0))))
-    (call $host_invalidate (local.get $arg0))
-    (i32.store offset=0 (global.get $reg_base) (i32.const 1))
+        (if (local.get $arg2) (then (call $nc_flags_set (local.get $arg0) (i32.const 2))))
+        (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
+          (then (global.set $paint_pending (i32.const 1)))
+          (else (call $paint_flag_set (local.get $arg0))))
+        (call $host_invalidate (local.get $arg0))))
+    (i32.store offset=0 (global.get $reg_base) (local.get $ok))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))) (return)
   )
 
-  ;; 4166: ValidateRgn(hwnd, hrgn) -> BOOL. The update region is kept as one
-  ;; rectangle, so this validates hrgn's bounding box, the same reduction
-  ;; InvalidateRgn makes; hrgn NULL validates the whole client area, as
-  ;; ValidateRect(hwnd, NULL) does. A NULL hwnd is TRUE and changes nothing.
+  ;; 4166: ValidateRgn(hwnd, hrgn) -> BOOL. Subtract the exact region in one
+  ;; publication; capacity failure leaves damage and notification state intact.
+  ;; hrgn NULL validates the client area. A NULL hwnd remains a TRUE no-op.
   ;; Dark Earth's demo calls it after drawing its window itself.
   (func $handle_ValidateRgn (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $cs i32) (local $box i32) (local $empty i32) (local $l i32) (local $t i32) (local $r i32) (local $b i32)
+    (local $empty i32)
     (if (local.get $arg0)
       (then
-        (if (local.get $arg1)
+        (local.set $empty (call $update_subtract_region (local.get $arg0) (local.get $arg1)))
+        (if (i32.lt_s (local.get $empty) (i32.const 0))
           (then
-            (local.set $box (call $paint_scratch_take))
-            (if (call $gdi_rgn_get_box (local.get $arg1) (local.get $box))
-              (then
-                (local.set $l (load.field PaintRect left (local.get $box)))
-                (local.set $t (load.field.memarg PaintRect top (local.get $box)))
-                (local.set $r (load.field.memarg PaintRect right (local.get $box)))
-                (local.set $b (load.field.memarg PaintRect bottom (local.get $box))))))
-          (else
-            (local.set $cs (call $host_get_window_client_size (local.get $arg0)))
-            (local.set $r (i32.and (local.get $cs) (i32.const 0xFFFF)))
-            (local.set $b (i32.shr_u (local.get $cs) (i32.const 16)))))
-        (local.set $empty (call $update_validate_rect (local.get $arg0)
-          (local.get $l) (local.get $t) (local.get $r) (local.get $b)))
+            (i32.store offset=0 (global.get $reg_base) (i32.const 0))
+            (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+            (return)))
         (if (local.get $empty)
           (then
             (if (i32.eq (local.get $arg0) (global.get $main_hwnd))

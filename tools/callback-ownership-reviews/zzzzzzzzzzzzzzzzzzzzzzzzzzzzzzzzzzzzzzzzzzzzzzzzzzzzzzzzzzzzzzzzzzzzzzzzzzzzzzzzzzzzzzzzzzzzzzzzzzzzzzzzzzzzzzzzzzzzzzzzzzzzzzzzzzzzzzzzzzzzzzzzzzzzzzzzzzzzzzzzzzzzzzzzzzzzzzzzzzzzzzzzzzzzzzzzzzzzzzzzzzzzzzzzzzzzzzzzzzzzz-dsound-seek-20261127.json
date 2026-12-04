@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "revisions": [
+    {
+      "file": "lib/host-audio.js",
+      "name": "host-file",
+      "baseSHA256": "86bf15f0742dc703aae7362b824d1afa60fbcc77a560315eaa092768f89a9b00",
+      "sha256": "012bd8b3e0088cb0718f8f11306b63e2ce516bff5c671faf58ec1f1efb7e2f3e",
+      "reason": "20261127-dsound-seek-consumption-root: public COM mono8/stereo16 acquired PCM sink proves stale queue sources overlap live seek and Stop/seek/Play. Stop every pending short-ring queue source before replacing its record on Play/seek and on Stop. Existing worklet, circular Unlock spans, queue timing and foreign MIDI remain independent; ownership pending. No hardware/reference timing claim."
+    }
+  ]
+}

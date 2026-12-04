@@ -1663,6 +1663,13 @@
   (func $handle_waveOutUnprepareHeader (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $flags_ga i32)
     (local.set $flags_ga (i32.add (local.get $arg1) (i32.const 16)))
+    ;; The driver still owns queued buffers: WAVERR_STILLPLAYING must leave
+    ;; the header and its playback lifetime intact until completion or reset.
+    (if (i32.and (call $gl32 (local.get $flags_ga)) (i32.const 0x10))
+      (then
+        (i32.store offset=0 (global.get $reg_base) (i32.const 33))
+        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
+        (return)))
     (call $gs32 (local.get $flags_ga)
       (i32.and
         (i32.or
@@ -1763,11 +1770,10 @@
 
   ;; 803: waveOutGetPosition(hwo, lpInfo, cbInfo) — fill MMTIME struct
   (func $handle_waveOutGetPosition (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $wa i32)
-    (local.set $wa (call $g2w (local.get $arg1)))
+    ;; Each DWORD may cross independently backed guest pages.
     ;; MMTIME.wType = TIME_BYTES (4), u.cb = bytes played
-    (i32.store (local.get $wa) (i32.const 4))
-    (i32.store (i32.add (local.get $wa) (i32.const 4))
+    (call $gs32 (local.get $arg1) (i32.const 4))
+    (call $gs32 (i32.add (local.get $arg1) (i32.const 4))
       (call $host_wave_out_get_pos (local.get $arg0)))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
@@ -2674,6 +2680,8 @@
         (local.set $slot_addr (call $mci_slot_addr (local.get $slot)))
         (i32.store (local.get $slot_addr) (local.get $host_id))
         (i32.store (i32.add (local.get $params_wa) (i32.const 4)) (local.get $slot))
+        ;; Notifications carry the reusable guest slot, not the host ID.
+        (drop (call $host_mci_command (local.get $host_id) (i32.const 0x0803) (i32.const 0) (local.get $params_wa)))
         (i32.store offset=0 (global.get $reg_base) (i32.const 0))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
         (return)))
@@ -2804,6 +2812,8 @@
         (local.set $slot_addr (call $mci_slot_addr (local.get $slot)))
         (i32.store (local.get $slot_addr) (local.get $host_id))
         (i32.store (i32.add (local.get $params_wa) (i32.const 4)) (local.get $slot))
+        ;; Notifications carry the reusable guest slot, not the host ID.
+        (drop (call $host_mci_command (local.get $host_id) (i32.const 0x0803) (i32.const 0) (local.get $params_wa)))
         (i32.store offset=0 (global.get $reg_base) (i32.const 0))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
         (return)))
@@ -3402,7 +3412,7 @@
   ;; midiOutGetDevCapsA(uDeviceID, lpMidiOutCaps, cbMidiOutCaps) — 3 args
   ;; Fill MIDIOUTCAPSA struct with basic info, return MMSYSERR_NOERROR (0)
   (func $handle_midiOutGetDevCapsA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $n i32)
+    (local $n i32) (local $i i32)
     (local.set $n (call $host_midi_num_devs))
     (if (i32.or
           (i32.eqz (local.get $arg1))
@@ -3413,8 +3423,16 @@
         (i32.store offset=0 (global.get $reg_base) (i32.const 2)) ;; MMSYSERR_BADDEVICEID
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
         (return)))
-    ;; Zero out the struct
-    (call $guest_memset (local.get $arg1) (i32.const 0) (local.get $arg2))
+    ;; Shared heaps have authority-owned bytes, not a linear backing pointer.
+    ;; Preserve the existing clear extent and subsequent field-write policy.
+    (if (call $shared_heap_address (local.get $arg1))
+      (then
+        (block $cleared (loop $clear
+          (br_if $cleared (i32.ge_u (local.get $i) (local.get $arg2)))
+          (call $gs8 (i32.add (local.get $arg1) (local.get $i)) (i32.const 0))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $clear))))
+      (else (call $guest_memset (local.get $arg1) (i32.const 0) (local.get $arg2))))
     ;; wMid (manufacturer ID) = 1 (MM_MICROSOFT)
     (call $gs16 (local.get $arg1) (i32.const 1))
     ;; wPid = 1
@@ -3471,11 +3489,10 @@
     (if (local.get $arg1)
       (then
         (local.set $hdr (call $g2w (local.get $arg1)))
-        (if (i32.load (local.get $hdr))
-          (then (local.set $data (call $g2w (i32.load (local.get $hdr))))))))
+        (local.set $data (global.get $image_base))))
     (i32.store (global.get $reg_base)
       (call $host_midi_header (local.get $arg0) (local.get $hdr)
-        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 3)))
+        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 259)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
 
@@ -3549,36 +3566,37 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
   (func $handle_midiOutPrepareHeader (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $hdr i32) (local $data i32)
+    ;; Internal operation bit 0x100 supplies image_base in the data slot. The host
+    ;; resolves header fields through the shared guest map,
+    ;; including later completion; payloads are still translated once and
+    ;; consumed contiguously, rather than gathered as a header field span.
     (if (local.get $arg1)
       (then
         (local.set $hdr (call $g2w (local.get $arg1)))
-        (if (i32.load (local.get $hdr))
-          (then (local.set $data (call $g2w (i32.load (local.get $hdr))))))))
+        (local.set $data (global.get $image_base))))
     (i32.store (global.get $reg_base)
       (call $host_midi_header (local.get $arg0) (local.get $hdr)
-        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 0)))
+        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 256)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
   (func $handle_midiOutUnprepareHeader (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $hdr i32) (local $data i32)
     (if (local.get $arg1)
       (then
         (local.set $hdr (call $g2w (local.get $arg1)))
-        (if (i32.load (local.get $hdr))
-          (then (local.set $data (call $g2w (i32.load (local.get $hdr))))))))
+        (local.set $data (global.get $image_base))))
     (i32.store (global.get $reg_base)
       (call $host_midi_header (local.get $arg0) (local.get $hdr)
-        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 1)))
+        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 257)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
   (func $handle_midiStreamOut (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $hdr i32) (local $data i32)
     (if (local.get $arg1)
       (then
         (local.set $hdr (call $g2w (local.get $arg1)))
-        (if (i32.load (local.get $hdr))
-          (then (local.set $data (call $g2w (i32.load (local.get $hdr))))))))
+        (local.set $data (global.get $image_base))))
     (i32.store (global.get $reg_base)
       (call $host_midi_header (local.get $arg0) (local.get $hdr)
-        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 2)))
+        (local.get $arg1) (local.get $data) (local.get $arg2) (i32.const 258)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
   ;; joyGetPos(uJoyID, lpInfo) — Win98 accepts IDs 0..15 and requires an

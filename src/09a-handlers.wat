@@ -112,10 +112,18 @@
   ;; must not make one: in worker mode that call blocks in Atomics.wait for the
   ;; main thread, which may itself be spinning for this lock.
   (func $timer_set (param $hwnd i32) (param $id i32) (param $interval i32) (param $callback i32)
+    (drop (call $timer_set_id (local.get $hwnd) (local.get $id)
+      (local.get $interval) (local.get $callback))))
+
+  ;; Return the allocated ID to SetTimer; internal window-timer callers do not
+  ;; need it. Allocation and publication share the table lock so an automatic
+  ;; ID cannot replace a caller's explicit thread-timer ID.
+  (func $timer_set_id (param $hwnd i32) (param $id i32) (param $interval i32) (param $callback i32) (result i32)
     (local $i i32)
     (local $addr i32)
     (local $free_slot i32)
     (local $owner_tid i32)
+    (local $auto_id i32)
     (global.set $tick_count (call $host_get_ticks))
     (local.set $owner_tid (call $wnd_get_thread (local.get $hwnd)))
     (if (i32.eqz (local.get $owner_tid))
@@ -123,11 +131,15 @@
     (local.set $free_slot (i32.const -1))
     (local.set $i (i32.const 0))
     (call $lock_wnd_acquire)
+    (local.set $auto_id (i32.and (i32.eqz (local.get $hwnd)) (i32.eqz (local.get $id))))
+    (if (local.get $auto_id)
+      (then (local.set $id (call $timer_next_auto_id))))
     (block $break
       (loop $loop
         (br_if $break (i32.ge_u (local.get $i) (global.get $TIMER_MAX)))
         (local.set $addr (i32.add (global.get $TIMER_TABLE) (i32.mul (local.get $i) (global.get $TIMER_ENTRY_SIZE))))
-        ;; Check if this slot matches (same hwnd + id) — update in place.
+        ;; Window identity is hwnd + id; NULL-hwnd identity also includes the
+        ;; calling thread. Equal IDs in distinct thread queues are independent.
         ;; Either half may legitimately be zero, so only the zero/zero pair is
         ;; empty.
         (if (i32.and
@@ -136,8 +148,21 @@
                 (i32.ne (i32.load (i32.add (local.get $addr) (i32.const 4))) (i32.const 0)))
               (i32.and
                 (i32.eq (i32.load (local.get $addr)) (local.get $hwnd))
-                (i32.eq (i32.load (i32.add (local.get $addr) (i32.const 4))) (local.get $id))))
+                (i32.and
+                  (i32.eq (i32.load (i32.add (local.get $addr) (i32.const 4))) (local.get $id))
+                  (i32.or
+                    (i32.ne (local.get $hwnd) (i32.const 0))
+                    (i32.eq (i32.load (i32.add (global.get $TIMER_SHARED)
+                      (i32.add (i32.const 0x10) (i32.mul (local.get $i) (i32.const 4)))))
+                      (local.get $owner_tid))))))
           (then
+            ;; Automatic IDs must allocate a new timer, never update one.
+            (if (local.get $auto_id)
+              (then
+                (local.set $id (call $timer_next_auto_id))
+                (local.set $i (i32.const 0))
+                (local.set $free_slot (i32.const -1))
+                (br $loop)))
             ;; Existing records follow the same publish protocol as inserts:
             ;; hide the id while rewriting the payload, then publish it last.
             (i32.atomic.store offset=4 (local.get $addr) (i32.const 0))
@@ -149,7 +174,7 @@
               (local.get $owner_tid))
             (i32.atomic.store offset=4 (local.get $addr) (local.get $id))
             (call $lock_wnd_release)
-            (return)
+            (return (local.get $id))
           )
         )
         ;; Track first free slot (only hwnd=0,id=0 is empty).
@@ -180,6 +205,7 @@
       )
     )
     (call $lock_wnd_release)
+    (local.get $id)
   )
 
   ;; $timer_kill(hwnd, id) — remove a timer, return 1 if found
@@ -200,7 +226,13 @@
                 (i32.ne (i32.load (i32.add (local.get $addr) (i32.const 4))) (i32.const 0)))
               (i32.and
                 (i32.eq (i32.load (local.get $addr)) (local.get $hwnd))
-                (i32.eq (i32.load (i32.add (local.get $addr) (i32.const 4))) (local.get $id))))
+                (i32.and
+                  (i32.eq (i32.load (i32.add (local.get $addr) (i32.const 4))) (local.get $id))
+                  (i32.or
+                    (i32.ne (local.get $hwnd) (i32.const 0))
+                    (i32.eq (i32.load (i32.add (global.get $TIMER_SHARED)
+                      (i32.add (i32.const 0x10) (i32.mul (local.get $i) (i32.const 4)))))
+                      (global.get $current_thread_id))))))
           (then
             ;; Clear both identity fields to mark the slot empty. The id is the
             ;; field another thread's scan tests, so publish that one atomically.
@@ -540,7 +572,9 @@
                      (local.get $interval)))))))
 
   ;; $timer_check_due(msg_ptr, consume) — scan timer table, fill MSG with first due timer, return 1 if found
-  ;; $consume: 1 = update last_tick (PM_REMOVE/GetMessage), 0 = peek only (PM_NOREMOVE)
+  ;; $consume: 0 = readiness probe, 1 = retrieve, 2 = generate for PM_NOREMOVE.
+  ;; Generation advances the USER timer period but retains the resulting MSG
+  ;; in the queue. KillTimer/SetTimer cannot retract that already generated MSG.
   (func $timer_check_due (param $msg_ptr i32) (param $consume i32) (result i32)
     (local $i i32)
     (local $addr i32)
@@ -569,7 +603,7 @@
             (local.set $elapsed (i32.sub (global.get $tick_count) (i32.load (i32.add (local.get $addr) (i32.const 12)))))
             (if (i32.ge_u (local.get $elapsed) (i32.load (i32.add (local.get $addr) (i32.const 8))))
               (then
-                ;; Timer is due — only advance last_tick if consuming. It
+                ;; Timer is due — advance last_tick on retrieval/generation. It
                 ;; advances by whole intervals, not to the delivery time:
                 ;; USER's timer stays on its own period, so a 1000ms timer
                 ;; noticed 150ms late is next due 850ms later, not 1000ms.
@@ -607,7 +641,18 @@
       )
     )
     (call $lock_wnd_release)
-    (if (local.get $found) (then (return (i32.const 1))))
+    (if (local.get $found)
+      (then
+        ;; Enqueue outside LOCK_WND: the shared queue takes the same lock and
+        ;; may allocate overflow storage. Use the captured MSG, never reread a
+        ;; slot that another thread could have killed or replaced meanwhile.
+        (if (i32.eq (local.get $consume) (i32.const 2))
+          (then
+            (return (call $post_queue_push
+              (call $gl32 (local.get $msg_ptr)) (i32.const 0x0113)
+              (call $gl32 (i32.add (local.get $msg_ptr) (i32.const 8)))
+              (call $gl32 (i32.add (local.get $msg_ptr) (i32.const 12)))))))
+        (return (i32.const 1))))
     ;; Check multimedia timers (timeSetEvent) -- unless the winmm timer
     ;; thread owns them, in which case no application thread delivers them.
     (if (call $mm_timer_thread_owned) (then (return (i32.const 0))))
@@ -629,7 +674,7 @@
           (i32.load offset=8 (local.get $addr)))))
         ;; Retire the one-shot only when the caller is really taking the
         ;; message; a PM_NOREMOVE peek must still see it next time.
-        (if (local.get $consume)
+        (if (i32.eq (local.get $consume) (i32.const 1))
           (then (call $mm_timer_consume_slot (local.get $addr))))
         (return (i32.const 1))))
     (i32.const 0)

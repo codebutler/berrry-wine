@@ -949,6 +949,7 @@
 
   (func $gdi_dc_system_clip_release (param $hdc i32)
     (local $entry i32) (local $clip i32)
+    (call $gdi_getdcex_clip_release (local.get $hdc))
     (local.set $entry (call $gdi_dc_system_clip_entry (local.get $hdc) (i32.const 0)))
     (if (local.get $entry)
       (then
@@ -960,6 +961,12 @@
     (local $entry i32) (local $old i32) (local $clip i32)
     (local.set $clip (call $gdi_dc_clip_default_region (local.get $hdc)))
     (if (i32.eqz (local.get $clip)) (then (return (i32.const 0))))
+    ;; Rebuilding USER visibility must retain the acquisition's region. It is
+    ;; independent of application clipping and is never part of SaveDC.
+    (if (i32.eqz (call $gdi_getdcex_clip_apply (local.get $hdc) (local.get $clip)))
+      (then
+        (drop (call $gdi_rgn_delete (local.get $clip)))
+        (return (i32.const 0))))
     (local.set $entry (call $gdi_dc_system_clip_entry (local.get $hdc) (i32.const 1)))
     (if (i32.eqz (local.get $entry))
       (then
@@ -970,10 +977,325 @@
     (if (local.get $old) (then (drop (call $gdi_rgn_delete (local.get $old)))))
     (call $gdi_rgn_get_box (local.get $clip) (i32.const 0)))
 
+  ;; A retained GetDCEx operand is an owned immutable HRGN. The region's
+  ;; generation word has spare bits outside the handle generation (0..7),
+  ;; mirror flag (8), and SetWindowRgn owner (16..24). Tag a DC-state slot + 1
+  ;; in bits 9..15/25..27, RGN_DIFF in bit 28, and presence in bit 31. This
+  ;; keeps acquisition state shared with USER visibility and needs no heap or
+  ;; new fixed table. Allocation resets these bits; release deletes the copy.
+  (func $gdi_getdcex_clip_tag (param $hdc i32) (result i32)
+    (local $dc i32) (local $slot i32)
+    (local.set $dc (call $gdi_dc_state_entry (local.get $hdc) (i32.const 0)))
+    (if (i32.eqz (local.get $dc)) (then (return (i32.const 0))))
+    (local.set $slot (i32.add (i32.div_u
+      (i32.sub (local.get $dc) (global.get $GDI_DC_STATE_TABLE))
+      (global.get $GDI_DC_STATE_STRIDE)) (i32.const 1)))
+    (i32.or (i32.const 0x80000000) (i32.or
+      (i32.shl (i32.and (local.get $slot) (i32.const 127)) (i32.const 9))
+      (i32.shl (i32.shr_u (local.get $slot) (i32.const 7)) (i32.const 25)))))
+
+  (func $gdi_getdcex_clip_record (param $hdc i32) (result i32)
+    (local $tag i32) (local $i i32) (local $p i32)
+    (local.set $tag (call $gdi_getdcex_clip_tag (local.get $hdc)))
+    (if (i32.eqz (local.get $tag)) (then (return (i32.const 0))))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $i) (i32.const 255)))
+      (local.set $p (i32.add (global.get $GDI_REGION_TABLE)
+        (i32.mul (local.get $i) (i32.const 32))))
+      (if (i32.and (i32.ne (i32.load (local.get $p)) (i32.const 0))
+            (i32.eq (i32.and (i32.load offset=4 (local.get $p)) (i32.const 0x8E00FE00))
+              (local.get $tag)))
+        (then (return (local.get $p))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $scan)))
+    (i32.const 0))
+
+  (func $gdi_getdcex_clip_apply (param $hdc i32) (param $clip i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $gdi_getdcex_clip_record (local.get $hdc)))
+    (if (i32.eqz (call $gdi_getdcex_parentclip_apply (local.get $hdc) (local.get $clip)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $gdi_getdcex_hierarchy_apply (local.get $hdc) (local.get $clip)
+          (if (result i32) (local.get $record)
+            (then (i32.shr_u (i32.and (i32.load offset=4 (local.get $record))
+              (i32.const 0x60000000)) (i32.const 26)))
+            (else (i32.const 0)))))
+      (then (return (i32.const 0))))
+    (if (local.get $record)
+      (then (return (call $gdi_rgn_combine
+        (local.get $clip) (local.get $clip) (i32.load offset=24 (local.get $record))
+        (select (i32.const 4) (i32.const 1)
+          (i32.ne (i32.and (i32.load offset=4 (local.get $record))
+            (i32.const 0x10000000)) (i32.const 0)))))))
+    (i32.const 1))
+
+  (func $gdi_getdcex_clip_release (param $hdc i32)
+    (local $record i32)
+    (local.set $record (call $gdi_getdcex_clip_record (local.get $hdc)))
+    (if (local.get $record)
+      (then (drop (call $gdi_rgn_delete (i32.load offset=24 (local.get $record)))))))
+
+  ;; Prepare everything before publishing or consuming source. On failure,
+  ;; the original HRGN and the old system clip remain unchanged. NULL is the
+  ;; empty region: intersect empties visibility, exclude leaves it unchanged.
+  (func $gdi_getdcex_clip_install
+      (param $hdc i32) (param $source i32) (param $mode i32)
+      (param $x i32) (param $y i32) (result i32)
+    (local $copy i32) (local $clip i32) (local $old i32)
+    (local $entry i32) (local $tag i32) (local $p i32)
+    (if (i32.and (i32.ne (local.get $source) (i32.const 0))
+          (i32.eqz (call $gdi_rgn_record (local.get $source))))
+      (then (return (i32.const 0))))
+    (block $fail
+      (local.set $copy (call $gdi_rgn_alloc_rect
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (br_if $fail (i32.eqz (local.get $copy)))
+      (if (local.get $source)
+        (then
+          (br_if $fail (i32.eqz (call $gdi_rgn_combine
+            (local.get $copy) (local.get $source) (i32.const 0) (i32.const 5))))
+          (br_if $fail (i32.eqz (call $gdi_rgn_offset (local.get $copy)
+            (i32.sub (i32.const 0) (local.get $x))
+            (i32.sub (i32.const 0) (local.get $y)))))))
+      (local.set $entry (call $gdi_dc_system_clip_entry (local.get $hdc) (i32.const 1)))
+      (br_if $fail (i32.eqz (local.get $entry)))
+      (local.set $old (i32.load offset=4 (local.get $entry)))
+      (local.set $clip (call $gdi_dc_clip_default_region (local.get $hdc)))
+      (br_if $fail (i32.eqz (local.get $clip)))
+      (if (local.get $old)
+        (then (br_if $fail (i32.eqz (call $gdi_rgn_combine
+          (local.get $clip) (local.get $old) (i32.const 0) (i32.const 5))))))
+      (br_if $fail (i32.eqz (call $gdi_rgn_combine
+        (local.get $clip) (local.get $clip) (local.get $copy) (local.get $mode))))
+      (local.set $tag (call $gdi_getdcex_clip_tag (local.get $hdc)))
+      (br_if $fail (i32.eqz (local.get $tag)))
+      (call $gdi_getdcex_clip_release (local.get $hdc))
+      (local.set $p (call $gdi_rgn_record (local.get $copy)))
+      (i32.store offset=4 (local.get $p) (i32.or
+        (i32.load offset=4 (local.get $p))
+        (i32.or (local.get $tag)
+          (select (i32.const 0x10000000) (i32.const 0)
+            (i32.eq (local.get $mode) (i32.const 4))))))
+      (i32.store offset=4 (local.get $entry) (local.get $clip))
+      (if (local.get $old) (then (drop (call $gdi_rgn_delete (local.get $old)))))
+      (if (local.get $source) (then (drop (call $gdi_rgn_delete (local.get $source)))))
+      (return (i32.const 1)))
+    (if (local.get $clip) (then (drop (call $gdi_rgn_delete (local.get $clip)))))
+    (if (local.get $copy) (then (drop (call $gdi_rgn_delete (local.get $copy)))))
+    (i32.const 0))
+
+  ;; Explicit GetDCEx hierarchy exclusions supplement the ordinary USER
+  ;; visible region. Retain them in spare bits 29/30 of the immutable operand's
+  ;; tag; the existing tag lookup ignores those bits and ReleaseDC deletes the
+  ;; operand as before. With no supplied HRGN, an empty RGN_DIFF operand is an
+  ;; identity operation that gives the flags the same acquisition lifetime.
+  (func $gdi_getdcex_hierarchy_retain (param $hdc i32) (param $flags i32) (result i32)
+    (local $record i32)
+    (if (i32.eqz (i32.and (local.get $flags) (i32.const 24)))
+      (then (return (i32.const 1))))
+    (local.set $record (call $gdi_getdcex_clip_record (local.get $hdc)))
+    (if (i32.eqz (local.get $record))
+      (then
+        (if (i32.eqz (call $gdi_getdcex_clip_install (local.get $hdc)
+              (i32.const 0) (i32.const 4) (i32.const 0) (i32.const 0)))
+          (then (return (i32.const 0))))
+        (local.set $record (call $gdi_getdcex_clip_record (local.get $hdc)))))
+    (i32.store offset=4 (local.get $record)
+      (i32.or (i32.load offset=4 (local.get $record))
+        (i32.shl (i32.and (local.get $flags) (i32.const 24)) (i32.const 26))))
+    (i32.const 1))
+
+  ;; Operate on the caller's temporary/system region directly. In particular,
+  ;; do not change HWND styles or application clipping. Every subtraction is
+  ;; checked before GetDCEx transfers ownership of a supplied HRGN.
+  (func $gdi_getdcex_hierarchy_apply
+      (param $hdc i32) (param $clip i32) (param $flags i32) (result i32)
+    (local $dc i32) (local $binding i32) (local $hwnd i32)
+    (local $ox i32) (local $oy i32) (local $cx i32) (local $cy i32)
+    (local $slot i32) (local $other i32) (local $child i32) (local $wh i32)
+    (local $left i32) (local $top i32) (local $right i32) (local $bottom i32)
+    (local $rect i32) (local $ok i32) (local $bound i32)
+    (if (i32.eqz (i32.and (local.get $flags) (i32.const 24)))
+      (then (return (i32.const 1))))
+    (local.set $dc (call $gdi_dc_state_entry (local.get $hdc) (i32.const 0)))
+    (if (i32.eqz (local.get $dc)) (then (return (i32.const 0))))
+    (local.set $binding (i32.load offset=92 (local.get $dc)))
+    (local.set $hwnd (i32.and (local.get $binding) (i32.const 0x7FFFFFFF)))
+    (if (i32.eqz (local.get $hwnd)) (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $clip)) (then (return (i32.const 0))))
+    (local.set $cx (call $wnd_client_screen_x (local.get $hwnd)))
+    (local.set $cy (call $wnd_client_screen_y (local.get $hwnd)))
+    (if (i32.lt_s (local.get $binding) (i32.const 0))
+      (then
+        (local.set $ox (call $wnd_window_screen_x (local.get $hwnd)))
+        (local.set $oy (call $wnd_window_screen_y (local.get $hwnd))))
+      (else
+        (local.set $ox (local.get $cx)) (local.set $oy (local.get $cy))))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $slot) (global.get $MAX_WINDOWS)))
+      (local.set $other (call $wnd_slot_hwnd (local.get $slot)))
+      (local.set $child (i32.and
+        (i32.ne (i32.and (local.get $flags) (i32.const 8)) (i32.const 0))
+        (i32.and (i32.ne (local.get $other) (i32.const 0))
+          (i32.eq (call $wnd_get_parent (local.get $other)) (local.get $hwnd)))))
+      (if (i32.and
+            (i32.or (local.get $child)
+              (i32.and (i32.ne (i32.and (local.get $flags) (i32.const 16)) (i32.const 0))
+                (call $wnd_z_is_above_sibling (local.get $hwnd) (local.get $other))))
+            (call $wnd_is_effectively_visible (local.get $other)))
+        (then
+          (local.set $wh (call $ctrl_get_wh_packed (local.get $other)))
+          (local.set $left (call $wnd_window_screen_x (local.get $other)))
+          (local.set $top (call $wnd_window_screen_y (local.get $other)))
+          (local.set $right (i32.add (local.get $left)
+            (i32.and (local.get $wh) (i32.const 0xFFFF))))
+          (local.set $bottom (i32.add (local.get $top)
+            (i32.shr_u (local.get $wh) (i32.const 16))))
+          ;; Children are visible only inside this window's client rectangle,
+          ;; including when the requested DC's origin is nonclient.
+          (if (local.get $child)
+            (then
+              (if (i32.lt_s (local.get $left) (local.get $cx))
+                (then (local.set $left (local.get $cx))))
+              (if (i32.lt_s (local.get $top) (local.get $cy))
+                (then (local.set $top (local.get $cy))))
+              (local.set $bound (i32.add (local.get $cx)
+                (call $wnd_client_w_for_clip (local.get $hwnd))))
+              (if (i32.gt_s (local.get $right) (local.get $bound))
+                (then (local.set $right (local.get $bound))))
+              (local.set $bound (i32.add (local.get $cy)
+                (call $wnd_client_h_for_clip (local.get $hwnd))))
+              (if (i32.gt_s (local.get $bottom) (local.get $bound))
+                (then (local.set $bottom (local.get $bound))))))
+          (if (i32.and (i32.lt_s (local.get $left) (local.get $right))
+                (i32.lt_s (local.get $top) (local.get $bottom)))
+            (then
+              (local.set $rect (call $gdi_rgn_alloc_rect
+                (i32.sub (local.get $left) (local.get $ox))
+                (i32.sub (local.get $top) (local.get $oy))
+                (i32.sub (local.get $right) (local.get $ox))
+                (i32.sub (local.get $bottom) (local.get $oy))))
+              (if (i32.eqz (local.get $rect)) (then (return (i32.const 0))))
+              (local.set $ok (call $gdi_rgn_combine
+                (local.get $clip) (local.get $clip) (local.get $rect) (i32.const 4)))
+              (drop (call $gdi_rgn_delete (local.get $rect)))
+              (if (i32.eqz (local.get $ok)) (then (return (i32.const 0))))))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $scan)))
+    (i32.const 1))
+
+  ;; DCX_PARENTCLIP uses parent visibility, but target window coordinates.
+  ;; An immutable GetDCEx operand cannot also belong to SetWindowRgn. Use
+  ;; otherwise impossible owner values 511/510 (MAX_WINDOWS=256) to retain
+  ;; parentclip and its lock bypass, without changing tag identity or lifetime.
+  (func $gdi_getdcex_parentclip_requested (param $hwnd i32) (param $flags i32) (result i32)
+    (i32.and (i32.ne (i32.and (local.get $flags) (i32.const 4)) (i32.const 0))
+      (i32.and (i32.ne (i32.and (call $wnd_get_style (local.get $hwnd))
+          (i32.const 0x40000000)) (i32.const 0))
+        (i32.ne (call $wnd_get_parent (local.get $hwnd)) (i32.const 0)))))
+
+  (func $gdi_getdcex_parentclip_record (param $hdc i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $gdi_getdcex_clip_record (local.get $hdc)))
+    (if (local.get $record)
+      (then (if (i32.eq (i32.and (i32.load offset=4 (local.get $record))
+            (i32.const 0x01FE0000)) (i32.const 0x01FE0000))
+        (then (return (local.get $record))))))
+    (i32.const 0))
+
+  (func $gdi_getdcex_parentclip_retain (param $hdc i32) (param $flags i32) (result i32)
+    (local $record i32)
+    (local.set $record (call $gdi_getdcex_clip_record (local.get $hdc)))
+    (if (i32.eqz (local.get $record))
+      (then
+        (if (i32.eqz (call $gdi_getdcex_clip_install (local.get $hdc)
+              (i32.const 0) (i32.const 4) (i32.const 0) (i32.const 0)))
+          (then (return (i32.const 0))))
+        (local.set $record (call $gdi_getdcex_clip_record (local.get $hdc)))))
+    (i32.store offset=4 (local.get $record)
+      (i32.or (i32.and (i32.load offset=4 (local.get $record)) (i32.const 0xFE00FFFF))
+        (select (i32.const 0x01FE0000) (i32.const 0x01FF0000)
+          (i32.ne (i32.and (local.get $flags) (i32.const 0x400)) (i32.const 0)))))
+    (i32.const 1))
+
+  (func $gdi_getdcex_parentclip_rect (param $clip i32) (param $mode i32)
+      (param $x i32) (param $y i32) (param $w i32) (param $h i32) (result i32)
+    (local $rect i32) (local $ok i32)
+    (local.set $rect (call $gdi_rgn_alloc_rect (local.get $x) (local.get $y)
+      (i32.add (local.get $x) (local.get $w)) (i32.add (local.get $y) (local.get $h))))
+    (if (i32.eqz (local.get $rect)) (then (return (i32.const 0))))
+    (local.set $ok (call $gdi_rgn_combine (local.get $clip) (local.get $clip)
+      (local.get $rect) (local.get $mode)))
+    (drop (call $gdi_rgn_delete (local.get $rect)))
+    (local.get $ok))
+
+  (func $gdi_getdcex_parentclip_apply (param $hdc i32) (param $clip i32) (result i32)
+    (local $record i32) (local $dc i32) (local $hwnd i32) (local $cur i32)
+    (local $ox i32) (local $oy i32) (local $x i32) (local $y i32)
+    (local $depth i32) (local $slot i32) (local $sib i32) (local $wh i32)
+    (local.set $record (call $gdi_getdcex_parentclip_record (local.get $hdc)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 1))))
+    (local.set $dc (call $gdi_dc_state_entry (local.get $hdc) (i32.const 0)))
+    (local.set $hwnd (i32.and (i32.load offset=92 (local.get $dc)) (i32.const 0x7FFFFFFF)))
+    (local.set $cur (call $wnd_get_parent (local.get $hwnd)))
+    (if (i32.or (i32.eqz (call $wnd_is_effectively_visible (local.get $hwnd)))
+          (i32.and (i32.ne (i32.and (i32.load offset=4 (local.get $record))
+                (i32.const 0x10000)) (i32.const 0))
+            (call $window_update_lock_covers (local.get $hwnd))))
+      (then
+        (call $gdi_rgn_write_rect (call $gdi_rgn_record (local.get $clip))
+          (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (return (i32.const 1))))
+    (local.set $ox (call $wnd_window_screen_x (local.get $hwnd)))
+    (local.set $oy (call $wnd_window_screen_y (local.get $hwnd)))
+    (local.set $x (i32.sub (call $wnd_client_screen_x (local.get $cur)) (local.get $ox)))
+    (local.set $y (i32.sub (call $wnd_client_screen_y (local.get $cur)) (local.get $oy)))
+    (call $gdi_rgn_write_rect (call $gdi_rgn_record (local.get $clip))
+      (local.get $x) (local.get $y)
+      (i32.add (local.get $x) (call $wnd_client_w_for_clip (local.get $cur)))
+      (i32.add (local.get $y) (call $wnd_client_h_for_clip (local.get $cur))))
+    ;; Ignore parent's child/class styles. Retain its client bounds and the
+    ;; visible sibling exclusions along its ancestry, checked transactionally.
+    (block $done (loop $ancestors
+      (if (i32.ge_u (local.get $depth) (global.get $MAX_WINDOWS))
+        (then (return (i32.const 0))))
+      (if (i32.and (call $wnd_get_style (local.get $cur)) (i32.const 0x04000000))
+        (then
+          (local.set $slot (i32.const 0))
+          (block $siblings_done (loop $siblings
+            (br_if $siblings_done (i32.ge_u (local.get $slot) (global.get $MAX_WINDOWS)))
+            (local.set $sib (call $wnd_slot_hwnd (local.get $slot)))
+            (if (call $wnd_z_is_above_sibling (local.get $cur) (local.get $sib))
+              (then
+                (local.set $wh (call $ctrl_get_wh_packed (local.get $sib)))
+                (if (i32.eqz (call $gdi_getdcex_parentclip_rect (local.get $clip) (i32.const 4)
+                      (i32.sub (call $wnd_window_screen_x (local.get $sib)) (local.get $ox))
+                      (i32.sub (call $wnd_window_screen_y (local.get $sib)) (local.get $oy))
+                      (i32.and (local.get $wh) (i32.const 0xFFFF))
+                      (i32.shr_u (local.get $wh) (i32.const 16))))
+                  (then (return (i32.const 0))))))
+            (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+            (br $siblings)))))
+      (br_if $done (i32.eqz (i32.and (call $wnd_get_style (local.get $cur)) (i32.const 0x40000000))))
+      (local.set $cur (call $wnd_get_parent (local.get $cur)))
+      (br_if $done (i32.eqz (local.get $cur)))
+      (if (i32.eqz (call $gdi_getdcex_parentclip_rect (local.get $clip) (i32.const 1)
+            (i32.sub (call $wnd_client_screen_x (local.get $cur)) (local.get $ox))
+            (i32.sub (call $wnd_client_screen_y (local.get $cur)) (local.get $oy))
+            (call $wnd_client_w_for_clip (local.get $cur)) (call $wnd_client_h_for_clip (local.get $cur))))
+        (then (return (i32.const 0))))
+      (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+      (br $ancestors)))
+    (i32.const 1))
+
   (func $gdi_dc_system_clip_rect (param $hdc i32)
         (param $left i32) (param $top i32) (param $right i32) (param $bottom i32)
         (param $mode i32) (result i32)
     (local $entry i32) (local $clip i32) (local $rect i32) (local $result i32)
+    ;; A retained parent visible region was fully rebuilt by reset. The
+    ;; ordinary target client/style/ancestor passes must not replace it.
+    (if (call $gdi_getdcex_parentclip_record (local.get $hdc))
+      (then (return (i32.const 1))))
     (if (i32.and (i32.ne (local.get $mode) (i32.const 1))
           (i32.ne (local.get $mode) (i32.const 4)))
       (then (return (i32.const 0))))
@@ -3802,6 +4124,16 @@
           (then (return (i32.const 0))))))
     (i32.const 1))
 
+  ;; 1 when nothing but the surface bounds clips $hdc: no application clip
+  ;; region and no system clip, so a rect output writes every pixel of its
+  ;; rect inside the surface ($gdi_blt_opaque_ok).
+  (func $gdi_dc_clip_none (param $hdc i32) (result i32)
+    (local $entry i32)
+    (local.set $entry (call $gdi_dc_clip_entry (local.get $hdc) (i32.const 0)))
+    (if (local.get $entry) (then
+      (if (i32.load offset=4 (local.get $entry)) (then (return (i32.const 0))))))
+    (i32.eqz (call $gdi_dc_system_clip_handle (local.get $hdc))))
+
   (func $gdi_dc_clip_point_visible (param $hdc i32) (param $x i32) (param $y i32) (result i32)
     (call $gdi_dc_clip_device_point_visible (local.get $hdc)
       (call $gdi_dc_clip_map_x (local.get $hdc) (local.get $x))
@@ -4050,6 +4382,74 @@
   (global $gdi_object_miss (mut i32) (i32.const 0))
   (global $gdi_object_miss2 (mut i32) (i32.const 0))
   (global $gdi_object_miss_gen (mut i32) (i32.const -1))
+  ;; ExcludeUpdateRgn operates on pending client damage in device units, not
+  ;; logical drawing coordinates. For a client display DC of this HWND the
+  ;; exact USER bands already have the clip's origin, even for positioned
+  ;; children or a changed mapping. A window-origin DC needs only the physical
+  ;; client-to-window offset, as do existing GetDCEx parent clips. Do not apply
+  ;; the logical mapping to those bands. Other HWND associations are unsupported.
+  ;;
+  ;; Prepare a complete replacement before touching application state. USER's
+  ;; visible/GetDCEx clip, pending damage, erase debt and paint flags are never
+  ;; written. The ordinary app clip owns the result (SaveDC/reset/release).
+  (func $gdi_exclude_update_rgn (param $hdc i32) (param $hwnd i32) (result i32)
+    (local $slot i32) (local $dc i32) (local $entry i32) (local $old i32)
+    (local $copy i32) (local $record i32) (local $count i32) (local $result i32)
+    (local $damage i32) (local $bands i32) (local $n i32) (local $dx i32) (local $dy i32)
+    (local.set $slot (call $wnd_table_find (local.get $hwnd)))
+    (if (i32.lt_s (local.get $slot) (i32.const 0))
+      (then (global.set $last_error (i32.const 1400)) (return (i32.const 0))))
+    (local.set $dc (call $gdi_dc_state_entry (local.get $hdc) (i32.const 0)))
+    (if (i32.eqz (local.get $dc))
+      (then (global.set $last_error (i32.const 6)) (return (i32.const 0))))
+    (if (i32.ne (i32.and (load.field.memarg GdiDcState window_binding (local.get $dc))
+          (i32.const 0x7FFFFFFF)) (local.get $hwnd))
+      (then (global.set $last_error (i32.const 50)) (return (i32.const 0))))
+    (local.set $entry (call $gdi_dc_clip_entry (local.get $hdc) (i32.const 0)))
+    (if (local.get $entry) (then (local.set $old (i32.load offset=4 (local.get $entry)))))
+    (block $fail
+      (local.set $bands (i32.add (call $update_rect_addr_for_slot (local.get $slot)) (i32.const 16)))
+      (local.set $n (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot))))
+      (if (i32.lt_s (load.field.memarg GdiDcState window_binding (local.get $dc)) (i32.const 0))
+        (then
+          (local.set $dx (i32.sub (call $wnd_client_screen_x (local.get $hwnd)) (call $wnd_window_screen_x (local.get $hwnd))))
+          (local.set $dy (i32.sub (call $wnd_client_screen_y (local.get $hwnd)) (call $wnd_window_screen_y (local.get $hwnd))))
+          (if (i32.or (local.get $dx) (local.get $dy))
+            (then
+              (local.set $damage (call $gdi_rgn_alloc_rect (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+              (br_if $fail (i32.eqz (local.get $damage)))
+              (br_if $fail (i32.eqz (call $update_copy_rgn (local.get $hwnd) (local.get $damage))))
+              (br_if $fail (i32.eqz (call $gdi_rgn_offset (local.get $damage) (local.get $dx) (local.get $dy))))
+              (local.set $bands (call $gdi_rgn_bands (call $gdi_rgn_record (local.get $damage))))))))
+      (local.set $copy (call $gdi_dc_clip_default_region (local.get $hdc)))
+      (br_if $fail (i32.eqz (local.get $copy)))
+      (if (local.get $old)
+        (then (br_if $fail (i32.eqz (call $gdi_rgn_combine
+          (local.get $copy) (local.get $old) (i32.const 0) (i32.const 5))))))
+      (local.set $record (call $gdi_rgn_record (local.get $copy)))
+      (local.set $count (call $gdi_rgn_boolean_sweep
+        (call $gdi_rgn_bands (local.get $record)) (i32.load offset=28 (local.get $record))
+        (local.get $bands) (local.get $n) (i32.const 4)))
+      (br_if $fail (i32.lt_s (local.get $count) (i32.const 0)))
+      (local.set $result (call $gdi_rgn_set_buffer
+        (local.get $record) (global.get $GDI_REGION_WORK) (local.get $count)))
+      (br_if $fail (i32.eqz (local.get $result)))
+      (local.set $entry (call $gdi_dc_clip_entry (local.get $hdc) (i32.const 1)))
+      (br_if $fail (i32.eqz (local.get $entry)))
+      (i32.store offset=4 (local.get $entry) (local.get $copy))
+      (if (local.get $old) (then (drop (call $gdi_rgn_delete (local.get $old)))))
+      (if (local.get $damage) (then (drop (call $gdi_rgn_delete (local.get $damage)))))
+      (return (local.get $result)))
+    (if (local.get $copy) (then (drop (call $gdi_rgn_delete (local.get $copy)))))
+    (if (local.get $damage) (then (drop (call $gdi_rgn_delete (local.get $damage)))))
+    (global.set $last_error (i32.const 8))
+    (i32.const 0))
+
+  (func $handle_ExcludeUpdateRgn (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (i32.store offset=0 (global.get $reg_base)
+      (call $gdi_exclude_update_rgn (local.get $arg0) (local.get $arg1)))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
+
   (func $gdi_object_record (param $handle i32) (result i32)
     (local $i i32) (local $p i32)
     (if (i32.eqz (local.get $handle)) (then (return (i32.const 0))))

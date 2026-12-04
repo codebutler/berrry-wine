@@ -1,5 +1,24 @@
 # Silent-handler inventory history
 
+2026-12-04: 230 -> 229. Device9 SetClipStatus now copies the eight-byte
+D3DCLIPSTATUS9 into device-owned storage, and GetClipStatus retrieves it.
+The setter delegates to a bounded transfer helper instead of returning success
+without storing input. The classifier is unchanged. Comparing the complete
+HEAD and working inventories removes only this setter; the previous inventory
+is exactly 230/8658dacc9d163ea6538ee795ca575e34218d3612ca7d6d7c96d862acc2ad1d20.
+Draw-time clipping accumulation is outside this storage-roundtrip change.
+
+2026-12-04: 229 -> 230. Device9 GetRasterStatus now returns the documented
+D3DERR_INVALIDCALL for unsupported scan-line reads instead of trapping.
+D3DCAPS9::Caps does not advertise D3DCAPS_READ_SCANLINE. This is an explicit
+failure, with untouched output and the existing stdcall cleanup; no success or
+raster timing is fabricated. The classifier remains unchanged. Removing this
+one entry from the new list reproduces the preceding 229-entry digest exactly.
+Pin: 230/8658dacc9d163ea6538ee795ca575e34218d3612ca7d6d7c96d862acc2ad1d20.
+Covered by test/test-d3d9-shared-rasterstatus.js, with public compiled-x86
+linear and allocated HEAP_SHARED destinations, full guards and COM cleanup.
+Evidence: run 20261204-refill-1025-d3d9-rasterstatus-shared.
+
 2026-11-21: 231 -> 230. ConvertToGlobalHandle's numeric identity stub now
 traps explicitly: general global-handle promotion needs authority references
 and source consumption. MakeCriticalSectionGlobal delegates to the shared
@@ -30,6 +49,16 @@ nonzero handle. This removes exactly one quiet handler, with none added:
 manual count 242 -> 241. The pixel-shader regression covers binding, invalid
 and deleted handles, captured state, constants, and final device cleanup;
 the WebGL test renders retained IR created through the D3D8 entry points.
+
+2026-11-27: `IDirectDrawSurface::GetFlipStatus` used to answer DD_OK to
+every call. It now reports the vsync'd flip's real pending state:
+
+- DDGFS_ISFLIPDONE (2) and DDGFS_CANFLIP (1) return DDERR_WASSTILLDRAWING until
+  the flip's vertical blank;
+- any other dwFlags returns DDERR_INVALIDPARAMS.
+
+The quiet inventory goes 230 -> 229; nothing was added. Test:
+`test/test-flip-vsync.js`.
 
 The build gate in `tools/check-silent-stubs.js` rejects additions or mutations
 to straight-line handlers that cannot delegate work, publish output, branch, or

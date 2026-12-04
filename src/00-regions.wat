@@ -71,7 +71,9 @@
     (owner "01-header.wat:$STRING_CONSTANTS"))
   (region.declare $VK_SCAN_TABLES (size 0x00000080) (align 0x00000080)
     (owner "09a7-handlers-dispatch.wat:$VK_SCAN_TABLES"))
-  (region.declare $UPDATE_RECT (stride 0x10 (count $MAX_WINDOWS)) (align 0x00001000)
+  ;; One slot per window: a bounding RECT followed by 208 canonical region
+  ;; RECTs (16 + $GDI_REGION_RECT_STRIDE bytes; $update_rect_addr_for_slot).
+  (region.declare $UPDATE_RECT (stride 0xD10 (count $MAX_WINDOWS)) (align 0x00001000)
     (owner "01-header.wat:$UPDATE_RECT"))
   (region.declare $UPDATE_FLAGS (stride 0x1 (count $MAX_WINDOWS)) (align 0x00001000)
     (owner "01-header.wat:$UPDATE_FLAGS"))
@@ -88,6 +90,12 @@
     (owner "01-header.wat:$OLE_STRINGS"))
   (region.declare $ENV_DEFAULTS (size 0x000000C0) (align 0x00000010)
     (owner "01-header.wat:$ENV_DEFAULTS"))
+  ;; The CLI service clock's shared ledger (lib/batch-clock.js
+  ;; createServiceClock): +0 i64 blocks retired by every instance, +8 i64
+  ;; paused ms, +16 i32 instances of the cooperative clock with an export on
+  ;; the stack. Placed in ENV_DEFAULTS' tail padding so no later base moves.
+  (region.declare $SERVICE_CLOCK (size 0x00000020) (align 0x00000020)
+    (owner "13-exports.wat:$service_clock_ticks"))
   (region.declare $WND_BG_BRUSH_TABLE (stride 0x4 (count $MAX_WINDOWS)) (align 0x00000100)
     (owner "09c0-window-table.wat:$wnd_bg_brush_reset_slot"))
   (region.declare $WND_CLASS_CURSOR_TABLE (stride 0x4 (count $MAX_WINDOWS)) (align 0x00000100)
@@ -152,7 +160,7 @@
     (owner "09c0-window-table.wat:$class_record_addr"))
   (region.declare $TIMER_TABLE (size 0x00000140) (align 0x00000100)
     (stride $TIMER_ENTRY_SIZE (count $TIMER_MAX))
-    (owner "09a-handlers.wat:$timer_set"))
+    (owner "09a-handlers.wat:$timer_set_id"))
   (region.declare $ACCEL_TABLES (size 0x00000400) (align 0x00000100)
     (stride $ACCEL_TABLE_STRIDE (count $ACCEL_TABLE_COUNT))
     (owner "09a5-handlers-window.wat:$accel_table_record_locked"))
@@ -171,7 +179,7 @@
     (owner "09c0-window-table.wat:$menu_data_reset_slot"))
   (region.declare $WND_DLG_RECORDS (stride 0x20 (count $MAX_WINDOWS)) (align 0x00000010)
     (owner "01-header.wat:$WND_DLG_RECORDS"))
-  (region.declare $NATIVE_DIALOGBOX_IDENTITIES (size 0x00002000) (align 0x00000010)
+  (region.declare $NATIVE_DIALOGBOX_IDENTITIES (stride 0x20 (count $MAX_WINDOWS)) (align 0x00000010)
     (owner "13-exports.wat:$native_dialogbox_begin"))
   ;; Four dwords of cross-instance waveOut identity in the 16-byte hole
   ;; between WND_DLG_RECORDS and SCROLL_TABLE. Declared rather than spelled
@@ -305,7 +313,8 @@
   ;; one chunk, which is a broken emulator, not a broken declaration.
   (region.declare-derived $GUEST_HEAP_BASE (base (g2w 0x04100000)) (size 0x003EE000) (align 0x00001000)
     (owner "01-header.wat:$GUEST_HEAP_BASE"))
-  (region.declare $HANDLER_PAIR_HIST_COUNTS (size 0x00100000) (align 0x00001000)
+  ;; 515 handlers require 515 * 515 * 4 bytes, rounded up to a page.
+  (region.declare $HANDLER_PAIR_HIST_COUNTS (size 0x00104000) (align 0x00001000)
     (owner "04-cache.wat:$handler_hist_record"))
   ;; Split like $THREAD_CACHE_BASE below, and for the same reason: the main
   ;; thread compiles nearly every page an app ever runs, and a worker compiles
@@ -429,6 +438,19 @@
   (region.declare $XMM_FILE (size 0x00000800) (align 0x00000040)
     (stride 0x80 (count $REGFILE_THREADS))
     (owner "01-header.wat:$XMM_FILE"))
+  ;; --uop-opt C2 (07e): the compiler's per-iteration copies -- seven more
+  ;; flag-flow slots and eight lattice tables -- and R2's call-site context
+  ;; table and context work stack (+0x63100, +0x64000), and M1's load table
+  ;; (+0x63800, 384 bytes). Its own region after the
+  ;; register files, so nothing placed before it moves.
+  (region.declare $UOP_C2SCRATCH (size 0x00066000) (align 0x00001000)
+    (owner "07e-uop-compiler.wat:$UOP_C2SCRATCH"))
+  ;; --uop-opt 0x8000 (A1): the main thread's arena when the bit is set,
+  ;; three times $UOP_ARENA (07d $uop_arena_pick). Declared last of the uop
+  ;; regions so nothing placed before it moves; it fills the gap below
+  ;; $GUEST_FIXED_POOL_B that $PE_STAGING is too big for.
+  (region.declare $UOP_ARENA_BIG (size 0x00300000) (align 0x00001000)
+    (owner "07d-uop-engine.wat:$UOP_ARENA_BIG"))
   (region.declare-derived $GUEST_STACK (base (g2w 0x07400000)) (size 0x00100000) (align 0x00001000)
     (owner "01-header.wat:$GUEST_STACK"))
   (region.declare-derived $THUNK_BASE (base (g2w 0x07500000)) (size 0x00040000) (align 0x00001000)
@@ -712,7 +734,7 @@
     (owner "09a0-handlers-base.wat:$mapped_view_register"))
   (region.declare $VIRTUAL_RESERVE_TABLE (size 0x00010000) (align 0x00000010)
     (stride 8 (count $MAX_VIRTUAL_RESERVES))
-    (owner "10-helpers.wat:$virtual_reserve_record"))
+    (owner "10-helpers.wat:$virtual_reserve_record_locked"))
   (region.declare $VIRTUAL_HOLE_TABLE (size 0x00008000) (align 0x00000010)
     (stride 8 (count $MAX_VIRTUAL_HOLES))
     (owner "10-helpers.wat:$virtual_hole_add"))
@@ -794,7 +816,7 @@
     (owner "01-header.wat:$IOCP_TABLE"))
   ;; +0x50..0x5F: the winmm timer thread (09a-handlers.wat $MM_TIMER_THREAD).
   (region.declare $TIMER_SHARED (size 0x00000060) (align 0x00000100)
-    (owner "09a-handlers.wat:$timer_set"))
+    (owner "09a-handlers.wat:$timer_set_id"))
   (region.declare $EXTRA_CMDLINE_BUFFER (size 0x00000100) (align 0x00000100)
     (owner "10-helpers.wat:$EXTRA_CMDLINE_BUFFER"))
   (region.declare $TLS_NEXT_INDEX_SHARED (size 0x00000040) (align 0x00000100)
@@ -1159,11 +1181,12 @@
   ;; These bytes belong to shared class/window lifetimes, not JS instances.
   (region.declare $CLASS_NAME_WIDE (size 64) (align 16)
     (owner "09c0-window-table.wat:$class_name_is_wide"))
-  (region.declare $WND_LOOKUP_RETIRED (size 256) (align 16)
+  (region.declare $WND_LOOKUP_RETIRED (stride 0x1 (count $MAX_WINDOWS)) (align 16)
     (owner "09c0-window-table.wat:$wnd_lookup_live"))
-  ;; Shared allocation serial followed by one i64 identity per WND slot.
-  ;; Appended so every existing region retains its placement.
-  (region.declare $WND_LOOKUP_GENERATIONS (size 2056) (align 8)
+  ;; The shared allocation serial, and one i64 identity per WND slot.
+  (region.declare $WND_LOOKUP_SERIAL (size 8) (align 8)
+    (owner "09c0-window-table.wat:$wnd_slot_reset"))
+  (region.declare $WND_LOOKUP_GENERATIONS (stride 0x8 (count $MAX_WINDOWS)) (align 8)
     (owner "09c0-window-table.wat:$wnd_lookup_generation"))
 
   ;; Startup show value and one process-wide first-show latch.
@@ -1212,9 +1235,39 @@
   (region.declare $TOP_FILTER_CONTEXTS (size 0x4000) (align 128)
     (owner "11-seh.wat:$top_filter_frame"))
 
+  ;; Exact image metadata: u16 SE[8], u32 valid at +16, 12 reserved bytes.
+  (region.declare $FPU_IMAGE_META (size 512) (align 64)
+    (stride 32 (count $REGFILE_THREADS)) (owner "01-header.wat:$FPU_IMAGE_META"))
+
   ;; TrackMouseEvent: one tracking record per guest thread (tid 0..16), as
   ;; USER keeps one per queue. Shared memory so a destroy on any instance can
   ;; end tracking of the dying window; appended to preserve old bases.
   (region.declare $TME_THREAD_STATE (size 0x440) (align 0x10)
     (stride 0x40 (count 17))
     (owner "09a5-handlers-window.wat:$tme_addr"))
+
+  ;; S12 STATE region (tools/globals-to-state.js tools/state-moves/clipboard.json):
+  ;;   +0 clipboard_fmt_counter i32 (rmw)
+  ;;   +4 clipboard_rtf_format_id i32 (owner)
+  (region.declare $CLIPBOARD_STATE (size 16) (align 16)
+    (owner "10-helpers.wat:$clipboard_fmt_counter_fetch_add"))
+
+  ;; S12 STATE region (tools/globals-to-state.js tools/state-moves/help.json):
+  ;;   +0 help_scroll_y i32 (local)
+  ;;   +4 help_back_count i32 (local)
+  ;;   +8 help_session_owner i32 (owner)
+  ;;   +16 help_vfs_root i64 (local)
+  ;;   +24 help_vfs_token i64 (local)
+  ;;   +32 help_macro_owner_root i64 (local)
+  ;;   +40 help_kw_fail_a i32 (local)
+  ;;   +44 help_kw_fail_b i32 (local)
+  ;; `local` fields are touched only by the thread holding the help session
+  ;; (plain load/store); only the session owner tag is read across threads.
+  (region.declare $HELP_STATE (size 48) (align 16)
+    (owner "09c-help.wat:$help_set_scroll_y"))
+
+  ;; WNDCLASSEX.hIconSm, one i32 per class; preserve the 48-byte class ABI.
+  (region.declare $CLASS_SMALL_ICON (size 256) (align 16)
+    (owner "09c0-window-table.wat:$class_small_icon"))
+
+

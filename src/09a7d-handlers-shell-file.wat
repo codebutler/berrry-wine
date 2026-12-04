@@ -627,12 +627,38 @@
   ;; is API calls. Only a pump with nothing at all between two empty peeks
   ;; debounces. A successful peek does not call this, and leaves the sequence
   ;; number two behind, so it resets the run on its own.
+  ;;
+  ;; Adjacency is not enough on its own: guest work with no API call in it is
+  ;; invisible to it. Civilization II MGE builds its world in a loop that
+  ;; calls PeekMessageA(0, 957, 957, PM_REMOVE) between chunks of generation
+  ;; (it only drains MM_WOM_DONE), so every 8th peek parked and "Building
+  ;; World" never finished. Two conditions separate that from a wait:
+  ;;   * the clock detector's work condition: at most $spin_work_max blocks
+  ;;     ran since the previous peek (0 = no check);
+  ;;   * the guest stack above the frame is unchanged since the previous peek
+  ;;     ($peek_spin_stack_hash). Civ II's per-element loop (0x48a5ff) runs
+  ;;     only ~a dozen blocks per pump, inside any sane block threshold, but
+  ;;     it advances two pointers in its frame ([ebp-0x24], [ebp-0x34]) every
+  ;;     time. A loop that only waits for a message writes nothing there.
   (func $peek_spin_step (result i32)
-    (local $ret i32)
+    (local $ret i32) (local $blk i32) (local $idle i32) (local $stk i32)
     (local.set $ret (call $spin_call_site))
+    (local.set $blk (call $blocks_now))
+    (local.set $idle
+      (i32.or (i32.eqz (global.get $spin_work_max))
+        (i32.le_u (i32.sub (local.get $blk) (global.get $peek_spin_blk))
+                  (global.get $spin_work_max))))
+    (global.set $peek_spin_blk (local.get $blk))
+    (local.set $stk (call $peek_spin_stack_hash))
+    (local.set $idle (i32.and (local.get $idle)
+      (i32.or (i32.eqz (global.get $peek_spin_stack_bytes))
+        (i32.eq (local.get $stk) (global.get $peek_spin_stack)))))
+    (global.set $peek_spin_stack (local.get $stk))
     (if (i32.and
-          (i32.eq (global.get $spin_dispatch_seq)
-                  (i32.add (global.get $peek_spin_seq) (i32.const 1)))
+          (i32.and
+            (i32.eq (global.get $spin_dispatch_seq)
+                    (i32.add (global.get $peek_spin_seq) (i32.const 1)))
+            (local.get $idle))
           (i32.and
             (i32.eq (local.get $ret) (global.get $peek_spin_ret))
             (i32.eq (i32.load offset=16 (global.get $reg_base)) (global.get $peek_spin_esp))))
@@ -647,6 +673,24 @@
         (i32.ne (global.get $spin_park_k) (i32.const 0))
         (i32.ge_u (global.get $peek_spin_count) (global.get $spin_park_k)))
       (call $spin_park_reaches_host)))
+
+  ;; FNV-1a over the dwords at [ESP, ESP + $peek_spin_stack_bytes): the
+  ;; peek's own frame (return address and the five arguments) and the
+  ;; frames of its callers. Reads go through $gl32, so a span that runs off
+  ;; the mapped stack reads the NULL sentinel rather than trapping.
+  (func $peek_spin_stack_hash (result i32)
+    (local $p i32) (local $end i32) (local $h i32)
+    (local.set $p (i32.load offset=16 (global.get $reg_base)))
+    (local.set $end (i32.add (local.get $p) (global.get $peek_spin_stack_bytes)))
+    (local.set $h (i32.const 0x811c9dc5))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+        (local.set $h (i32.mul (i32.xor (local.get $h) (call $gl32 (local.get $p)))
+                               (i32.const 0x01000193)))
+        (local.set $p (i32.add (local.get $p) (i32.const 4)))
+        (br $next)))
+    (local.get $h))
 
   (func $peek_spin_arm
     (global.set $peek_spin_parks (i32.add (global.get $peek_spin_parks) (i32.const 1)))
@@ -1310,8 +1354,19 @@
   ;; long path back verbatim, so the two spellings answered differently for
   ;; a path the VFS does have a short name for.
   (func $handle_GetShortPathNameA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $chars i32) (local $ch i32) (local $path_wa i32)
+    ;; Match the host's MAX_PATH read bound, including NUL when present.
+    ;; Shared and discontiguous guest sources need a read-only gathered span.
+    (block $path_done (loop $path_scan
+      (br_if $path_done (i32.ge_u (local.get $chars) (i32.const 260)))
+      (local.set $ch (call $gl8 (i32.add (local.get $arg0) (local.get $chars))))
+      (local.set $chars (i32.add (local.get $chars) (i32.const 1)))
+      (br_if $path_done (i32.eqz (local.get $ch)))
+      (br $path_scan)))
+    (local.set $path_wa (call $guest_span_in (local.get $arg0) (local.get $chars)))
     (i32.store offset=0 (global.get $reg_base) (call $host_fs_get_short_path_name
-      (call $g2w (local.get $arg0)) (local.get $arg1) (local.get $arg2) (i32.const 0)))
+      (local.get $path_wa) (local.get $arg1) (local.get $arg2) (i32.const 0)))
+    (call $guest_span_release (local.get $path_wa) (local.get $chars))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
   )
 
@@ -1451,6 +1506,10 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))) ;; 3 args stdcall
   )
 
+  ;; CreateCaret starts hidden; each HideCaret needs a matching ShowCaret.
+  ;; Keep the renderer-facing latch Boolean and the nesting state private.
+  (global $caret_hide_count (mut i32) (i32.const 1))
+
   (func $caret_schedule_repaint
     (local $hwnd i32) (local $top i32)
     (local.set $hwnd (global.get $caret_hwnd))
@@ -1495,6 +1554,8 @@
   ;; to leave a visible caret stroke in the renderer. The renderer composites
   ;; this state after normal back-canvas paint and owns blink/inverted erasure.
   (func $handle_CreateCaret (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (call $caret_schedule_repaint)
+    (global.set $caret_hide_count (i32.const 1))
     (global.set $caret_hwnd (local.get $arg0))
     (global.set $caret_x (i32.const 0))
     (global.set $caret_y (i32.const 0))
@@ -1510,6 +1571,7 @@
   )
 
   (func $handle_DestroyCaret (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (global.set $caret_hide_count (i32.const 1))
     (global.set $caret_visible (i32.const 0))
     (call $caret_schedule_repaint)
     (global.set $caret_hwnd (i32.const 0))
@@ -1518,22 +1580,34 @@
   )
 
   (func $handle_HideCaret (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (if (i32.or
+    (local $valid i32)
+    (local.set $valid (i32.and
+      (i32.ne (global.get $caret_hwnd) (i32.const 0))
+      (i32.or
           (i32.eqz (local.get $arg0))
-          (i32.eq (local.get $arg0) (global.get $caret_hwnd)))
+          (i32.eq (local.get $arg0) (global.get $caret_hwnd)))))
+    (if (local.get $valid)
       (then
+        (global.set $caret_hide_count (i32.add (global.get $caret_hide_count) (i32.const 1)))
         (global.set $caret_visible (i32.const 0))
         (call $caret_schedule_repaint)))
-    (i32.store offset=0 (global.get $reg_base) (i32.const 1))
+    (i32.store offset=0 (global.get $reg_base) (local.get $valid))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))) ;; 1 arg stdcall
   )
 
   (func $handle_ShowCaret (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (if (local.get $arg0)
-      (then (global.set $caret_hwnd (local.get $arg0))))
-    (global.set $caret_visible (i32.const 1))
-    (call $caret_schedule_repaint)
-    (i32.store offset=0 (global.get $reg_base) (i32.const 1))
+    (local $valid i32)
+    (local.set $valid (i32.and
+      (i32.ne (global.get $caret_hwnd) (i32.const 0))
+      (i32.or (i32.eqz (local.get $arg0))
+        (i32.eq (local.get $arg0) (global.get $caret_hwnd)))))
+    (if (local.get $valid)
+      (then
+        (if (global.get $caret_hide_count)
+          (then (global.set $caret_hide_count (i32.sub (global.get $caret_hide_count) (i32.const 1)))))
+        (global.set $caret_visible (i32.eqz (global.get $caret_hide_count)))
+        (call $caret_schedule_repaint)))
+    (i32.store offset=0 (global.get $reg_base) (local.get $valid))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))) ;; 1 arg stdcall
   )
 
@@ -1546,15 +1620,20 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))) ;; 2 args stdcall
   )
 
-  ;; 460: GetUpdateRect(hwnd, lpRect, bErase) — writes updateRgn bbox if present;
-  ;; otherwise writes the full client rect (back-compat fallback for apps that
-  ;; check this on startup before any Invalidate). Returns TRUE iff non-empty.
+  ;; 460: GetUpdateRect(hwnd, lpRect, bErase) — writes the updateRgn bbox,
+  ;; or an empty RECT for a clean Win32 window. Paint scheduling alone does
+  ;; not establish an update region. Preserve the historical Win16 fallback.
   (func $handle_GetUpdateRect (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $rv i32) (local $wa i32) (local $cs i32)
+    (local $rv i32) (local $wa i32) (local $cs i32) (local $hdc i32)
     (if (local.get $arg1)
       (then
         (local.set $wa (call $g2w (local.get $arg1)))
         (local.set $rv (call $update_get_rect (local.get $arg0) (local.get $wa)))
+        (if (i32.and (i32.eqz (local.get $rv))
+              (i32.and (i32.eqz (global.get $code16))
+                (i32.ne (call $wnd_table_get (local.get $arg0)) (i32.const 0))))
+          (then (memory.fill (local.get $wa) (i32.const 0) (i32.const 16)))
+          (else
         (if (i32.eqz (local.get $rv))
           (then
             ;; Empty updateRgn. If paint_pending (main) or paint flag set (child),
@@ -1565,8 +1644,23 @@
             (store.field.memarg Rect right (local.get $wa) (i32.and (local.get $cs) (i32.const 0xFFFF)))
             (store.field.memarg Rect bottom (local.get $wa) (i32.shr_u (local.get $cs) (i32.const 16)))
             (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
-              (then (local.set $rv (global.get $paint_pending)))))))
+              (then (local.set $rv (global.get $paint_pending)))))))))
       (else (local.set $rv (call $update_get_rect (local.get $arg0) (i32.const 0)))))
+    ;; Snapshot the bounding RECT/result before callbacks. This query never
+    ;; validates damage; preserve the historical Win16 and invalid-HWND paths.
+    (if (i32.and (i32.ne (local.get $rv) (i32.const 0))
+          (i32.and (i32.eqz (global.get $code16))
+            (i32.and (i32.ne (call $wnd_table_get (local.get $arg0)) (i32.const 0))
+              (i32.and (i32.ne (local.get $arg2) (i32.const 0))
+                (i32.ne (i32.and (call $nc_flags_test (local.get $arg0)) (i32.const 2)) (i32.const 0))))))
+      (then
+        (local.set $hdc (call $host_alloc_window_dc (local.get $arg0) (i32.const 0)))
+        (if (local.get $hdc)
+          (then
+            (call $dc_apply_client_clip (local.get $hdc) (local.get $arg0))
+            (if (call $update_clip_dc (local.get $arg0) (local.get $hdc))
+              (then (drop (call $paint_send_erase (local.get $arg0) (local.get $hdc)))))
+            (drop (call $host_release_dc (local.get $hdc)))))))
     (i32.store offset=0 (global.get $reg_base) (local.get $rv))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
   )
@@ -2794,7 +2888,7 @@
         (if (i32.eqz (global.get $shell_hook_message))
           (then
             (global.set $shell_hook_message
-              (i32.add (i32.const 0xC000) (global.get $clipboard_fmt_counter))))))
+              (i32.add (i32.const 0xC000) (i32.atomic.load (global.get $CLIPBOARD_STATE)))))))
       (else
         (if (i32.eq (local.get $arg0) (global.get $shell_hook_hwnd))
           (then

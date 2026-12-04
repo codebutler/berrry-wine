@@ -31,6 +31,25 @@ Every tile links to that app on the live site. All screenshots are the emulator'
 
 The smoke matrix tracks 114 binaries. Its latest recorded complete run reported 81 PASS, 29 WARN/known-limited, 4 expected 16-bit skips, and no unexpected crashes. Focused tests go much deeper than that startup gate for the apps above.
 
+## Beyond the browser: native and bare metal
+
+The same WAT module also runs outside the browser. [wasm2c](https://github.com/WebAssembly/wabt/tree/main/wasm2c) turns it into C, which is linked natively into Berrry OS, a small canvas-based OS that runs as an app on macOS, iPad, Android and Kindle. It also boots on bare 32-bit x86 with no host operating system underneath: a Pentium-class kernel (no SSE) that starts in QEMU and in DOSBox-X.
+
+| | | | |
+|:-:|:-:|:-:|:-:|
+| ![Solitaire on the bare-metal kernel in QEMU, after a click dealt three cards](screenshots/readme/baremetal-qemu-sol.png) | ![Minesweeper on the bare-metal kernel in QEMU, after one click opened a region](screenshots/readme/baremetal-qemu-winmine.png) | ![Notepad on the bare-metal kernel in QEMU, three typed lines](screenshots/readme/baremetal-qemu-notepad.png) | ![Solitaire on the bare-metal kernel in DOSBox-X](screenshots/readme/baremetal-dosbox-sol.png) |
+| Solitaire, QEMU | Minesweeper, QEMU | Notepad, QEMU | Solitaire, DOSBox-X |
+
+On the bare-metal kernel:
+
+| | QEMU (TCG, no KVM) | DOSBox-X (dynamic core) |
+|---|---|---|
+| App loaded, then first frame | 1.5-1.7 s, then 0.9-1.2 s | 14-16 s, then 2.6-7 s |
+| Idle frame (guest code) | 46-61 ms (0.5-0.9 ms) | 59-172 ms (12 ms) |
+| Memory | 1.5 GB VM | 1 GB VM |
+
+The guest is linked into a 10.8 MB kernel image with bounds-checked memory, because a 32-bit kernel cannot reserve the 4 GB guard region wasm2c normally uses. Single-threaded GDI programs run on it today (Solitaire, Minesweeper, Notepad). Guest threads run as cooperative fibers, but threaded programs such as Pinball and Moorhuhn don't reach a playable screen yet. The kernel's Sound Blaster 16 and AC'97 drivers work, but the Windows programs' own sound is still silent.
+
 ## How it is different from v86, 98.js, Webamp and js-dos
 
 | Project | What it does | Berrry Wine |
@@ -82,21 +101,23 @@ node test/run.js --app=freecell --no-close --png=out.png               # render 
 
 A fresh clone carries the freely redistributable binaries only; registry apps whose files are not in the repository (Pinball, the demos) need their files placed under `test/binaries/` first.
 
-Key flags: `--trace-api` logs every Win32 call, `--trace-gdi` every drawing primitive, `--break=0xADDR` and `--break-api=Name` pause the emulator, `--input=BATCH:ACTION:ARGS` injects keys and clicks, `--threads` gives each guest thread a real worker. [CLAUDE.md](CLAUDE.md) documents the full tracing and debugging toolkit.
+Key flags: `--trace-api` logs every Win32 call, `--trace-gdi` every drawing primitive, `--break=0xADDR` and `--break-api=Name` pause the emulator, `--input=BATCH:ACTION:ARGS` injects keys and clicks, `--threads` gives each guest thread a real worker. [docs/tracing.md](docs/tracing.md) documents the full tracing and debugging toolkit, and [docs/cli-run.md](docs/cli-run.md) the runner.
 
 ## Building
 
-Requires Node.js. The project uses its own WAT compiler (`tools/build-compile-wat.js`) rather than `wat2wasm`, and writes both a tail-call build and a compatibility build:
+Requires Node.js. The source is written in WATX, WebAssembly Text extended with includes and macros, which you can try in the browser at the [WATX Playground](https://watx.berrry.app). The project builds with its own vendored WATX compiler (`tools/build-compile-wat.js`) rather than `wat2wasm`, and writes both a tail-call build and a compatibility build:
 
 ```bash
 bash tools/build.sh
 ```
 
-The build runs the gates listed in [CLAUDE.md](CLAUDE.md), concatenates `src/*.wat` in the order `src/main.watx` names, and compiles `build/wine-assembly.wasm` and `build/wine-assembly.compat.wasm`, about 1 MB each.
+The build runs the gates listed in [docs/build.md](docs/build.md), then compiles the include closure rooted at `src/main.watx` into `build/wine-assembly.wasm` and `build/wine-assembly.compat.wasm`, about 2.6 MB each.
+
+The public site, [berrry.wine](https://berrry.wine), is published on [Berrry](https://berrry.app), a platform for hosted web apps. Agents that publish or update Berrry apps follow [berrry.app/skill.md](https://berrry.app/skill.md).
 
 ## Architecture
 
-Everything that is the emulator is WAT: x86 decoding, memory management, PE, DLL and NE loading, the Win32 API, COM/OLE, DirectX, structured exception handling, window and control logic, menus, dialogs, fonts and the software rasterizer. That is about 210,000 lines across 61 source parts. The host, in JavaScript for the browser and Node.js, provides canvas presentation, file and network I/O, audio output, input and timers, and about 270,000 lines of tests and tooling.
+Everything that is the emulator is WAT: x86 decoding, memory management, PE, DLL and NE loading, the Win32 API, COM/OLE, DirectX, structured exception handling, window and control logic, menus, dialogs, fonts and the software rasterizer. That is about 420,000 lines across 152 source parts. The host, in JavaScript for the browser and Node.js, provides canvas presentation, file and network I/O, audio output, input and timers, and about 270,000 lines of tests and tooling.
 
 ```
 src/                WAT source; src/main.watx lists the compile order

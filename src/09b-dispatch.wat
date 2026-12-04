@@ -105,7 +105,7 @@
     (local $resource_pins i64) (local $return_eip i32) (local $entry_eip i32)
     (local $saved_return_eip i32)
     (local $parent_esp i32)
-    (local $entry_esp i32) (local $saved_io_retry i32)
+    (local $entry_esp i32) (local $saved_io_retry i32) (local $entry_yield i32)
     (local $resource_pin i32) (local $resource_base i32) (local $resource_rva i32)
     (local $resource_size i32) (local $resource_stride i32)
     ;; REP debugger mode has no resumable API continuation. Reject the entry
@@ -131,6 +131,7 @@
       (global.set $handler_set_eip (i32.const 1))
       (global.set $steps (i32.const 0)) (return)))
     (local.set $entry_esp (i32.load offset=16 (global.get $reg_base)))
+    (local.set $entry_yield (global.get $yield_reason))
     (local.set $return_eip (call $gl32 (i32.load offset=16 (global.get $reg_base))))
     (local.set $entry_eip (global.get $eip))
     (local.set $parent_esp (call $api_stdcall_stack_bytes
@@ -161,6 +162,27 @@
         (local.get $entry_esp)
         (i32.add (global.get $thunk_guest_base) (i32.shl (local.get $thunk_idx) (i32.const 3)))))
       (else (call $pending_dispatch_callback (local.get $entry_eip) (local.get $return_eip) (local.get $parent_esp))))
+    ;; A message wait (GetMessage/WaitMessage, yield 7) parks with its stdcall
+    ;; frame intact and EIP untouched, and the host resumes it with
+    ;; resume_message_wait + set_eip([esp]). Untouched EIP is not a guest
+    ;; value: a decoded CALL leaves the first instruction of whatever block
+    ;; made the call, which depends on where that block began -- after a uop
+    ;; program's ICHK exit it is the CALL itself (AoE 0x418732), in threaded
+    ;; code the loop head (0x418727), and $run's thunk-zone entry auto-pops it
+    ;; to the return address. So a parked batch ended at a tier-dependent EIP
+    ;; (--branch-clock --no-uop vs --uop-opt=0, AoE batch 485). Park it on the
+    ;; thunk like every other parked handler ($vblank_block, cs_wait): the
+    ;; frame says the guest is inside this call, and a re-entry from here
+    ;; re-runs the wait instead of re-pushing the arguments. Set after the
+    ;; pending bookkeeping above, which reads the untouched EIP as no transfer.
+    (if (i32.and (i32.eq (global.get $yield_reason) (i32.const 7))
+          (i32.and (i32.ne (local.get $entry_yield) (i32.const 7))
+            (i32.and (i32.ne (global.get $yield_flag) (i32.const 0))
+              (i32.eq (global.get $eip) (local.get $entry_eip)))))
+      (then
+        (global.set $eip (i32.add (global.get $thunk_guest_base)
+          (i32.shl (local.get $thunk_idx) (i32.const 3))))
+        (global.set $handler_set_eip (i32.const 1))))
     (global.set $api_io_retry (local.get $saved_io_retry))
     (call $pop_rsrc_ctx)
     (call $rsrc_release_api_pins)
@@ -1870,26 +1892,13 @@
         (call $mm_callback_finish)
         (return)))
 
-    ;; Unresolved ordinal import from a system DLL (marker "ORD\0")
-    ;; — $api_id holds the actual ordinal. Format "KERNEL32.#NNNNN" into
-    ;; the scratch buffer at 0x2DA and crash with that name so the user
-    ;; sees exactly which ordinal needs implementing.
+    ;; ORD thunk+4 is the guest diagnostic record, not an API ID.
+    ;; Its copied name preserves the originating DLL and actual ordinal.
     (if (i32.eq (local.get $name_rva) (i32.const 0x4F524400))
       (then
-        ;; Write 5 decimal digits of $api_id into buffer at WASM 0x2DA..0x2DE
-        (local.set $arg0 (local.get $api_id))
-        (i32.store8 (i32.const 0x2DE) (i32.add (i32.const 0x30) (i32.rem_u (local.get $arg0) (i32.const 10))))
-        (local.set $arg0 (i32.div_u (local.get $arg0) (i32.const 10)))
-        (i32.store8 (i32.const 0x2DD) (i32.add (i32.const 0x30) (i32.rem_u (local.get $arg0) (i32.const 10))))
-        (local.set $arg0 (i32.div_u (local.get $arg0) (i32.const 10)))
-        (i32.store8 (i32.const 0x2DC) (i32.add (i32.const 0x30) (i32.rem_u (local.get $arg0) (i32.const 10))))
-        (local.set $arg0 (i32.div_u (local.get $arg0) (i32.const 10)))
-        (i32.store8 (i32.const 0x2DB) (i32.add (i32.const 0x30) (i32.rem_u (local.get $arg0) (i32.const 10))))
-        (local.set $arg0 (i32.div_u (local.get $arg0) (i32.const 10)))
-        (i32.store8 (i32.const 0x2DA) (i32.add (i32.const 0x30) (i32.rem_u (local.get $arg0) (i32.const 10))))
-        ;; Log as a synthetic API name so --verbose/--trace-api pick it up
-        (call $host_log (i32.const 0x2D0) (i32.const 15))
-        (call $crash_unimplemented (i32.const 0x2D0))
+        (local.set $name_ptr (call $g2w (i32.add (local.get $api_id) (i32.const 4))))
+        (call $host_log (local.get $name_ptr) (call $strlen (local.get $name_ptr)))
+        (call $crash_unimplemented (local.get $name_ptr))
         (return)))
 
     ;; ── Normal API dispatch ─────────────────────────────────────

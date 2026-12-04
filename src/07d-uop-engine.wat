@@ -189,6 +189,11 @@
   ;;                                          proved in w, then $uop_sse_mem
   ;;                                          runs h at ga; a miss is a
   ;;                                          service op ($uop_sse_svc)
+  ;;  120-133, 142 native SSE register forms  (--uop-sse-native, 07e
+  ;;          d s [k]                         $uc_ssen_op) 06c's arm for the
+  ;;                                          subop, inline on the XMM file
+  ;;  134-141 native SSE memory forms         109's layout; a miss is 109's
+  ;;                                          service op
 
   ;; The main thread's arena. Each guest thread is its own instance over the
   ;; shared memory and a program names its instance's $reg_base, so every
@@ -210,7 +215,20 @@
   (global $uop_wins_off   (mut i32) (i32.const 0x000E2000)) ;; 1024 x 16 bytes, unused by compiled programs (each owns its slots)
   (global $uop_map_off    (mut i32) (i32.const 0x000E6000)) ;; 2048 sets x 2 ways x {eip, pc}
   (global $uop_ranges_off (mut i32) (i32.const 0x000EE000)) ;; 4096 x {lo, hi, pc}
-  (global $UOP_RANGES_MAX i32 (i32.const 4096))
+  (global $UOP_RANGES_MAX (mut i32) (i32.const 4096))
+  ;; A1 (--uop-opt 0x8000): the main thread's big arena. A bigger arena
+  ;; scales the range table (8192) and the start bitmap with it; a program's
+  ;; own size cap stays the 1MB arena's ($UOP_PROG_CAP), so the bit changes
+  ;; how many programs are live between flushes, never what one compiles to.
+  (global $UOP_ARENA_BIG i32 (region.addr $UOP_ARENA_BIG 0))
+  (global $UOP_ARENA_BIG_SIZE i32 (region.size $UOP_ARENA_BIG))
+  (global $UOP_PROG_CAP i32 (i32.const 0x37800))
+  ;; The biggest program the lowering places: a quarter of the code area,
+  ;; never more than a quarter of the 1MB arena's.
+  (func $uop_prog_cap (result i32)
+    (local $q i32)
+    (local.set $q (i32.shr_u (global.get $uop_code_bytes) (i32.const 2)))
+    (select (global.get $UOP_PROG_CAP) (local.get $q) (i32.gt_u (local.get $q) (global.get $UOP_PROG_CAP))))
   ;; The code-write filter, 16KB after the ranges' 4096 x 12 bytes: 2048 i64
   ;; words, one per hashed guest page, bit L set when some range recorded
   ;; since the last rebuild covers 64-byte line L of a page hashing to that
@@ -227,7 +245,7 @@
   ;; the dead header's own head EIP left in that program's padding. See
   ;; $uop_live.
   (global $uop_starts_off (mut i32) (i32.const 0x000FE000))
-  (global $UOP_STARTS_BYTES i32 (i32.const 0x2000))
+  (global $UOP_STARTS_BYTES (mut i32) (i32.const 0x2000))
   ;; A range was removed since the filter was last rebuilt, so it may hold
   ;; bits no live range owns (a conservative, not a wrong, answer).
   (global $uop_cw_stale (mut i32) (i32.const 0))
@@ -300,6 +318,264 @@
   ;; or aliased entry only costs an inline cache, never a wrong answer.
   ;; 0 turns the rule off. Cleared with the verdicts ($uop_flush_all).
   (global $uop_icg_mega (mut i32) (i32.const 32))
+  ;; ===================================================================
+  ;; --uop-opt=MASK / ?uop-opt=MASK (docs/design/uop-optimizer-pipeline.md):
+  ;; the stacked optimizer passes, one bit each, all default off. Mask 0 is
+  ;; byte-identical programs to the tier without them
+  ;; (test/test-uop-opt-identity.js). Compile-time per instance, so it is an
+  ;; inherited global (lib/worker-imports.js); the setter (07e) drops every
+  ;; program and verdict.
+  ;;   0x001 verdict map: a decline is remembered in its own table, never lost
+  ;;         to a set whose two ways are live programs
+  ;;   0x002 RET exit: a RET no call in the region names stays, as an exit
+  ;;         at the RET; REP RET (F3 C3) is RET
+  ;;   0x004 seam elision: the CALL/RET seams 79/80/87 stay in $uop_fast
+  ;;         while neither observer is armed
+  ;;   0x008 LOCK / memory XCHG as plain RMW while LOCK_MODE is 0 (stamp 1)
+  ;;   0x010 SAHF (kind 35) in the tier
+  ;;   0x020 FS: prefixed forms, with the instance's fs_base (stamp 2)
+  ;;   0x040 F1 constant lattice over the loop's registers
+  ;;   0x080 F2 read-only image loads as constants (stamps 1 and 4)
+  ;;   0x100 C1 a Jcc whose flags F1 knows becomes a JMP (needs 0x040)
+  ;;   (0x200..0x40000: docs/design/uop-optimizer-pipeline.md section 10)
+  ;;   0x80000 X87N: the x87 m32/m64 load/store/FILD/FIST(P)/arithmetic/
+  ;;         compare forms run native in $uop_fast (91-101, 105), leaving
+  ;;         06's exact state; any case 06 would treat specially goes to
+  ;;         $svc before a write (section 10.11)
+  ;; The default mask (2026-11-30 merge-stack sweep, 12 apps, two quiet
+  ;; boxes, n=6 paired; scratch/runs/20261130-merge-stack): 0x26ffdb7 =
+  ;; 0xffdb7 + the call pair 0x600000 + TLB 0x2000000. M2 (0x1000000) stays
+  ;; off. --uop-opt=0 / ?uop-opt=0 is still the tier as it was.
+  (global $uop_opt (mut i32) (i32.const 0x26ffdb7))
+  ;; The ledger (run.js prints it, $uop_opt_stat): enters falling through on
+  ;; a stale stamp, seams stepped over, service exits taken, declines the
+  ;; table answered.
+  (global $uop_opt_stampfail (mut i32) (i32.const 0))
+  (global $uop_opt_seams (mut i32) (i32.const 0))
+  (global $uop_opt_svc (mut i32) (i32.const 0))
+  (global $uop_opt_declhits (mut i32) (i32.const 0))
+  ;; 0x080 across instances. A guest store is checked against the WRITING
+  ;; instance's ranges only ($uop_code_write), so a write from another
+  ;; instance (a cooperative thread, or a Worker) to a dword one instance
+  ;; folded would kill nothing. Every program that folds therefore records
+  ;; the shared fold epoch it read its dwords under (stamp 4, block +8), its
+  ;; dwords' pages go into a shared 4096-bit page set at install, and ANY
+  ;; instance's code write, VirtualProtect or page release over a page in
+  ;; the set bumps the epoch ($uop_fold_hit) -- the folded programs of every
+  ;; instance drop at their next entry. Exact while instances interleave only
+  ;; between batches (LOCK_MODE 0, the only mode F2 folds under: 07e
+  ;; $uc_fold_ok), since a program never spans a batch. The set is never
+  ;; cleared but by set_uop_opt: a stale or aliased bit only costs a drop.
+  (global $UOP_FOLD_EPOCH i32 (region.addr $UOP_CSCRATCH 0x13900C))
+  (global $UOP_FOLD_PAGES i32 (region.addr $UOP_CSCRATCH 0x139200)) ;; 512 bytes
+  (func $uop_fold_page_mark (param $ga i32)
+    (local $p i32)
+    (local.set $p (i32.and (i32.shr_u (local.get $ga) (i32.const 12)) (i32.const 0xFFF)))
+    (drop (i32.atomic.rmw8.or_u
+      (i32.add (global.get $UOP_FOLD_PAGES) (i32.shr_u (local.get $p) (i32.const 3)))
+      (i32.shl (i32.const 1) (i32.and (local.get $p) (i32.const 7))))))
+  (func $uop_fold_page_test (param $ga i32) (result i32)
+    (local $p i32)
+    (local.set $p (i32.and (i32.shr_u (local.get $ga) (i32.const 12)) (i32.const 0xFFF)))
+    (i32.and (i32.shr_u (i32.load8_u (i32.add (global.get $UOP_FOLD_PAGES) (i32.shr_u (local.get $p) (i32.const 3))))
+                        (i32.and (local.get $p) (i32.const 7)))
+             (i32.const 1)))
+  ;; [ga, ga+len) was written, reprotected or released, by this instance or
+  ;; any other. Over 256 pages is every page of the set.
+  (func $uop_fold_hit (param $ga i32) (param $len i32)
+    (local $p i32) (local $end i32)
+    (if (i32.eqz (local.get $len)) (then (return)))
+    (local.set $end (i32.add (local.get $ga) (i32.sub (local.get $len) (i32.const 1))))
+    (if (i32.gt_u (local.get $len) (i32.const 0x100000))
+      (then (drop (i32.atomic.rmw.add (global.get $UOP_FOLD_EPOCH) (i32.const 1))) (return)))
+    (local.set $p (i32.and (local.get $ga) (i32.const 0xFFFFF000)))
+    (block $d (loop $l
+      (if (call $uop_fold_page_test (local.get $p))
+        (then (call $uop_fold_written (local.get $p))
+              (drop (i32.atomic.rmw.add (global.get $UOP_FOLD_EPOCH) (i32.const 1)))
+              (return)))
+      (br_if $d (i32.ge_u (local.get $p) (i32.and (local.get $end) (i32.const 0xFFFFF000))))
+      (local.set $p (i32.add (local.get $p) (i32.const 0x1000)))
+      (br $l))))
+  ;; The program header's stamp (+36) names what the program assumed when
+  ;; it was compiled; $th_uop_enter re-checks it and drops every program
+  ;; when it no longer holds (it changes at most a few times per process).
+  ;;   1 LOCK_MODE was 0   2 fs_base was the block's +4
+  ;;   4 the fold epoch was the block's +8
+  ;;   16 / 32 are not assumptions: S1's profile / variant ($uop_s1_pick)
+  ;;   8 the branch clock was on
+  ;; The block follows the program's window slots; header nwin (+8) has its
+  ;; top bit set when there is one ($uop_stamp_at).
+  (func $uop_stamp_at (param $op i32) (result i32)
+    (i32.add (i32.load offset=12 (local.get $op))
+             (i32.shl (i32.and (i32.load offset=8 (local.get $op)) (i32.const 0xFFFF)) (i32.const 4))))
+  (func $uop_hdr_bad (param $op i32) (result i32)
+    (local $s i32) (local $b i32)
+    (local.set $b (call $uop_stamp_at (local.get $op)))
+    (local.set $s (i32.load (local.get $b)))
+    (i32.or
+      (i32.or
+        (i32.and (i32.ne (i32.and (local.get $s) (i32.const 1)) (i32.const 0))
+                 (i32.ne (i32.load (global.get $LOCK_MODE)) (i32.const 0)))
+        (i32.and (i32.ne (i32.and (local.get $s) (i32.const 2)) (i32.const 0))
+                 (i32.ne (global.get $fs_base) (i32.load offset=4 (local.get $b)))))
+      (i32.or
+        (i32.and (i32.ne (i32.and (local.get $s) (i32.const 4)) (i32.const 0))
+                 (i32.ne (i32.load (global.get $UOP_FOLD_EPOCH)) (i32.load offset=8 (local.get $b))))
+        (i32.and (i32.ne (i32.and (local.get $s) (i32.const 8)) (i32.const 0))
+                 (i32.eqz (global.get $branch_clock))))))
+  ;; 0x080: 64 direct-mapped pages a guest store reached since the mask was
+  ;; set (page | 1), process-wide in $UOP_CSCRATCH's free 0x139100..0x139200,
+  ;; written by any instance ($uop_fold_hit too); an aliased entry only costs
+  ;; a fold.
+  (global $UOP_FOLD_WRITTEN i32 (region.addr $UOP_CSCRATCH 0x139100))
+  (func $uop_fold_wslot (param $ga i32) (result i32)
+    (i32.add (global.get $UOP_FOLD_WRITTEN)
+             (i32.and (i32.shr_u (local.get $ga) (i32.const 10)) (i32.const 0xFC))))
+  (func $uop_fold_written (param $ga i32)
+    (i32.store (call $uop_fold_wslot (local.get $ga))
+               (i32.or (i32.and (local.get $ga) (i32.const 0xFFFFF000)) (i32.const 1))))
+  (func $uop_fold_was_written (param $ga i32) (result i32)
+    (i32.eq (i32.load (call $uop_fold_wslot (local.get $ga)))
+            (i32.or (i32.and (local.get $ga) (i32.const 0xFFFFF000)) (i32.const 1))))
+  ;; 0x001: 256 direct-mapped declined EIPs in the windows area's free
+  ;; 0x3C00..0x4000 (the megamorphic table ends at 0x3C00). An aliased entry
+  ;; only costs a compile; cleared with the verdicts ($uop_flush_all).
+  (func $uop_decl_slot (param $eip i32) (result i32)
+    (i32.add (i32.add (global.get $uop_arena) (global.get $uop_wins_off))
+      (i32.add (i32.const 0x3C00)
+        (i32.shl (i32.shr_u (i32.mul (local.get $eip) (i32.const 0x9E3779B1)) (i32.const 24))
+                 (i32.const 2)))))
+  ;; ---- S1 (0x200): value-specialised variants --------------------------
+  ;; A program the compiler gave wish registers (07e $uc_s1_wish: live-in
+  ;; registers it loads through) has a 48-byte assumption block, stamp 16:
+  ;;   +12 r0 | r1<<8 | nwish<<16 | megamorphic<<24
+  ;;   +16/+20 r0's Misra-Gries candidate and net count, +24/+28 r1's
+  ;;   +32 samples this window  +36 first variant  +40 variants
+  ;;   +44 windows that found no dominant read-only value
+  ;; A variant (stamp 32) is the same head compiled with one register known
+  ;; (07e $uc_seed_r/$uc_seed_v): +12 that register, +16 its value, +36 the
+  ;; next variant. The generic program keeps every statistic; a variant is
+  ;; reached only through it (a flush, a kill of the generic program or its
+  ;; retirement leaves the variants unreachable), and is entered only when
+  ;; its register holds the value it was compiled for.
+  (global $uop_opt_variants (mut i32) (i32.const 0))
+  (global $uop_opt_mega (mut i32) (i32.const 0))
+  (global $uop_opt_vhits (mut i32) (i32.const 0))
+  (global $UOP_S1_MAXV i32 (i32.const 3))
+  (global $UOP_S1_WINDOW i32 (i32.const 64))
+  ;; The program to run for generic program g: a variant whose guard holds,
+  ;; else g after a profiling sample. 0: g died compiling a variant (a flush).
+  (func $uop_s1_pick (param $g i32) (result i32)
+    (local $b i32) (local $v i32) (local $vb i32) (local $w i32) (local $k i32)
+    (local $r i32) (local $x i32) (local $c i32) (local $best i32) (local $bv i32) (local $bc i32)
+    (local $pc i32) (local $dup i32)
+    (local.set $b (call $uop_stamp_at (local.get $g)))
+    (if (i32.eqz (i32.and (i32.load (local.get $b)) (i32.const 16))) (then (return (local.get $g))))
+    (local.set $v (i32.load offset=36 (local.get $b)))
+    (block $vd (loop $vl
+      (br_if $vd (i32.eqz (local.get $v)))
+      (local.set $vb (call $uop_stamp_at (local.get $v)))
+      (if (i32.and (call $uop_live (local.get $v))
+                   (i32.eq (call $get_reg (i32.load offset=12 (local.get $vb))) (i32.load offset=16 (local.get $vb))))
+        (then (if (i32.eqz (call $uop_hdr_bad (local.get $v)))
+                (then (global.set $uop_opt_vhits (i32.add (global.get $uop_opt_vhits) (i32.const 1)))
+                      (return (local.get $v))))))
+      (local.set $v (i32.load offset=36 (local.get $vb)))
+      (br $vl)))
+    (local.set $w (i32.load offset=12 (local.get $b)))
+    (if (i32.and (local.get $w) (i32.const 0xFF000000)) (then (return (local.get $g))))
+    ;; one sample per wished register
+    (block $sd (loop $sl
+      (br_if $sd (i32.ge_u (local.get $k) (i32.and (i32.shr_u (local.get $w) (i32.const 16)) (i32.const 0xFF))))
+      (local.set $r (i32.and (i32.shr_u (local.get $w) (i32.shl (local.get $k) (i32.const 3))) (i32.const 7)))
+      (local.set $x (call $get_reg (local.get $r)))
+      (local.set $vb (i32.add (local.get $b) (i32.add (i32.const 16) (i32.shl (local.get $k) (i32.const 3)))))
+      (local.set $c (i32.load offset=4 (local.get $vb)))
+      (if (i32.eq (i32.load (local.get $vb)) (local.get $x))
+        (then (i32.store offset=4 (local.get $vb) (i32.add (local.get $c) (i32.const 1))))
+        (else (if (i32.eqz (local.get $c))
+                (then (i32.store (local.get $vb) (local.get $x)) (i32.store offset=4 (local.get $vb) (i32.const 1)))
+                (else (i32.store offset=4 (local.get $vb) (i32.sub (local.get $c) (i32.const 1)))))))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $sl)))
+    (i32.store offset=32 (local.get $b) (i32.add (i32.load offset=32 (local.get $b)) (i32.const 1)))
+    (if (i32.lt_u (i32.load offset=32 (local.get $b)) (global.get $UOP_S1_WINDOW)) (then (return (local.get $g))))
+    ;; a window is complete: the register with the strongest dominant value
+    ;; in a read-only section that no variant already has
+    (i32.store offset=32 (local.get $b) (i32.const 0))
+    (local.set $best (i32.const -1))
+    (local.set $k (i32.const 0))
+    (block $dd (loop $dl
+      (br_if $dd (i32.ge_u (local.get $k) (i32.and (i32.shr_u (local.get $w) (i32.const 16)) (i32.const 0xFF))))
+      (local.set $vb (i32.add (local.get $b) (i32.add (i32.const 16) (i32.shl (local.get $k) (i32.const 3)))))
+      (local.set $r (i32.and (i32.shr_u (local.get $w) (i32.shl (local.get $k) (i32.const 3))) (i32.const 7)))
+      (local.set $x (i32.load (local.get $vb)))
+      (local.set $c (i32.load offset=4 (local.get $vb)))
+      (local.set $dup (i32.const 0))
+      (local.set $v (i32.load offset=36 (local.get $b)))
+      (block $ud (loop $ul
+        (br_if $ud (i32.eqz (local.get $v)))
+        (local.set $pc (call $uop_stamp_at (local.get $v)))
+        (if (i32.and (i32.eq (i32.load offset=12 (local.get $pc)) (local.get $r))
+                     (i32.eq (i32.load offset=16 (local.get $pc)) (local.get $x)))
+          (then (local.set $dup (i32.const 1))))
+        (local.set $v (i32.load offset=36 (local.get $pc)))
+        (br $ul)))
+      (if (i32.and (i32.and (i32.ge_u (local.get $c) (i32.shr_u (global.get $UOP_S1_WINDOW) (i32.const 2)))
+                            (i32.gt_s (local.get $c) (local.get $bc)))
+                   (i32.and (i32.eqz (local.get $dup)) (i32.ne (call $uc_ro_addr (local.get $x)) (i32.const 0))))
+        (then (local.set $best (local.get $r)) (local.set $bv (local.get $x)) (local.set $bc (local.get $c))))
+      (i32.store offset=4 (local.get $vb) (i32.const 0))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $dl)))
+    (if (i32.lt_s (local.get $best) (i32.const 0))
+      (then
+        (i32.store offset=44 (local.get $b) (i32.add (i32.load offset=44 (local.get $b)) (i32.const 1)))
+        (if (i32.ge_u (i32.load offset=44 (local.get $b)) (i32.const 4))
+          (then (call $uop_s1_mega (local.get $b))))
+        (return (local.get $g))))
+    (if (i32.ge_u (i32.load offset=40 (local.get $b)) (global.get $UOP_S1_MAXV))
+      (then (call $uop_s1_mega (local.get $b)) (return (local.get $g))))
+    (global.set $uc_seed_r (local.get $best))
+    (global.set $uc_seed_v (local.get $bv))
+    (local.set $pc (call $uop_compile (i32.load offset=4 (local.get $g))))
+    (global.set $uc_seed_r (i32.const -1))
+    ;; a flush made room for it: g is gone, and so is its block
+    (if (i32.eqz (call $uop_live (local.get $g))) (then (return (i32.const 0))))
+    (if (i32.le_u (local.get $pc) (i32.const 1))
+      (then (if (i32.eqz (local.get $pc)) (then (call $uop_s1_mega (local.get $b))))
+            (return (local.get $g))))
+    ;; linked like an install, but not into the map
+    (i32.store (local.get $pc) (global.get $uop_gen))
+    (i32.store offset=4 (local.get $pc) (i32.load offset=4 (local.get $g)))
+    (local.set $vb (call $uop_start_byte (local.get $pc)))
+    (if (local.get $vb)
+      (then (i32.store8 (local.get $vb)
+              (i32.or (i32.load8_u (local.get $vb)) (call $uop_start_bit (local.get $pc))))))
+    (local.set $vb (call $uop_stamp_at (local.get $pc)))
+    (i32.store offset=36 (local.get $vb) (i32.load offset=36 (local.get $b)))
+    (i32.store offset=36 (local.get $b) (local.get $pc))
+    (i32.store offset=40 (local.get $b) (i32.add (i32.load offset=40 (local.get $b)) (i32.const 1)))
+    (global.set $uop_opt_variants (i32.add (global.get $uop_opt_variants) (i32.const 1)))
+    ;; census 19: head, register, value, folded loads | decided Jccs << 16
+    (if (global.get $uop_census)
+      (then (call $uop_census_ev (i32.const 19) (i32.load offset=4 (local.get $g)) (local.get $best) (local.get $bv)
+              (i32.or (global.get $uc_n_fold) (i32.shl (global.get $uc_n_cfold) (i32.const 16))))))
+    (local.get $g))
+  (func $uop_s1_mega (param $b i32)
+    (if (i32.eqz (i32.and (i32.load offset=12 (local.get $b)) (i32.const 0xFF000000)))
+      (then (global.set $uop_opt_mega (i32.add (global.get $uop_opt_mega) (i32.const 1)))
+            (i32.store offset=12 (local.get $b) (i32.or (i32.load offset=12 (local.get $b)) (i32.const 0x01000000))))))
+  (func (export "uop_opt_stat") (param $k i32) (result i32)
+    (if (i32.eq (local.get $k) (i32.const 11)) (then (return (global.get $uop_opt_variants))))
+    (if (i32.eq (local.get $k) (i32.const 12)) (then (return (global.get $uop_opt_mega))))
+    (if (i32.eq (local.get $k) (i32.const 13)) (then (return (global.get $uop_opt_vhits))))
+    (if (i32.eqz (local.get $k)) (then (return (global.get $uop_opt_stampfail))))
+    (if (i32.eq (local.get $k) (i32.const 1)) (then (return (global.get $uop_opt_seams))))
+    (if (i32.eq (local.get $k) (i32.const 2)) (then (return (global.get $uop_opt_svc))))
+    (if (i32.eq (local.get $k) (i32.const 3)) (then (return (global.get $uop_opt_declhits))))
+    (call $uc_opt_stat (i32.sub (local.get $k) (i32.const 4))))
   (global $uop_icg_retire (mut i32) (i32.const 0))
   (global $uop_icg_megas (mut i32) (i32.const 0))
   (global $uop_icg_mkills (mut i32) (i32.const 0))
@@ -528,7 +804,7 @@
   ;; again -- the error only ever runs toward re-guarding.
   (func $uop_windows_reset (param $op i32) (param $ep i32)
     (local $w i32) (local $n i32)
-    (local.set $n (i32.load offset=8 (local.get $op)))
+    (local.set $n (i32.and (i32.load offset=8 (local.get $op)) (i32.const 0xFFFF)))
     (local.set $w (i32.load offset=12 (local.get $op)))
     (block $d (loop $l
       (br_if $d (i32.eqz (local.get $n)))
@@ -552,7 +828,27 @@
                   (i32.const 0x1000))
       (then (return (i32.const 0))))
     (if (i32.ne (global.get $uop_rg_mask) (i32.const 0xFFFFF000))
-      (then (return_call $uop_reguard_wide (local.get $w) (local.get $pg))))
+      (then
+        ;; --uop-reguard-lazy: widen only on evidence of a walk -- the slot's
+        ;; window is one page in the same span-aligned block, or the missed
+        ;; page touches either end of the window. Anything else (a poisoned
+        ;; slot, an object somewhere else in a sparse heap) proves its one
+        ;; page, so a short routine that touches a different heap block on
+        ;; every entry stops paying a 16-page proof it throws away.
+        (if (i32.eqz (global.get $uop_rg_lazy))
+          (then (return_call $uop_reguard_wide (local.get $w) (local.get $pg))))
+        ;; --uop-reguard-lazy=sparse (2): lazy only for a page outside the
+        ;; direct window (the sparse VirtualAlloc heap, where GM7's re-guards
+        ;; land); image and direct-window pages keep the wide proof, since
+        ;; lazy there cost Diablo +13% (more kills and recompiles).
+        (if (i32.and (i32.eq (global.get $uop_rg_lazy) (i32.const 2))
+                     (i32.lt_u (i32.add (i32.sub (local.get $pg) (global.get $image_base))
+                                        (global.get $GUEST_BASE))
+                               (region.end $DIRECT_WINDOW)))
+          (then (return_call $uop_reguard_wide (local.get $w) (local.get $pg))))
+        (if (call $uop_rg_walking (local.get $w) (local.get $pg))
+          (then (return_call $uop_reguard_wide (local.get $w) (local.get $pg))))
+        (global.set $uop_rg_lazy_one (i32.add (global.get $uop_rg_lazy_one) (i32.const 1)))))
     (call $uop_window_set (local.get $w) (local.get $pg) (i32.const 0x1000)
       (i32.load offset=12 (local.get $w))))
 
@@ -569,11 +865,51 @@
   ;; epoch rules are unchanged: nothing it relied on can change without a
   ;; $uop_win_bump.
   (global $uop_rg_mask (mut i32) (i32.const 0xFFFF0000))
+  ;; --uop-reguard-lazy (off by default) and the re-guards it kept to one page
+  (global $uop_rg_lazy (mut i32) (i32.const 0))
+  (global $uop_rg_lazy_one (mut i32) (i32.const 0))
+  ;; Slot $w missed on page $pg: is it walking? Its window (+0 lo, +4 span;
+  ;; a poisoned slot's span is under a page) is one page in $pg's block, or
+  ;; $pg is the page just past either end.
+  (func $uop_rg_walking (param $w i32) (param $pg i32) (result i32)
+    (local $lo i32) (local $sp i32)
+    (local.set $lo (i32.load (local.get $w)))
+    (local.set $sp (i32.load offset=4 (local.get $w)))
+    (if (i32.lt_u (local.get $sp) (i32.const 0x1000)) (then (return (i32.const 0))))
+    (i32.or
+      (i32.and (i32.eq (local.get $sp) (i32.const 0x1000))
+               (i32.eq (i32.and (local.get $lo) (global.get $uop_rg_mask))
+                       (i32.and (local.get $pg) (global.get $uop_rg_mask))))
+      (i32.or (i32.eq (local.get $pg) (i32.add (local.get $lo) (local.get $sp)))
+              (i32.eq (i32.add (local.get $pg) (i32.const 0x1000)) (local.get $lo)))))
+  (func (export "set_uop_reguard_lazy") (param $on i32) (global.set $uop_rg_lazy (local.get $on)))
+  (func (export "uop_rg_lazy_one") (result i32) (global.get $uop_rg_lazy_one))
+  ;; ---- --uop-opt 0x2000000 TLB: proved 64KB blocks, reused inline ----
+  ;; A re-guard that proved a whole 64KB block (the common case on
+  ;; Spelunky: 16.0 pages per re-guard, docs/design/uop-optimizer-pipeline.md
+  ;; 10.8) leaves {block|1, delta, rw, epoch} in a 16-entry direct-mapped
+  ;; table in this arena's windows area (+0x2E00, block bits 16-19). A later
+  ;; window miss in $uop_fast whose block is there, proved under the current
+  ;; $UOP_WIN_EPOCH and for writes if the slot writes, installs that window
+  ;; and re-runs the op without leaving $uop_fast. The proof is the one
+  ;; $uop_reguard_wide would make again: everything it read bumps the epoch.
+  (global $uop_tlb_fills (mut i32) (i32.const 0))
+  (global $uop_tlb_hits (mut i32) (i32.const 0))
+  (func $uop_tlb_slot (param $ga i32) (result i32)
+    (i32.add (i32.add (global.get $uop_arena) (global.get $uop_wins_off))
+             (i32.add (i32.const 0x2E00) (i32.and (i32.shr_u (local.get $ga) (i32.const 12)) (i32.const 0xF0)))))
+  (func (export "uop_tlb_stat") (param $k i32) (result i32)
+    (if (i32.eqz (local.get $k)) (then (return (global.get $uop_tlb_fills))))
+    (if (i32.eq (local.get $k) (i32.const 1)) (then (return (global.get $uop_tlb_hits))))
+    (global.get $uop_reguards))
   (global $uop_rg_pages (mut i32) (i32.const 0))   ;; pages proved by wide re-guards
   (global $uop_rg_nonadj (mut i32) (i32.const 0))  ;; growth stopped at a non-adjacent backing page
   (func $uop_reguard_wide (param $w i32) (param $pg i32) (result i32)
     (local $rw i32) (local $wa i32) (local $lo i32) (local $hi i32)
-    (local $blo i32) (local $bhi i32)
+    (local $blo i32) (local $bhi i32) (local $ep i32) (local $t i32)
+    ;; the epoch the proof below is made under (read first: a bump racing it
+    ;; leaves an older stamp on the TLB entry, which then never hits)
+    (local.set $ep (i32.load (global.get $UOP_WIN_EPOCH)))
     (local.set $rw (i32.load offset=12 (local.get $w)))
     (if (i32.eqz (call $uop_window_set (local.get $w) (local.get $pg) (i32.const 0x1000)
                    (local.get $rw)))
@@ -591,7 +927,17 @@
           (local.get $rw))
       (then
         (local.set $lo (local.get $blo))
-        (local.set $hi (local.get $bhi)))
+        (local.set $hi (local.get $bhi))
+        ;; --uop-opt 0x2000000 TLB: remember the proved 64KB block
+        (if (i32.and (i32.ne (i32.and (global.get $uop_opt) (i32.const 0x2000000)) (i32.const 0))
+                     (i32.eq (global.get $uop_rg_mask) (i32.const 0xFFFF0000)))
+          (then
+            (local.set $t (call $uop_tlb_slot (local.get $blo)))
+            (i32.store offset=4 (local.get $t) (i32.load offset=8 (local.get $w)))
+            (i32.store offset=8 (local.get $t) (i32.ne (local.get $rw) (i32.const 0)))
+            (i32.store offset=12 (local.get $t) (local.get $ep))
+            (i32.store (local.get $t) (i32.or (local.get $blo) (i32.const 1)))
+            (global.set $uop_tlb_fills (i32.add (global.get $uop_tlb_fills) (i32.const 1))))))
       (else (call $uop_rg_grow (local.get $pg) (local.get $wa) (local.get $blo)
                 (local.get $bhi) (local.get $rw))
         (local.set $lo (global.get $uop_rg_lo))
@@ -1152,18 +1498,40 @@
     (call $uop_sse_mem (i32.load offset=4 (local.get $pc)) (i32.shr_u (local.get $sc) (i32.const 8)) (local.get $ga))
     (i32.add (local.get $pc) (i32.const 32)))
 
-  (global $uop_io_kind   (mut i32) (i32.const 0)) ;; 0 exited, 1 service op at pc, 2 window miss
+  ;; bit (op - 111) set: a service op $uop_cold_op runs (111 112 122-126
+  ;; 128 129 132 141)
+  (defmacro (uop-cold-ops) (i32.const 0x4026F803))
+  (global $uop_io_kind   (mut i32) (i32.const 0)) ;; 0 exited, 1 service op at pc, 2 window miss, 3 EXITR's chain
   (global $uop_io_budget (mut i32) (i32.const 0))
   (global $uop_io_ga     (mut i32) (i32.const 0))
   (global $uop_io_w      (mut i32) (i32.const 0))
   (func $uop_run (param $pc i32) (param $budget i32) (result i32)
     (local $op i32)
+    ;; Uop CALL/RET seam elision and EXITR are not covered by v1. Fail closed
+    ;; without affecting compilation, entry, service exits or return chaining.
+    (call $committed_return_unsupported (i32.const 1))
     (global.set $pending_seen (i32.const 1))
     (loop $L
       (local.set $pc (call $uop_fast (local.get $pc) (local.get $budget)))
       (local.set $budget (global.get $uop_io_budget))
       (if (i32.eqz (global.get $uop_io_kind)) (then (return (local.get $budget))))
+      ;; 3: 113 EXITR left with $eip set and a block charged; the program
+      ;; compiled there that its enter op would run ($uop_ret_chain), or out.
+      (if (i32.eq (global.get $uop_io_kind) (i32.const 3))
+        (then
+          (global.set $uop_io_kind (i32.const 0))
+          (local.set $pc (call $uop_ret_chain (global.get $eip)))
+          (if (local.get $pc) (then (br $L)))
+          (return (local.get $budget))))
       (local.set $op (i32.load (local.get $pc)))
+      ;; A $uop_fast arm moved out for its call ($uop_cold_op): not a
+      ;; service exit, so not counted as one.
+      (if (i32.and (i32.eq (global.get $uop_io_kind) (i32.const 1))
+                   (i32.lt_u (i32.sub (local.get $op) (i32.const 111)) (i32.const 31)))
+        (then
+          (if (i32.and (i32.shr_u (uop-cold-ops) (i32.sub (local.get $op) (i32.const 111))) (i32.const 1))
+            (then (local.set $pc (call $uop_cold_op (local.get $pc))) (br $L)))))
+      (global.set $uop_opt_svc (i32.add (global.get $uop_opt_svc) (i32.const 1)))
       (if (i32.eq (global.get $uop_io_kind) (i32.const 2))
         (then
           (if (call $uop_reguard (global.get $uop_io_w) (global.get $uop_io_ga)
@@ -1194,8 +1562,43 @@
                                              (i32.eq (local.get $op) (i32.const 16)))
                       (then (i32.const 24)) (else (i32.const 20))))))))
           (br $L)))
+      ;; 147-149: the call-chain service ops (--uop-opt 0x200000, census)
+      (if (i32.lt_u (i32.sub (local.get $op) (i32.const 147)) (i32.const 4))
+        (then
+          (if (i32.eq (local.get $op) (i32.const 147))
+            (then (call $uop_xtag (local.get $pc))
+                  (local.set $pc (i32.add (local.get $pc) (i32.const 16))) (br $L)))
+          ;; 149 ICHK v x: a target threaded code would not simply jump to
+          ;; leaves at the call itself, before the push
+          (if (i32.eq (local.get $op) (i32.const 149))
+            (then
+              (local.set $pc
+                (if (result i32) (call $uop_icall_refused (i32.load (i32.load offset=4 (local.get $pc))))
+                  (then (i32.load offset=8 (local.get $pc)))
+                  (else (i32.add (local.get $pc) (i32.const 12)))))
+              (br $L)))
+          ;; 148 EXITC / 150 EXITI: the transfer EXITR makes for a RET, for
+          ;; a CALL (the push is done; EXITI runs the CALL seam itself)
+          (global.set $eip
+            (if (result i32) (i32.eq (local.get $op) (i32.const 148))
+              (then (i32.load offset=4 (local.get $pc)))
+              (else (i32.load (i32.load offset=4 (local.get $pc))))))
+          ;; (EXITI with nx 0 is a class-5 jmp r/m: nothing was pushed)
+          (if (i32.and (i32.eq (local.get $op) (i32.const 150))
+                       (i32.ne (i32.load offset=8 (local.get $pc)) (i32.const 0)))
+            (then (call $pending_push (global.get $eip) (i32.load offset=8 (local.get $pc))
+                        (i32.load offset=16 (global.get $reg_base)))))
+          (global.set $uop_io_kind (i32.const 0))
+          (if (i32.le_s (local.get $budget) (i32.const 0))
+            (then (global.set $uop_bexit (i32.const 1)) (return (i32.const 0))))
+          (local.set $budget (i32.sub (local.get $budget) (i32.const 1)))
+          (local.set $op (call $uop_call_chain (local.get $pc)))
+          (if (local.get $op) (then (local.set $pc (local.get $op)) (br $L)))
+          (return (local.get $budget))))
       ;; 109 / 110 an SSE memory form whose window missed
-      (if (i32.lt_u (i32.sub (local.get $op) (i32.const 109)) (i32.const 2))
+      (if (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 109)) (i32.const 2))
+                  ;; 134-141 a native SSE memory form (109's layout)
+                  (i32.lt_u (i32.sub (local.get $op) (i32.const 134)) (i32.const 8)))
         (then (local.set $pc (call $uop_sse_svc (local.get $pc))) (br $L)))
       ;; 88-90 the generic x87 service ops, 91-107 a native x87 op its fast
       ;; arm declined
@@ -1271,24 +1674,30 @@
       (br $L))
     (unreachable))
 
-  ;; ---- native x87 (ops 91-107, 07e $uc_x87_native) -----------------------
+  ;; ---- native x87 (ops 91-107, 07e $uc_x87_native_op, --uop-opt 0x80000) --
   ;; The hot x87 forms run here on the per-thread register file ($fpu_base,
-  ;; physical slot p at +p*8) and the $fpu_top / $fpu_tag / $fpu_sw /
-  ;; $fpu_cw globals, computing exactly what 06's $fpu_exec_mem /
-  ;; $fpu_exec_reg compute: the same f64 operations on the same operands in
-  ;; the same order, FMUL through $fpu_mul's PC24 rounding, FIST through
-  ;; $fpu_round's RC modes. Every case 06 handles in a way these arms do not
-  ;; -- a stack overflow or underflow (IE|SF), any exact-integer shadow
-  ;; ($fpu_raw_tag non-zero: FILD m64's payloads), an unordered compare, a
-  ;; zero divisor where $fpu_arith raises ZE, an integer store out of range
-  ;; or NaN, a memory access outside the op's window -- is decided BEFORE
-  ;; anything is written and goes to $svc, where $uop_run's $uop_x87 runs the
-  ;; whole instruction through 06 (and re-guards or exits on a window miss).
-  ;; So the fallback sees exactly the state the instruction began with, and
-  ;; $fpu_set_exc is only ever called by 06.
+  ;; physical slot p at +p*8, the exact-integer shadow at +64+p*8), the
+  ;; 80-bit image ($mmx_base mantissa, $fpu_image_base sign/exponent and
+  ;; valid mask) and the $fpu_top / $fpu_tag / $fpu_raw_tag / $fpu_sw /
+  ;; $fpu_cw globals, leaving exactly what 06's $fpu_exec_mem /
+  ;; $fpu_exec_reg leave: the same f64 operations on the same operands in
+  ;; the same order, every write's shadow cleared and image re-derived as
+  ;; $fpu_set does, the compares on the images as $phys80_compare, FIST(P)
+  ;; on the image as $phys80_fist (RC, C1, PE). Every case 06 handles in a
+  ;; way these arms do not -- a stack overflow or underflow (IE|SF), a
+  ;; compare $phys80_compare would not answer (an empty or un-imaged
+  ;; operand, NaN, infinity, a denormal, a non-canonical image), a zero
+  ;; divisor where $fpu_arith raises ZE, FMUL under PC=24 ($fpu_mul), a FIST
+  ;; that is invalid or raises PE under --trace-fpu, a memory access outside
+  ;; the op's window -- is decided BEFORE anything is written and goes to
+  ;; $svc, where $uop_run's $uop_x87 runs the whole instruction through 06
+  ;; (and re-guards or exits on a window miss). So the fallback sees exactly
+  ;; the state the instruction began with, and $fpu_set_exc (whose trace
+  ;; hook calls the host) is only ever called by 06. No arm calls anything.
   ;;
   ;; Code word: bits 0-15 88-90's code (size<<12 | group<<8 | reg<<4 | rm),
-  ;; for $uop_x87. Above it, the fast arm's: 94-97 bit 16 = pop. 98/99/105
+  ;; for $uop_x87. Above it, the fast arm's: 94-96 bit 16 = pop, 93 bit 16 =
+  ;; FILD m64. 98/99/105
   ;; (the arithmetic and compare core $xar): bits 16-18 kind (0 add, 1 mul,
   ;; 2 sub, 3 div, 4 compare), 19 swap (x, y = ST(0), other unless set:
   ;; then y, x), 20 ZE (a zero divisor raises ZE, $fpu_arith's forms), 21 the
@@ -1315,49 +1724,1138 @@
             (i32.lt_u (local.get $v) $N))))
   (defmacro (ux-wa)
     (i32.add (local.get $ga) (i32.load offset=8 (local.get $w))))
-  ;; TOP and the tag byte into $t / $k; non-zero while any exact shadow is
-  ;; live (06 would move or drop it: this file never touches it).
-  (defmacro (ux-state-bad)
+  ;; Native SSE operands: a register form's d / s XMM byte offsets, a memory
+  ;; form's XMM register (code bits 4-6), as addresses in the XMM file.
+  (defmacro (ux-xd)
+    (i32.add (global.get $xmm_base) (i32.load offset=4 (local.get $pc))))
+  (defmacro (ux-xs)
+    (i32.add (global.get $xmm_base) (i32.load offset=8 (local.get $pc))))
+  (defmacro (ux-xm)
+    (i32.add (global.get $xmm_base) (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 0x70))))
+  ;; lane 0 of the register at $n op= B (an f32), op the subop K: 10 add,
+  ;; 11 mul, 13 div, else (14) sub -- 06c's dedicated scalar handlers.
+  (defmacro (ux-ss-arith $K $B)
+    (local.set $k $K)
+    (local.set $fs $B)
+    (f32.store (local.get $n)
+      (if (result f32) (i32.eq (local.get $k) (i32.const 10))
+        (then (f32.add (f32.load (local.get $n)) (local.get $fs)))
+        (else (if (result f32) (i32.eq (local.get $k) (i32.const 11))
+          (then (f32.mul (f32.load (local.get $n)) (local.get $fs)))
+          (else (if (result f32) (i32.eq (local.get $k) (i32.const 13))
+            (then (f32.div (f32.load (local.get $n)) (local.get $fs)))
+            (else (f32.sub (f32.load (local.get $n)) (local.get $fs))))))))))
+  ;; ---- --uop-opt 0x80000 X87N: the exact native x87 arms ----
+  ;; What 06's $fpu_set / $fpu_push / $fpu_pop / $fpu_raw_set leave, written
+  ;; out call-free. A write to physical slot P stores the f64, drops P's
+  ;; exact-integer shadow, tags P valid and publishes the 80-bit image
+  ;; $phys80_materialize would derive from the f64 (or, for FILD m64, from
+  ;; the shadow), so FXAM, FSTP m80, FNSAVE, FIST and the compares read the
+  ;; image the service path would have left. Locals $xe $xs $xm (i32) and
+  ;; $x $q (i64) are the macros' scratch.
+  (defmacro (ux-img-pub)            ;; mantissa $x, sign/exponent $xs into slot $xe
+    (i64.store (i32.add (global.get $mmx_base) (i32.shl (local.get $xe) (i32.const 3))) (local.get $x))
+    (i32.store16 (i32.add (global.get $fpu_image_base) (i32.shl (local.get $xe) (i32.const 1))) (local.get $xs))
+    (i32.store offset=16 (global.get $fpu_image_base)
+      (i32.or (i32.load offset=16 (global.get $fpu_image_base)) (i32.shl (i32.const 1) (local.get $xe)))))
+  ;; f64 V into slot P as $fpu_set does: value, shadow cleared, tag, image
+  (defmacro (ux-wr $P $V)
+    (local.set $xe $P)
+    (f64.store (ux-slot (local.get $xe)) $V)
+    (global.set $fpu_raw_tag (i32.and (global.get $fpu_raw_tag) (i32.xor (i32.const 0xFF) (i32.shl (i32.const 1) (local.get $xe)))))
+    (global.set $fpu_tag (i32.or (global.get $fpu_tag) (i32.shl (i32.const 1) (local.get $xe))))
+    (local.set $x (i64.load (ux-slot (local.get $xe))))
+    (local.set $xs (i32.and (i32.wrap_i64 (i64.shr_u (local.get $x) (i64.const 48))) (i32.const 0x8000)))
+    (local.set $xm (i32.and (i32.wrap_i64 (i64.shr_u (local.get $x) (i64.const 52))) (i32.const 2047)))
+    (local.set $x (i64.and (local.get $x) (i64.const 0xFFFFFFFFFFFFF)))
+    (if (local.get $xm)
+      (then
+        (local.set $x (i64.or (i64.const 0x8000000000000000) (i64.shl (local.get $x) (i64.const 11))))
+        (local.set $xs (i32.or (local.get $xs)
+          (select (i32.const 32767) (i32.add (local.get $xm) (i32.const 15360)) (i32.eq (local.get $xm) (i32.const 2047))))))
+      (else
+        (if (i64.ne (local.get $x) (i64.const 0))
+          (then
+            (local.set $q (i64.clz (local.get $x)))
+            (local.set $x (i64.shl (local.get $x) (local.get $q)))
+            (local.set $xs (i32.or (local.get $xs) (i32.sub (i32.const 15372) (i32.wrap_i64 (local.get $q)))))))))
+    (ux-img-pub))
+  ;; A push may go ahead: ST(7) (slot $p, the new TOP) empty, else 06's IE|SF
+  (defmacro (ux-npush-bad)
+    (block (result i32)
+    (local.set $p (i32.and (i32.sub (global.get $fpu_top) (i32.const 1)) (i32.const 7)))
+    (i32.and (i32.shr_u (global.get $fpu_tag) (local.get $p)) (i32.const 1))))
+  ;; ST(0) tagged valid (into $t): a pop raises nothing
+  (defmacro (ux-npop-bad)
     (block (result i32)
     (local.set $t (global.get $fpu_top))
-    (local.set $k (global.get $fpu_tag))
-    (global.get $fpu_raw_tag)))
-  ;; A push may go ahead: no shadow, and ST(7) (slot $p, the new TOP) empty.
-  (defmacro (ux-push-bad)
+    (i32.eqz (i32.and (i32.shr_u (global.get $fpu_tag) (local.get $t)) (i32.const 1)))))
+  ;; $fpu_pop's state change on slot $t (value and image stay)
+  (defmacro (ux-npop)
+    (global.set $fpu_raw_tag (i32.and (global.get $fpu_raw_tag) (i32.xor (i32.const 0xFF) (i32.shl (i32.const 1) (local.get $t)))))
+    (global.set $fpu_tag (i32.and (global.get $fpu_tag) (i32.xor (i32.const 0xFF) (i32.shl (i32.const 1) (local.get $t)))))
+    (local.set $t (i32.and (i32.add (local.get $t) (i32.const 1)) (i32.const 7)))
+    (global.set $fpu_top (local.get $t)))
+  ;; slot P's image valid, as a 0/1
+  (defmacro (ux-img-ok $P)
+    (i32.and (i32.shr_u (i32.load offset=16 (global.get $fpu_image_base)) $P) (i32.const 1)))
+  ;; $phys80_fist on slot $t's image, W the i64 limit 2^(width-1): the value in $y,
+  ;; the status (PE 0x20, C1 0x200) in $xs; non-zero for 06's invalid
+  ;; (IE, the indefinite) path. $xu mant, $xz lost, $xh half, $xr exponent.
+  (defmacro (ux-fist $W)
     (block (result i32)
-    (local.set $t (global.get $fpu_top))
-    (local.set $k (global.get $fpu_tag))
-    (local.set $p (i32.and (i32.sub (local.get $t) (i32.const 1)) (i32.const 7)))
-    (i32.or (i32.ne (global.get $fpu_raw_tag) (i32.const 0))
-            (i32.and (i32.shr_u (local.get $k) (local.get $p)) (i32.const 1)))))
-  (defmacro (ux-push $V)            ;; after ux-push-bad; V read before any write
-    (f64.store (ux-slot (local.get $p)) $V)
-    (global.set $fpu_top (local.get $p))
-    (global.set $fpu_tag (i32.or (local.get $k) (i32.shl (i32.const 1) (local.get $p)))))
-  ;; A pop may go ahead: ST(0) tagged valid (else 06 raises IE|SF).
-  (defmacro (ux-pop-bad)
-    (i32.eqz (i32.and (i32.shr_u (local.get $k) (local.get $t)) (i32.const 1))))
-  ;; Pop, on the locals: the slot keeps its value, as the register does.
-  (defmacro (ux-pop)
-    (local.set $k (i32.and (local.get $k) (i32.xor (i32.const 0xFF) (i32.shl (i32.const 1) (local.get $t)))))
-    (local.set $t (i32.and (i32.add (local.get $t) (i32.const 1)) (i32.const 7))))
-  ;; $fpu_round: $fa rounded by the control word's RC.
-  (defmacro (ux-round)
-    (local.set $n (i32.and (i32.shr_u (global.get $fpu_cw) (i32.const 10)) (i32.const 3)))
-    (local.set $fa
-      (if (result f64) (i32.eqz (local.get $n)) (then (f64.nearest (local.get $fa)))
-      (else (if (result f64) (i32.eq (local.get $n) (i32.const 1)) (then (f64.floor (local.get $fa)))
-      (else (if (result f64) (i32.eq (local.get $n) (i32.const 2)) (then (f64.ceil (local.get $fa)))
-      (else (f64.trunc (local.get $fa))))))))))
+    (local.set $xu (i64.load (i32.add (global.get $mmx_base) (i32.shl (local.get $t) (i32.const 3)))))
+    (local.set $xe (i32.load16_u (i32.add (global.get $fpu_image_base) (i32.shl (local.get $t) (i32.const 1)))))
+    (local.set $xm (i32.shr_u (local.get $xe) (i32.const 15)))
+    (local.set $xr (i32.sub (i32.and (local.get $xe) (i32.const 32767)) (i32.const 16383)))
+    (local.set $xs (i32.const 0))
+    (local.set $y (i64.const 0))
+    (local.set $xz (i64.const 0))
+    (local.set $c (i32.or (i32.eq (i32.and (local.get $xe) (i32.const 32767)) (i32.const 32767))
+                          (i32.or (i32.and (i32.ne (i32.and (local.get $xe) (i32.const 32767)) (i32.const 0))
+                                           (i64.ge_s (local.get $xu) (i64.const 0)))
+                                  (i32.gt_s (local.get $xr) (i32.const 63)))))
+    (if (i32.eqz (local.get $c))
+      (then
+        (if (i32.eq (local.get $xr) (i32.const 63))
+          (then (local.set $y (local.get $xu)))
+          (else
+            (if (i32.ge_s (local.get $xr) (i32.const 0))
+              (then
+                (local.set $q (i64.extend_i32_u (i32.sub (i32.const 63) (local.get $xr))))
+                (local.set $y (i64.shr_u (local.get $xu) (local.get $q)))
+                (local.set $xz (i64.and (local.get $xu) (i64.sub (i64.shl (i64.const 1) (local.get $q)) (i64.const 1))))
+                (local.set $xh (i64.shl (i64.const 1) (i64.sub (local.get $q) (i64.const 1)))))
+              (else
+                (local.set $xz (local.get $xu))
+                (local.set $xh (i64.const 0x8000000000000000))))
+            (local.set $n (i32.and (i32.shr_u (global.get $fpu_cw) (i32.const 10)) (i32.const 3)))
+            (local.set $xe
+              (if (result i32) (i32.eqz (local.get $n))
+                (then (i32.and (i32.ge_s (local.get $xr) (i32.const -1))
+                        (i32.or (i64.gt_u (local.get $xz) (local.get $xh))
+                          (i32.and (i64.eq (local.get $xz) (local.get $xh))
+                            (i64.ne (i64.and (local.get $y) (i64.const 1)) (i64.const 0))))))
+                (else (i32.and (i64.ne (local.get $xz) (i64.const 0))
+                        (i32.or (i32.and (i32.eq (local.get $n) (i32.const 1)) (local.get $xm))
+                                (i32.and (i32.eq (local.get $n) (i32.const 2)) (i32.eqz (local.get $xm))))))))
+            (if (local.get $xe) (then (local.set $y (i64.add (local.get $y) (i64.const 1)))))
+            (if (i64.ne (local.get $xz) (i64.const 0))
+              (then (local.set $xs (i32.or (i32.const 0x20) (i32.shl (local.get $xe) (i32.const 9))))))))
+        (local.set $q $W)
+        (local.set $c (i32.or (i64.gt_u (local.get $y) (local.get $q))
+                              (i32.and (i64.eq (local.get $y) (local.get $q)) (i32.eqz (local.get $xm)))))
+        (if (local.get $xm) (then (local.set $y (i64.sub (i64.const 0) (local.get $y)))))))
+    (local.get $c)))
+  ;; 03 $get_of written out, so the arms below stay call-free: OF of the
+  ;; current lazy record (uses $xe $xs $xm)
+  (defmacro (ux-of)
+    (if (result i32) (i32.or (i32.lt_u (i32.sub (global.get $flag_op) (i32.const 8)) (i32.const 2))
+                             (i32.eq (global.get $flag_op) (i32.const 6)))
+      (then (global.get $flag_b))
+      (else
+        (local.set $xe (i32.and (i32.shr_u (global.get $flag_a) (global.get $flag_sign_shift)) (i32.const 1)))
+        (local.set $xs (i32.and (i32.shr_u (global.get $flag_b) (global.get $flag_sign_shift)) (i32.const 1)))
+        (local.set $xm (i32.and (i32.shr_u (global.get $flag_res) (global.get $flag_sign_shift)) (i32.const 1)))
+        (if (result i32) (i32.or (i32.eq (global.get $flag_op) (i32.const 1)) (i32.eq (global.get $flag_op) (i32.const 4)))
+          (then (i32.and (i32.eq (local.get $xe) (local.get $xs)) (i32.ne (local.get $xe) (local.get $xm))))
+          (else (if (result i32) (i32.or (i32.eq (global.get $flag_op) (i32.const 2)) (i32.eq (global.get $flag_op) (i32.const 5)))
+            (then (i32.and (i32.ne (local.get $xe) (local.get $xs)) (i32.eq (local.get $xs) (local.get $xm))))
+            (else (i32.const 0))))))))
+  ;; 143 XSWSAHF's body (FNSTSW AX then SAHF), also run by X87CB's fused
+  ;; compare-branch: $load_eflags's raw record built from AH, OF kept
+  (defmacro (ux-swsahf)
+    (global.set $fpu_sw (i32.or (i32.and (global.get $fpu_sw) (i32.const 0xC7FF))
+                                (i32.shl (global.get $fpu_top) (i32.const 11))))
+    (i32.store16 (global.get $reg_base) (global.get $fpu_sw))
+    (local.set $v (i32.and (i32.shr_u (global.get $fpu_sw) (i32.const 8)) (i32.const 0xFF)))
+    (global.set $flag_b (ux-of))
+    (global.set $eflags_extra (i32.and (global.get $eflags_extra) (i32.const 0x003F7300)))
+    (global.set $flag_op (i32.const 9))
+    (global.set $flag_a (i32.or (i32.or (i32.and (local.get $v) (i32.const 1))
+                                        (i32.and (i32.shr_u (local.get $v) (i32.const 1)) (i32.const 2)))
+                                (i32.or (i32.and (i32.shr_u (local.get $v) (i32.const 2)) (i32.const 4))
+                                        (i32.and (i32.shr_u (local.get $v) (i32.const 4)) (i32.const 8)))))
+    (global.set $flag_res (select (i32.const 0)
+                                  (select (i32.const 0x80000001) (i32.const 1) (i32.and (local.get $v) (i32.const 0x80)))
+                                  (i32.and (local.get $v) (i32.const 0x40))))
+    (global.set $flag_sign_shift (i32.const 31)))
+  ;; FIST's status, after the store: C1 replaced, PE (with ES when unmasked)
+  (defmacro (ux-fist-sw)
+    (global.set $fpu_sw (i32.or (i32.and (global.get $fpu_sw) (i32.const 0xFDFF))
+                                (i32.and (local.get $xs) (i32.const 0x200))))
+    (if (local.get $xs)
+      (then (global.set $fpu_sw (i32.or (global.get $fpu_sw)
+              (select (i32.const 0xA0) (i32.const 0x20) (i32.eqz (i32.and (global.get $fpu_cw) (i32.const 0x20)))))))))
+
+  ;; Fixed-window diagnostic counters are INSTANCE PRIVATE mutable globals.
+  ;; Snapshot's gexport saves/restores them without allocating guest memory.
+  ;; A unit is one visit to uop_fast's dispatch, BEFORE its arm runs. Services
+  ;; continue that visit, memory retries visit again, exits count too. These
+  ;; are attempts, not retired x86 instructions or attributed CPU time.
+  (global $uop_hist_on (mut i32) (i32.const 0))
+  (global $uop_hist_total (mut i64) (i64.const 0))
+  (global $uop_hist_blocks (mut i64) (i64.const 0))
+  (global $uop_hist_enters (mut i64) (i64.const 0))
+  (global $uop_hist_0 (mut i64) (i64.const 0))
+  (global $uop_hist_1 (mut i64) (i64.const 0))
+  (global $uop_hist_2 (mut i64) (i64.const 0))
+  (global $uop_hist_3 (mut i64) (i64.const 0))
+  (global $uop_hist_4 (mut i64) (i64.const 0))
+  (global $uop_hist_5 (mut i64) (i64.const 0))
+  (global $uop_hist_6 (mut i64) (i64.const 0))
+  (global $uop_hist_7 (mut i64) (i64.const 0))
+  (global $uop_hist_8 (mut i64) (i64.const 0))
+  (global $uop_hist_9 (mut i64) (i64.const 0))
+  (global $uop_hist_10 (mut i64) (i64.const 0))
+  (global $uop_hist_11 (mut i64) (i64.const 0))
+  (global $uop_hist_12 (mut i64) (i64.const 0))
+  (global $uop_hist_13 (mut i64) (i64.const 0))
+  (global $uop_hist_14 (mut i64) (i64.const 0))
+  (global $uop_hist_15 (mut i64) (i64.const 0))
+  (global $uop_hist_16 (mut i64) (i64.const 0))
+  (global $uop_hist_17 (mut i64) (i64.const 0))
+  (global $uop_hist_18 (mut i64) (i64.const 0))
+  (global $uop_hist_19 (mut i64) (i64.const 0))
+  (global $uop_hist_20 (mut i64) (i64.const 0))
+  (global $uop_hist_21 (mut i64) (i64.const 0))
+  (global $uop_hist_22 (mut i64) (i64.const 0))
+  (global $uop_hist_23 (mut i64) (i64.const 0))
+  (global $uop_hist_24 (mut i64) (i64.const 0))
+  (global $uop_hist_25 (mut i64) (i64.const 0))
+  (global $uop_hist_26 (mut i64) (i64.const 0))
+  (global $uop_hist_27 (mut i64) (i64.const 0))
+  (global $uop_hist_28 (mut i64) (i64.const 0))
+  (global $uop_hist_29 (mut i64) (i64.const 0))
+  (global $uop_hist_30 (mut i64) (i64.const 0))
+  (global $uop_hist_31 (mut i64) (i64.const 0))
+  (global $uop_hist_32 (mut i64) (i64.const 0))
+  (global $uop_hist_33 (mut i64) (i64.const 0))
+  (global $uop_hist_34 (mut i64) (i64.const 0))
+  (global $uop_hist_35 (mut i64) (i64.const 0))
+  (global $uop_hist_36 (mut i64) (i64.const 0))
+  (global $uop_hist_37 (mut i64) (i64.const 0))
+  (global $uop_hist_38 (mut i64) (i64.const 0))
+  (global $uop_hist_39 (mut i64) (i64.const 0))
+  (global $uop_hist_40 (mut i64) (i64.const 0))
+  (global $uop_hist_41 (mut i64) (i64.const 0))
+  (global $uop_hist_42 (mut i64) (i64.const 0))
+  (global $uop_hist_43 (mut i64) (i64.const 0))
+  (global $uop_hist_44 (mut i64) (i64.const 0))
+  (global $uop_hist_45 (mut i64) (i64.const 0))
+  (global $uop_hist_46 (mut i64) (i64.const 0))
+  (global $uop_hist_47 (mut i64) (i64.const 0))
+  (global $uop_hist_48 (mut i64) (i64.const 0))
+  (global $uop_hist_49 (mut i64) (i64.const 0))
+  (global $uop_hist_50 (mut i64) (i64.const 0))
+  (global $uop_hist_51 (mut i64) (i64.const 0))
+  (global $uop_hist_52 (mut i64) (i64.const 0))
+  (global $uop_hist_53 (mut i64) (i64.const 0))
+  (global $uop_hist_54 (mut i64) (i64.const 0))
+  (global $uop_hist_55 (mut i64) (i64.const 0))
+  (global $uop_hist_56 (mut i64) (i64.const 0))
+  (global $uop_hist_57 (mut i64) (i64.const 0))
+  (global $uop_hist_58 (mut i64) (i64.const 0))
+  (global $uop_hist_59 (mut i64) (i64.const 0))
+  (global $uop_hist_60 (mut i64) (i64.const 0))
+  (global $uop_hist_61 (mut i64) (i64.const 0))
+  (global $uop_hist_62 (mut i64) (i64.const 0))
+  (global $uop_hist_63 (mut i64) (i64.const 0))
+  (global $uop_hist_64 (mut i64) (i64.const 0))
+  (global $uop_hist_65 (mut i64) (i64.const 0))
+  (global $uop_hist_66 (mut i64) (i64.const 0))
+  (global $uop_hist_67 (mut i64) (i64.const 0))
+  (global $uop_hist_68 (mut i64) (i64.const 0))
+  (global $uop_hist_69 (mut i64) (i64.const 0))
+  (global $uop_hist_70 (mut i64) (i64.const 0))
+  (global $uop_hist_71 (mut i64) (i64.const 0))
+  (global $uop_hist_72 (mut i64) (i64.const 0))
+  (global $uop_hist_73 (mut i64) (i64.const 0))
+  (global $uop_hist_74 (mut i64) (i64.const 0))
+  (global $uop_hist_75 (mut i64) (i64.const 0))
+  (global $uop_hist_76 (mut i64) (i64.const 0))
+  (global $uop_hist_77 (mut i64) (i64.const 0))
+  (global $uop_hist_78 (mut i64) (i64.const 0))
+  (global $uop_hist_79 (mut i64) (i64.const 0))
+  (global $uop_hist_80 (mut i64) (i64.const 0))
+  (global $uop_hist_81 (mut i64) (i64.const 0))
+  (global $uop_hist_82 (mut i64) (i64.const 0))
+  (global $uop_hist_83 (mut i64) (i64.const 0))
+  (global $uop_hist_84 (mut i64) (i64.const 0))
+  (global $uop_hist_85 (mut i64) (i64.const 0))
+  (global $uop_hist_86 (mut i64) (i64.const 0))
+  (global $uop_hist_87 (mut i64) (i64.const 0))
+  (global $uop_hist_88 (mut i64) (i64.const 0))
+  (global $uop_hist_89 (mut i64) (i64.const 0))
+  (global $uop_hist_90 (mut i64) (i64.const 0))
+  (global $uop_hist_91 (mut i64) (i64.const 0))
+  (global $uop_hist_92 (mut i64) (i64.const 0))
+  (global $uop_hist_93 (mut i64) (i64.const 0))
+  (global $uop_hist_94 (mut i64) (i64.const 0))
+  (global $uop_hist_95 (mut i64) (i64.const 0))
+  (global $uop_hist_96 (mut i64) (i64.const 0))
+  (global $uop_hist_97 (mut i64) (i64.const 0))
+  (global $uop_hist_98 (mut i64) (i64.const 0))
+  (global $uop_hist_99 (mut i64) (i64.const 0))
+  (global $uop_hist_100 (mut i64) (i64.const 0))
+  (global $uop_hist_101 (mut i64) (i64.const 0))
+  (global $uop_hist_102 (mut i64) (i64.const 0))
+  (global $uop_hist_103 (mut i64) (i64.const 0))
+  (global $uop_hist_104 (mut i64) (i64.const 0))
+  (global $uop_hist_105 (mut i64) (i64.const 0))
+  (global $uop_hist_106 (mut i64) (i64.const 0))
+  (global $uop_hist_107 (mut i64) (i64.const 0))
+  (global $uop_hist_108 (mut i64) (i64.const 0))
+  (global $uop_hist_109 (mut i64) (i64.const 0))
+  (global $uop_hist_110 (mut i64) (i64.const 0))
+  (global $uop_hist_111 (mut i64) (i64.const 0))
+  (global $uop_hist_112 (mut i64) (i64.const 0))
+  (global $uop_hist_113 (mut i64) (i64.const 0))
+  (global $uop_hist_114 (mut i64) (i64.const 0))
+  (global $uop_hist_115 (mut i64) (i64.const 0))
+  (global $uop_hist_116 (mut i64) (i64.const 0))
+  (global $uop_hist_117 (mut i64) (i64.const 0))
+  (global $uop_hist_118 (mut i64) (i64.const 0))
+  (global $uop_hist_119 (mut i64) (i64.const 0))
+  (global $uop_hist_120 (mut i64) (i64.const 0))
+  (global $uop_hist_121 (mut i64) (i64.const 0))
+  (global $uop_hist_122 (mut i64) (i64.const 0))
+  (global $uop_hist_123 (mut i64) (i64.const 0))
+  (global $uop_hist_124 (mut i64) (i64.const 0))
+  (global $uop_hist_125 (mut i64) (i64.const 0))
+  (global $uop_hist_126 (mut i64) (i64.const 0))
+  (global $uop_hist_127 (mut i64) (i64.const 0))
+  (global $uop_hist_128 (mut i64) (i64.const 0))
+  (global $uop_hist_129 (mut i64) (i64.const 0))
+  (global $uop_hist_130 (mut i64) (i64.const 0))
+  (global $uop_hist_131 (mut i64) (i64.const 0))
+  (global $uop_hist_132 (mut i64) (i64.const 0))
+  (global $uop_hist_133 (mut i64) (i64.const 0))
+  (global $uop_hist_134 (mut i64) (i64.const 0))
+  (global $uop_hist_135 (mut i64) (i64.const 0))
+  (global $uop_hist_136 (mut i64) (i64.const 0))
+  (global $uop_hist_137 (mut i64) (i64.const 0))
+  (global $uop_hist_138 (mut i64) (i64.const 0))
+  (global $uop_hist_139 (mut i64) (i64.const 0))
+  (global $uop_hist_140 (mut i64) (i64.const 0))
+  (global $uop_hist_141 (mut i64) (i64.const 0))
+  (global $uop_hist_142 (mut i64) (i64.const 0))
+  (global $uop_hist_143 (mut i64) (i64.const 0))
+  (global $uop_hist_144 (mut i64) (i64.const 0))
+  (global $uop_hist_145 (mut i64) (i64.const 0))
+  (global $uop_hist_146 (mut i64) (i64.const 0))
+  (global $uop_hist_147 (mut i64) (i64.const 0))
+  (global $uop_hist_148 (mut i64) (i64.const 0))
+  (global $uop_hist_149 (mut i64) (i64.const 0))
+  (global $uop_hist_150 (mut i64) (i64.const 0))
+  (global $uop_hist_151 (mut i64) (i64.const 0))
+  ;; Saturation at the first non-JSON-safe integer is explicit overflow.
+  (func $uop_hist_inc (param $v i64) (result i64)
+    (if (result i64) (i64.lt_u (local.get $v) (i64.const 0x20000000000000))
+      (then (i64.add (local.get $v) (i64.const 1))) (else (local.get $v))))
+  ;; Keep budget charges bounded too: even an enormous window cannot wrap
+  ;; the independent i64 charge counter back into a plausible i32 delta.
+  (func $uop_hist_charge (param $spent i32)
+    (local $sum i64)
+    (local.set $sum (i64.add (global.get $uop_hist_blocks)
+      (i64.extend_i32_u (local.get $spent))))
+    (global.set $uop_hist_blocks
+      (if (result i64) (i32.or (i32.lt_s (local.get $spent) (i32.const 0))
+                              (i64.gt_u (local.get $sum) (i64.const 0x20000000000000)))
+        (then (i64.const 0x20000000000000)) (else (local.get $sum)))))
+  (func (export "set_uop_hist_enabled") (param $on i32)
+    (global.set $uop_hist_on (i32.ne (local.get $on) (i32.const 0))))
+  (func (export "reset_uop_hist")
+    (global.set $uop_hist_total (i64.const 0))
+    (global.set $uop_hist_blocks (i64.const 0))
+    (global.set $uop_hist_enters (i64.const 0))
+    (global.set $uop_hist_0 (i64.const 0))
+    (global.set $uop_hist_1 (i64.const 0))
+    (global.set $uop_hist_2 (i64.const 0))
+    (global.set $uop_hist_3 (i64.const 0))
+    (global.set $uop_hist_4 (i64.const 0))
+    (global.set $uop_hist_5 (i64.const 0))
+    (global.set $uop_hist_6 (i64.const 0))
+    (global.set $uop_hist_7 (i64.const 0))
+    (global.set $uop_hist_8 (i64.const 0))
+    (global.set $uop_hist_9 (i64.const 0))
+    (global.set $uop_hist_10 (i64.const 0))
+    (global.set $uop_hist_11 (i64.const 0))
+    (global.set $uop_hist_12 (i64.const 0))
+    (global.set $uop_hist_13 (i64.const 0))
+    (global.set $uop_hist_14 (i64.const 0))
+    (global.set $uop_hist_15 (i64.const 0))
+    (global.set $uop_hist_16 (i64.const 0))
+    (global.set $uop_hist_17 (i64.const 0))
+    (global.set $uop_hist_18 (i64.const 0))
+    (global.set $uop_hist_19 (i64.const 0))
+    (global.set $uop_hist_20 (i64.const 0))
+    (global.set $uop_hist_21 (i64.const 0))
+    (global.set $uop_hist_22 (i64.const 0))
+    (global.set $uop_hist_23 (i64.const 0))
+    (global.set $uop_hist_24 (i64.const 0))
+    (global.set $uop_hist_25 (i64.const 0))
+    (global.set $uop_hist_26 (i64.const 0))
+    (global.set $uop_hist_27 (i64.const 0))
+    (global.set $uop_hist_28 (i64.const 0))
+    (global.set $uop_hist_29 (i64.const 0))
+    (global.set $uop_hist_30 (i64.const 0))
+    (global.set $uop_hist_31 (i64.const 0))
+    (global.set $uop_hist_32 (i64.const 0))
+    (global.set $uop_hist_33 (i64.const 0))
+    (global.set $uop_hist_34 (i64.const 0))
+    (global.set $uop_hist_35 (i64.const 0))
+    (global.set $uop_hist_36 (i64.const 0))
+    (global.set $uop_hist_37 (i64.const 0))
+    (global.set $uop_hist_38 (i64.const 0))
+    (global.set $uop_hist_39 (i64.const 0))
+    (global.set $uop_hist_40 (i64.const 0))
+    (global.set $uop_hist_41 (i64.const 0))
+    (global.set $uop_hist_42 (i64.const 0))
+    (global.set $uop_hist_43 (i64.const 0))
+    (global.set $uop_hist_44 (i64.const 0))
+    (global.set $uop_hist_45 (i64.const 0))
+    (global.set $uop_hist_46 (i64.const 0))
+    (global.set $uop_hist_47 (i64.const 0))
+    (global.set $uop_hist_48 (i64.const 0))
+    (global.set $uop_hist_49 (i64.const 0))
+    (global.set $uop_hist_50 (i64.const 0))
+    (global.set $uop_hist_51 (i64.const 0))
+    (global.set $uop_hist_52 (i64.const 0))
+    (global.set $uop_hist_53 (i64.const 0))
+    (global.set $uop_hist_54 (i64.const 0))
+    (global.set $uop_hist_55 (i64.const 0))
+    (global.set $uop_hist_56 (i64.const 0))
+    (global.set $uop_hist_57 (i64.const 0))
+    (global.set $uop_hist_58 (i64.const 0))
+    (global.set $uop_hist_59 (i64.const 0))
+    (global.set $uop_hist_60 (i64.const 0))
+    (global.set $uop_hist_61 (i64.const 0))
+    (global.set $uop_hist_62 (i64.const 0))
+    (global.set $uop_hist_63 (i64.const 0))
+    (global.set $uop_hist_64 (i64.const 0))
+    (global.set $uop_hist_65 (i64.const 0))
+    (global.set $uop_hist_66 (i64.const 0))
+    (global.set $uop_hist_67 (i64.const 0))
+    (global.set $uop_hist_68 (i64.const 0))
+    (global.set $uop_hist_69 (i64.const 0))
+    (global.set $uop_hist_70 (i64.const 0))
+    (global.set $uop_hist_71 (i64.const 0))
+    (global.set $uop_hist_72 (i64.const 0))
+    (global.set $uop_hist_73 (i64.const 0))
+    (global.set $uop_hist_74 (i64.const 0))
+    (global.set $uop_hist_75 (i64.const 0))
+    (global.set $uop_hist_76 (i64.const 0))
+    (global.set $uop_hist_77 (i64.const 0))
+    (global.set $uop_hist_78 (i64.const 0))
+    (global.set $uop_hist_79 (i64.const 0))
+    (global.set $uop_hist_80 (i64.const 0))
+    (global.set $uop_hist_81 (i64.const 0))
+    (global.set $uop_hist_82 (i64.const 0))
+    (global.set $uop_hist_83 (i64.const 0))
+    (global.set $uop_hist_84 (i64.const 0))
+    (global.set $uop_hist_85 (i64.const 0))
+    (global.set $uop_hist_86 (i64.const 0))
+    (global.set $uop_hist_87 (i64.const 0))
+    (global.set $uop_hist_88 (i64.const 0))
+    (global.set $uop_hist_89 (i64.const 0))
+    (global.set $uop_hist_90 (i64.const 0))
+    (global.set $uop_hist_91 (i64.const 0))
+    (global.set $uop_hist_92 (i64.const 0))
+    (global.set $uop_hist_93 (i64.const 0))
+    (global.set $uop_hist_94 (i64.const 0))
+    (global.set $uop_hist_95 (i64.const 0))
+    (global.set $uop_hist_96 (i64.const 0))
+    (global.set $uop_hist_97 (i64.const 0))
+    (global.set $uop_hist_98 (i64.const 0))
+    (global.set $uop_hist_99 (i64.const 0))
+    (global.set $uop_hist_100 (i64.const 0))
+    (global.set $uop_hist_101 (i64.const 0))
+    (global.set $uop_hist_102 (i64.const 0))
+    (global.set $uop_hist_103 (i64.const 0))
+    (global.set $uop_hist_104 (i64.const 0))
+    (global.set $uop_hist_105 (i64.const 0))
+    (global.set $uop_hist_106 (i64.const 0))
+    (global.set $uop_hist_107 (i64.const 0))
+    (global.set $uop_hist_108 (i64.const 0))
+    (global.set $uop_hist_109 (i64.const 0))
+    (global.set $uop_hist_110 (i64.const 0))
+    (global.set $uop_hist_111 (i64.const 0))
+    (global.set $uop_hist_112 (i64.const 0))
+    (global.set $uop_hist_113 (i64.const 0))
+    (global.set $uop_hist_114 (i64.const 0))
+    (global.set $uop_hist_115 (i64.const 0))
+    (global.set $uop_hist_116 (i64.const 0))
+    (global.set $uop_hist_117 (i64.const 0))
+    (global.set $uop_hist_118 (i64.const 0))
+    (global.set $uop_hist_119 (i64.const 0))
+    (global.set $uop_hist_120 (i64.const 0))
+    (global.set $uop_hist_121 (i64.const 0))
+    (global.set $uop_hist_122 (i64.const 0))
+    (global.set $uop_hist_123 (i64.const 0))
+    (global.set $uop_hist_124 (i64.const 0))
+    (global.set $uop_hist_125 (i64.const 0))
+    (global.set $uop_hist_126 (i64.const 0))
+    (global.set $uop_hist_127 (i64.const 0))
+    (global.set $uop_hist_128 (i64.const 0))
+    (global.set $uop_hist_129 (i64.const 0))
+    (global.set $uop_hist_130 (i64.const 0))
+    (global.set $uop_hist_131 (i64.const 0))
+    (global.set $uop_hist_132 (i64.const 0))
+    (global.set $uop_hist_133 (i64.const 0))
+    (global.set $uop_hist_134 (i64.const 0))
+    (global.set $uop_hist_135 (i64.const 0))
+    (global.set $uop_hist_136 (i64.const 0))
+    (global.set $uop_hist_137 (i64.const 0))
+    (global.set $uop_hist_138 (i64.const 0))
+    (global.set $uop_hist_139 (i64.const 0))
+    (global.set $uop_hist_140 (i64.const 0))
+    (global.set $uop_hist_141 (i64.const 0))
+    (global.set $uop_hist_142 (i64.const 0))
+    (global.set $uop_hist_143 (i64.const 0))
+    (global.set $uop_hist_144 (i64.const 0))
+    (global.set $uop_hist_145 (i64.const 0))
+    (global.set $uop_hist_146 (i64.const 0))
+    (global.set $uop_hist_147 (i64.const 0))
+    (global.set $uop_hist_148 (i64.const 0))
+    (global.set $uop_hist_149 (i64.const 0))
+    (global.set $uop_hist_150 (i64.const 0))
+    (global.set $uop_hist_151 (i64.const 0))
+  )
+  (func $uop_hist_note (param $op i32)
+    (global.set $uop_hist_total (call $uop_hist_inc (global.get $uop_hist_total)))
+    (block $h151
+    (block $h150
+    (block $h149
+    (block $h148
+    (block $h147
+    (block $h146
+    (block $h145
+    (block $h144
+    (block $h143
+    (block $h142
+    (block $h141
+    (block $h140
+    (block $h139
+    (block $h138
+    (block $h137
+    (block $h136
+    (block $h135
+    (block $h134
+    (block $h133
+    (block $h132
+    (block $h131
+    (block $h130
+    (block $h129
+    (block $h128
+    (block $h127
+    (block $h126
+    (block $h125
+    (block $h124
+    (block $h123
+    (block $h122
+    (block $h121
+    (block $h120
+    (block $h119
+    (block $h118
+    (block $h117
+    (block $h116
+    (block $h115
+    (block $h114
+    (block $h113
+    (block $h112
+    (block $h111
+    (block $h110
+    (block $h109
+    (block $h108
+    (block $h107
+    (block $h106
+    (block $h105
+    (block $h104
+    (block $h103
+    (block $h102
+    (block $h101
+    (block $h100
+    (block $h99
+    (block $h98
+    (block $h97
+    (block $h96
+    (block $h95
+    (block $h94
+    (block $h93
+    (block $h92
+    (block $h91
+    (block $h90
+    (block $h89
+    (block $h88
+    (block $h87
+    (block $h86
+    (block $h85
+    (block $h84
+    (block $h83
+    (block $h82
+    (block $h81
+    (block $h80
+    (block $h79
+    (block $h78
+    (block $h77
+    (block $h76
+    (block $h75
+    (block $h74
+    (block $h73
+    (block $h72
+    (block $h71
+    (block $h70
+    (block $h69
+    (block $h68
+    (block $h67
+    (block $h66
+    (block $h65
+    (block $h64
+    (block $h63
+    (block $h62
+    (block $h61
+    (block $h60
+    (block $h59
+    (block $h58
+    (block $h57
+    (block $h56
+    (block $h55
+    (block $h54
+    (block $h53
+    (block $h52
+    (block $h51
+    (block $h50
+    (block $h49
+    (block $h48
+    (block $h47
+    (block $h46
+    (block $h45
+    (block $h44
+    (block $h43
+    (block $h42
+    (block $h41
+    (block $h40
+    (block $h39
+    (block $h38
+    (block $h37
+    (block $h36
+    (block $h35
+    (block $h34
+    (block $h33
+    (block $h32
+    (block $h31
+    (block $h30
+    (block $h29
+    (block $h28
+    (block $h27
+    (block $h26
+    (block $h25
+    (block $h24
+    (block $h23
+    (block $h22
+    (block $h21
+    (block $h20
+    (block $h19
+    (block $h18
+    (block $h17
+    (block $h16
+    (block $h15
+    (block $h14
+    (block $h13
+    (block $h12
+    (block $h11
+    (block $h10
+    (block $h9
+    (block $h8
+    (block $h7
+    (block $h6
+    (block $h5
+    (block $h4
+    (block $h3
+    (block $h2
+    (block $h1
+    (block $h0
+      (br_table $h0 $h1 $h2 $h3 $h4 $h5 $h6 $h7 $h8 $h9 $h10 $h11 $h12 $h13 $h14 $h15 $h16 $h17 $h18 $h19 $h20 $h21 $h22 $h23 $h24 $h25 $h26 $h27 $h28 $h29 $h30 $h31 $h32 $h33 $h34 $h35 $h36 $h37 $h38 $h39 $h40 $h41 $h42 $h43 $h44 $h45 $h46 $h47 $h48 $h49 $h50 $h51 $h52 $h53 $h54 $h55 $h56 $h57 $h58 $h59 $h60 $h61 $h62 $h63 $h64 $h65 $h66 $h67 $h68 $h69 $h70 $h71 $h72 $h73 $h74 $h75 $h76 $h77 $h78 $h79 $h80 $h81 $h82 $h83 $h84 $h85 $h86 $h87 $h88 $h89 $h90 $h91 $h92 $h93 $h94 $h95 $h96 $h97 $h98 $h99 $h100 $h101 $h102 $h103 $h104 $h105 $h106 $h107 $h108 $h109 $h110 $h111 $h112 $h113 $h114 $h115 $h116 $h117 $h118 $h119 $h120 $h121 $h122 $h123 $h124 $h125 $h126 $h127 $h128 $h129 $h130 $h131 $h132 $h133 $h134 $h135 $h136 $h137 $h138 $h139 $h140 $h141 $h142 $h143 $h144 $h145 $h146 $h147 $h148 $h149 $h150 $h151 $h151 (local.get $op))
+    ) (global.set $uop_hist_0 (call $uop_hist_inc (global.get $uop_hist_0))) (return)
+    ) (global.set $uop_hist_1 (call $uop_hist_inc (global.get $uop_hist_1))) (return)
+    ) (global.set $uop_hist_2 (call $uop_hist_inc (global.get $uop_hist_2))) (return)
+    ) (global.set $uop_hist_3 (call $uop_hist_inc (global.get $uop_hist_3))) (return)
+    ) (global.set $uop_hist_4 (call $uop_hist_inc (global.get $uop_hist_4))) (return)
+    ) (global.set $uop_hist_5 (call $uop_hist_inc (global.get $uop_hist_5))) (return)
+    ) (global.set $uop_hist_6 (call $uop_hist_inc (global.get $uop_hist_6))) (return)
+    ) (global.set $uop_hist_7 (call $uop_hist_inc (global.get $uop_hist_7))) (return)
+    ) (global.set $uop_hist_8 (call $uop_hist_inc (global.get $uop_hist_8))) (return)
+    ) (global.set $uop_hist_9 (call $uop_hist_inc (global.get $uop_hist_9))) (return)
+    ) (global.set $uop_hist_10 (call $uop_hist_inc (global.get $uop_hist_10))) (return)
+    ) (global.set $uop_hist_11 (call $uop_hist_inc (global.get $uop_hist_11))) (return)
+    ) (global.set $uop_hist_12 (call $uop_hist_inc (global.get $uop_hist_12))) (return)
+    ) (global.set $uop_hist_13 (call $uop_hist_inc (global.get $uop_hist_13))) (return)
+    ) (global.set $uop_hist_14 (call $uop_hist_inc (global.get $uop_hist_14))) (return)
+    ) (global.set $uop_hist_15 (call $uop_hist_inc (global.get $uop_hist_15))) (return)
+    ) (global.set $uop_hist_16 (call $uop_hist_inc (global.get $uop_hist_16))) (return)
+    ) (global.set $uop_hist_17 (call $uop_hist_inc (global.get $uop_hist_17))) (return)
+    ) (global.set $uop_hist_18 (call $uop_hist_inc (global.get $uop_hist_18))) (return)
+    ) (global.set $uop_hist_19 (call $uop_hist_inc (global.get $uop_hist_19))) (return)
+    ) (global.set $uop_hist_20 (call $uop_hist_inc (global.get $uop_hist_20))) (return)
+    ) (global.set $uop_hist_21 (call $uop_hist_inc (global.get $uop_hist_21))) (return)
+    ) (global.set $uop_hist_22 (call $uop_hist_inc (global.get $uop_hist_22))) (return)
+    ) (global.set $uop_hist_23 (call $uop_hist_inc (global.get $uop_hist_23))) (return)
+    ) (global.set $uop_hist_24 (call $uop_hist_inc (global.get $uop_hist_24))) (return)
+    ) (global.set $uop_hist_25 (call $uop_hist_inc (global.get $uop_hist_25))) (return)
+    ) (global.set $uop_hist_26 (call $uop_hist_inc (global.get $uop_hist_26))) (return)
+    ) (global.set $uop_hist_27 (call $uop_hist_inc (global.get $uop_hist_27))) (return)
+    ) (global.set $uop_hist_28 (call $uop_hist_inc (global.get $uop_hist_28))) (return)
+    ) (global.set $uop_hist_29 (call $uop_hist_inc (global.get $uop_hist_29))) (return)
+    ) (global.set $uop_hist_30 (call $uop_hist_inc (global.get $uop_hist_30))) (return)
+    ) (global.set $uop_hist_31 (call $uop_hist_inc (global.get $uop_hist_31))) (return)
+    ) (global.set $uop_hist_32 (call $uop_hist_inc (global.get $uop_hist_32))) (return)
+    ) (global.set $uop_hist_33 (call $uop_hist_inc (global.get $uop_hist_33))) (return)
+    ) (global.set $uop_hist_34 (call $uop_hist_inc (global.get $uop_hist_34))) (return)
+    ) (global.set $uop_hist_35 (call $uop_hist_inc (global.get $uop_hist_35))) (return)
+    ) (global.set $uop_hist_36 (call $uop_hist_inc (global.get $uop_hist_36))) (return)
+    ) (global.set $uop_hist_37 (call $uop_hist_inc (global.get $uop_hist_37))) (return)
+    ) (global.set $uop_hist_38 (call $uop_hist_inc (global.get $uop_hist_38))) (return)
+    ) (global.set $uop_hist_39 (call $uop_hist_inc (global.get $uop_hist_39))) (return)
+    ) (global.set $uop_hist_40 (call $uop_hist_inc (global.get $uop_hist_40))) (return)
+    ) (global.set $uop_hist_41 (call $uop_hist_inc (global.get $uop_hist_41))) (return)
+    ) (global.set $uop_hist_42 (call $uop_hist_inc (global.get $uop_hist_42))) (return)
+    ) (global.set $uop_hist_43 (call $uop_hist_inc (global.get $uop_hist_43))) (return)
+    ) (global.set $uop_hist_44 (call $uop_hist_inc (global.get $uop_hist_44))) (return)
+    ) (global.set $uop_hist_45 (call $uop_hist_inc (global.get $uop_hist_45))) (return)
+    ) (global.set $uop_hist_46 (call $uop_hist_inc (global.get $uop_hist_46))) (return)
+    ) (global.set $uop_hist_47 (call $uop_hist_inc (global.get $uop_hist_47))) (return)
+    ) (global.set $uop_hist_48 (call $uop_hist_inc (global.get $uop_hist_48))) (return)
+    ) (global.set $uop_hist_49 (call $uop_hist_inc (global.get $uop_hist_49))) (return)
+    ) (global.set $uop_hist_50 (call $uop_hist_inc (global.get $uop_hist_50))) (return)
+    ) (global.set $uop_hist_51 (call $uop_hist_inc (global.get $uop_hist_51))) (return)
+    ) (global.set $uop_hist_52 (call $uop_hist_inc (global.get $uop_hist_52))) (return)
+    ) (global.set $uop_hist_53 (call $uop_hist_inc (global.get $uop_hist_53))) (return)
+    ) (global.set $uop_hist_54 (call $uop_hist_inc (global.get $uop_hist_54))) (return)
+    ) (global.set $uop_hist_55 (call $uop_hist_inc (global.get $uop_hist_55))) (return)
+    ) (global.set $uop_hist_56 (call $uop_hist_inc (global.get $uop_hist_56))) (return)
+    ) (global.set $uop_hist_57 (call $uop_hist_inc (global.get $uop_hist_57))) (return)
+    ) (global.set $uop_hist_58 (call $uop_hist_inc (global.get $uop_hist_58))) (return)
+    ) (global.set $uop_hist_59 (call $uop_hist_inc (global.get $uop_hist_59))) (return)
+    ) (global.set $uop_hist_60 (call $uop_hist_inc (global.get $uop_hist_60))) (return)
+    ) (global.set $uop_hist_61 (call $uop_hist_inc (global.get $uop_hist_61))) (return)
+    ) (global.set $uop_hist_62 (call $uop_hist_inc (global.get $uop_hist_62))) (return)
+    ) (global.set $uop_hist_63 (call $uop_hist_inc (global.get $uop_hist_63))) (return)
+    ) (global.set $uop_hist_64 (call $uop_hist_inc (global.get $uop_hist_64))) (return)
+    ) (global.set $uop_hist_65 (call $uop_hist_inc (global.get $uop_hist_65))) (return)
+    ) (global.set $uop_hist_66 (call $uop_hist_inc (global.get $uop_hist_66))) (return)
+    ) (global.set $uop_hist_67 (call $uop_hist_inc (global.get $uop_hist_67))) (return)
+    ) (global.set $uop_hist_68 (call $uop_hist_inc (global.get $uop_hist_68))) (return)
+    ) (global.set $uop_hist_69 (call $uop_hist_inc (global.get $uop_hist_69))) (return)
+    ) (global.set $uop_hist_70 (call $uop_hist_inc (global.get $uop_hist_70))) (return)
+    ) (global.set $uop_hist_71 (call $uop_hist_inc (global.get $uop_hist_71))) (return)
+    ) (global.set $uop_hist_72 (call $uop_hist_inc (global.get $uop_hist_72))) (return)
+    ) (global.set $uop_hist_73 (call $uop_hist_inc (global.get $uop_hist_73))) (return)
+    ) (global.set $uop_hist_74 (call $uop_hist_inc (global.get $uop_hist_74))) (return)
+    ) (global.set $uop_hist_75 (call $uop_hist_inc (global.get $uop_hist_75))) (return)
+    ) (global.set $uop_hist_76 (call $uop_hist_inc (global.get $uop_hist_76))) (return)
+    ) (global.set $uop_hist_77 (call $uop_hist_inc (global.get $uop_hist_77))) (return)
+    ) (global.set $uop_hist_78 (call $uop_hist_inc (global.get $uop_hist_78))) (return)
+    ) (global.set $uop_hist_79 (call $uop_hist_inc (global.get $uop_hist_79))) (return)
+    ) (global.set $uop_hist_80 (call $uop_hist_inc (global.get $uop_hist_80))) (return)
+    ) (global.set $uop_hist_81 (call $uop_hist_inc (global.get $uop_hist_81))) (return)
+    ) (global.set $uop_hist_82 (call $uop_hist_inc (global.get $uop_hist_82))) (return)
+    ) (global.set $uop_hist_83 (call $uop_hist_inc (global.get $uop_hist_83))) (return)
+    ) (global.set $uop_hist_84 (call $uop_hist_inc (global.get $uop_hist_84))) (return)
+    ) (global.set $uop_hist_85 (call $uop_hist_inc (global.get $uop_hist_85))) (return)
+    ) (global.set $uop_hist_86 (call $uop_hist_inc (global.get $uop_hist_86))) (return)
+    ) (global.set $uop_hist_87 (call $uop_hist_inc (global.get $uop_hist_87))) (return)
+    ) (global.set $uop_hist_88 (call $uop_hist_inc (global.get $uop_hist_88))) (return)
+    ) (global.set $uop_hist_89 (call $uop_hist_inc (global.get $uop_hist_89))) (return)
+    ) (global.set $uop_hist_90 (call $uop_hist_inc (global.get $uop_hist_90))) (return)
+    ) (global.set $uop_hist_91 (call $uop_hist_inc (global.get $uop_hist_91))) (return)
+    ) (global.set $uop_hist_92 (call $uop_hist_inc (global.get $uop_hist_92))) (return)
+    ) (global.set $uop_hist_93 (call $uop_hist_inc (global.get $uop_hist_93))) (return)
+    ) (global.set $uop_hist_94 (call $uop_hist_inc (global.get $uop_hist_94))) (return)
+    ) (global.set $uop_hist_95 (call $uop_hist_inc (global.get $uop_hist_95))) (return)
+    ) (global.set $uop_hist_96 (call $uop_hist_inc (global.get $uop_hist_96))) (return)
+    ) (global.set $uop_hist_97 (call $uop_hist_inc (global.get $uop_hist_97))) (return)
+    ) (global.set $uop_hist_98 (call $uop_hist_inc (global.get $uop_hist_98))) (return)
+    ) (global.set $uop_hist_99 (call $uop_hist_inc (global.get $uop_hist_99))) (return)
+    ) (global.set $uop_hist_100 (call $uop_hist_inc (global.get $uop_hist_100))) (return)
+    ) (global.set $uop_hist_101 (call $uop_hist_inc (global.get $uop_hist_101))) (return)
+    ) (global.set $uop_hist_102 (call $uop_hist_inc (global.get $uop_hist_102))) (return)
+    ) (global.set $uop_hist_103 (call $uop_hist_inc (global.get $uop_hist_103))) (return)
+    ) (global.set $uop_hist_104 (call $uop_hist_inc (global.get $uop_hist_104))) (return)
+    ) (global.set $uop_hist_105 (call $uop_hist_inc (global.get $uop_hist_105))) (return)
+    ) (global.set $uop_hist_106 (call $uop_hist_inc (global.get $uop_hist_106))) (return)
+    ) (global.set $uop_hist_107 (call $uop_hist_inc (global.get $uop_hist_107))) (return)
+    ) (global.set $uop_hist_108 (call $uop_hist_inc (global.get $uop_hist_108))) (return)
+    ) (global.set $uop_hist_109 (call $uop_hist_inc (global.get $uop_hist_109))) (return)
+    ) (global.set $uop_hist_110 (call $uop_hist_inc (global.get $uop_hist_110))) (return)
+    ) (global.set $uop_hist_111 (call $uop_hist_inc (global.get $uop_hist_111))) (return)
+    ) (global.set $uop_hist_112 (call $uop_hist_inc (global.get $uop_hist_112))) (return)
+    ) (global.set $uop_hist_113 (call $uop_hist_inc (global.get $uop_hist_113))) (return)
+    ) (global.set $uop_hist_114 (call $uop_hist_inc (global.get $uop_hist_114))) (return)
+    ) (global.set $uop_hist_115 (call $uop_hist_inc (global.get $uop_hist_115))) (return)
+    ) (global.set $uop_hist_116 (call $uop_hist_inc (global.get $uop_hist_116))) (return)
+    ) (global.set $uop_hist_117 (call $uop_hist_inc (global.get $uop_hist_117))) (return)
+    ) (global.set $uop_hist_118 (call $uop_hist_inc (global.get $uop_hist_118))) (return)
+    ) (global.set $uop_hist_119 (call $uop_hist_inc (global.get $uop_hist_119))) (return)
+    ) (global.set $uop_hist_120 (call $uop_hist_inc (global.get $uop_hist_120))) (return)
+    ) (global.set $uop_hist_121 (call $uop_hist_inc (global.get $uop_hist_121))) (return)
+    ) (global.set $uop_hist_122 (call $uop_hist_inc (global.get $uop_hist_122))) (return)
+    ) (global.set $uop_hist_123 (call $uop_hist_inc (global.get $uop_hist_123))) (return)
+    ) (global.set $uop_hist_124 (call $uop_hist_inc (global.get $uop_hist_124))) (return)
+    ) (global.set $uop_hist_125 (call $uop_hist_inc (global.get $uop_hist_125))) (return)
+    ) (global.set $uop_hist_126 (call $uop_hist_inc (global.get $uop_hist_126))) (return)
+    ) (global.set $uop_hist_127 (call $uop_hist_inc (global.get $uop_hist_127))) (return)
+    ) (global.set $uop_hist_128 (call $uop_hist_inc (global.get $uop_hist_128))) (return)
+    ) (global.set $uop_hist_129 (call $uop_hist_inc (global.get $uop_hist_129))) (return)
+    ) (global.set $uop_hist_130 (call $uop_hist_inc (global.get $uop_hist_130))) (return)
+    ) (global.set $uop_hist_131 (call $uop_hist_inc (global.get $uop_hist_131))) (return)
+    ) (global.set $uop_hist_132 (call $uop_hist_inc (global.get $uop_hist_132))) (return)
+    ) (global.set $uop_hist_133 (call $uop_hist_inc (global.get $uop_hist_133))) (return)
+    ) (global.set $uop_hist_134 (call $uop_hist_inc (global.get $uop_hist_134))) (return)
+    ) (global.set $uop_hist_135 (call $uop_hist_inc (global.get $uop_hist_135))) (return)
+    ) (global.set $uop_hist_136 (call $uop_hist_inc (global.get $uop_hist_136))) (return)
+    ) (global.set $uop_hist_137 (call $uop_hist_inc (global.get $uop_hist_137))) (return)
+    ) (global.set $uop_hist_138 (call $uop_hist_inc (global.get $uop_hist_138))) (return)
+    ) (global.set $uop_hist_139 (call $uop_hist_inc (global.get $uop_hist_139))) (return)
+    ) (global.set $uop_hist_140 (call $uop_hist_inc (global.get $uop_hist_140))) (return)
+    ) (global.set $uop_hist_141 (call $uop_hist_inc (global.get $uop_hist_141))) (return)
+    ) (global.set $uop_hist_142 (call $uop_hist_inc (global.get $uop_hist_142))) (return)
+    ) (global.set $uop_hist_143 (call $uop_hist_inc (global.get $uop_hist_143))) (return)
+    ) (global.set $uop_hist_144 (call $uop_hist_inc (global.get $uop_hist_144))) (return)
+    ) (global.set $uop_hist_145 (call $uop_hist_inc (global.get $uop_hist_145))) (return)
+    ) (global.set $uop_hist_146 (call $uop_hist_inc (global.get $uop_hist_146))) (return)
+    ) (global.set $uop_hist_147 (call $uop_hist_inc (global.get $uop_hist_147))) (return)
+    ) (global.set $uop_hist_148 (call $uop_hist_inc (global.get $uop_hist_148))) (return)
+    ) (global.set $uop_hist_149 (call $uop_hist_inc (global.get $uop_hist_149))) (return)
+    ) (global.set $uop_hist_150 (call $uop_hist_inc (global.get $uop_hist_150))) (return)
+    ) (global.set $uop_hist_151 (call $uop_hist_inc (global.get $uop_hist_151))) (return)
+  )
+  (func (export "uop_hist_count") (param $op i32) (result i64)
+    (block $h151
+    (block $h150
+    (block $h149
+    (block $h148
+    (block $h147
+    (block $h146
+    (block $h145
+    (block $h144
+    (block $h143
+    (block $h142
+    (block $h141
+    (block $h140
+    (block $h139
+    (block $h138
+    (block $h137
+    (block $h136
+    (block $h135
+    (block $h134
+    (block $h133
+    (block $h132
+    (block $h131
+    (block $h130
+    (block $h129
+    (block $h128
+    (block $h127
+    (block $h126
+    (block $h125
+    (block $h124
+    (block $h123
+    (block $h122
+    (block $h121
+    (block $h120
+    (block $h119
+    (block $h118
+    (block $h117
+    (block $h116
+    (block $h115
+    (block $h114
+    (block $h113
+    (block $h112
+    (block $h111
+    (block $h110
+    (block $h109
+    (block $h108
+    (block $h107
+    (block $h106
+    (block $h105
+    (block $h104
+    (block $h103
+    (block $h102
+    (block $h101
+    (block $h100
+    (block $h99
+    (block $h98
+    (block $h97
+    (block $h96
+    (block $h95
+    (block $h94
+    (block $h93
+    (block $h92
+    (block $h91
+    (block $h90
+    (block $h89
+    (block $h88
+    (block $h87
+    (block $h86
+    (block $h85
+    (block $h84
+    (block $h83
+    (block $h82
+    (block $h81
+    (block $h80
+    (block $h79
+    (block $h78
+    (block $h77
+    (block $h76
+    (block $h75
+    (block $h74
+    (block $h73
+    (block $h72
+    (block $h71
+    (block $h70
+    (block $h69
+    (block $h68
+    (block $h67
+    (block $h66
+    (block $h65
+    (block $h64
+    (block $h63
+    (block $h62
+    (block $h61
+    (block $h60
+    (block $h59
+    (block $h58
+    (block $h57
+    (block $h56
+    (block $h55
+    (block $h54
+    (block $h53
+    (block $h52
+    (block $h51
+    (block $h50
+    (block $h49
+    (block $h48
+    (block $h47
+    (block $h46
+    (block $h45
+    (block $h44
+    (block $h43
+    (block $h42
+    (block $h41
+    (block $h40
+    (block $h39
+    (block $h38
+    (block $h37
+    (block $h36
+    (block $h35
+    (block $h34
+    (block $h33
+    (block $h32
+    (block $h31
+    (block $h30
+    (block $h29
+    (block $h28
+    (block $h27
+    (block $h26
+    (block $h25
+    (block $h24
+    (block $h23
+    (block $h22
+    (block $h21
+    (block $h20
+    (block $h19
+    (block $h18
+    (block $h17
+    (block $h16
+    (block $h15
+    (block $h14
+    (block $h13
+    (block $h12
+    (block $h11
+    (block $h10
+    (block $h9
+    (block $h8
+    (block $h7
+    (block $h6
+    (block $h5
+    (block $h4
+    (block $h3
+    (block $h2
+    (block $h1
+    (block $h0
+      (br_table $h0 $h1 $h2 $h3 $h4 $h5 $h6 $h7 $h8 $h9 $h10 $h11 $h12 $h13 $h14 $h15 $h16 $h17 $h18 $h19 $h20 $h21 $h22 $h23 $h24 $h25 $h26 $h27 $h28 $h29 $h30 $h31 $h32 $h33 $h34 $h35 $h36 $h37 $h38 $h39 $h40 $h41 $h42 $h43 $h44 $h45 $h46 $h47 $h48 $h49 $h50 $h51 $h52 $h53 $h54 $h55 $h56 $h57 $h58 $h59 $h60 $h61 $h62 $h63 $h64 $h65 $h66 $h67 $h68 $h69 $h70 $h71 $h72 $h73 $h74 $h75 $h76 $h77 $h78 $h79 $h80 $h81 $h82 $h83 $h84 $h85 $h86 $h87 $h88 $h89 $h90 $h91 $h92 $h93 $h94 $h95 $h96 $h97 $h98 $h99 $h100 $h101 $h102 $h103 $h104 $h105 $h106 $h107 $h108 $h109 $h110 $h111 $h112 $h113 $h114 $h115 $h116 $h117 $h118 $h119 $h120 $h121 $h122 $h123 $h124 $h125 $h126 $h127 $h128 $h129 $h130 $h131 $h132 $h133 $h134 $h135 $h136 $h137 $h138 $h139 $h140 $h141 $h142 $h143 $h144 $h145 $h146 $h147 $h148 $h149 $h150 $h151 $h151 (local.get $op))
+    ) (return (global.get $uop_hist_0))
+    ) (return (global.get $uop_hist_1))
+    ) (return (global.get $uop_hist_2))
+    ) (return (global.get $uop_hist_3))
+    ) (return (global.get $uop_hist_4))
+    ) (return (global.get $uop_hist_5))
+    ) (return (global.get $uop_hist_6))
+    ) (return (global.get $uop_hist_7))
+    ) (return (global.get $uop_hist_8))
+    ) (return (global.get $uop_hist_9))
+    ) (return (global.get $uop_hist_10))
+    ) (return (global.get $uop_hist_11))
+    ) (return (global.get $uop_hist_12))
+    ) (return (global.get $uop_hist_13))
+    ) (return (global.get $uop_hist_14))
+    ) (return (global.get $uop_hist_15))
+    ) (return (global.get $uop_hist_16))
+    ) (return (global.get $uop_hist_17))
+    ) (return (global.get $uop_hist_18))
+    ) (return (global.get $uop_hist_19))
+    ) (return (global.get $uop_hist_20))
+    ) (return (global.get $uop_hist_21))
+    ) (return (global.get $uop_hist_22))
+    ) (return (global.get $uop_hist_23))
+    ) (return (global.get $uop_hist_24))
+    ) (return (global.get $uop_hist_25))
+    ) (return (global.get $uop_hist_26))
+    ) (return (global.get $uop_hist_27))
+    ) (return (global.get $uop_hist_28))
+    ) (return (global.get $uop_hist_29))
+    ) (return (global.get $uop_hist_30))
+    ) (return (global.get $uop_hist_31))
+    ) (return (global.get $uop_hist_32))
+    ) (return (global.get $uop_hist_33))
+    ) (return (global.get $uop_hist_34))
+    ) (return (global.get $uop_hist_35))
+    ) (return (global.get $uop_hist_36))
+    ) (return (global.get $uop_hist_37))
+    ) (return (global.get $uop_hist_38))
+    ) (return (global.get $uop_hist_39))
+    ) (return (global.get $uop_hist_40))
+    ) (return (global.get $uop_hist_41))
+    ) (return (global.get $uop_hist_42))
+    ) (return (global.get $uop_hist_43))
+    ) (return (global.get $uop_hist_44))
+    ) (return (global.get $uop_hist_45))
+    ) (return (global.get $uop_hist_46))
+    ) (return (global.get $uop_hist_47))
+    ) (return (global.get $uop_hist_48))
+    ) (return (global.get $uop_hist_49))
+    ) (return (global.get $uop_hist_50))
+    ) (return (global.get $uop_hist_51))
+    ) (return (global.get $uop_hist_52))
+    ) (return (global.get $uop_hist_53))
+    ) (return (global.get $uop_hist_54))
+    ) (return (global.get $uop_hist_55))
+    ) (return (global.get $uop_hist_56))
+    ) (return (global.get $uop_hist_57))
+    ) (return (global.get $uop_hist_58))
+    ) (return (global.get $uop_hist_59))
+    ) (return (global.get $uop_hist_60))
+    ) (return (global.get $uop_hist_61))
+    ) (return (global.get $uop_hist_62))
+    ) (return (global.get $uop_hist_63))
+    ) (return (global.get $uop_hist_64))
+    ) (return (global.get $uop_hist_65))
+    ) (return (global.get $uop_hist_66))
+    ) (return (global.get $uop_hist_67))
+    ) (return (global.get $uop_hist_68))
+    ) (return (global.get $uop_hist_69))
+    ) (return (global.get $uop_hist_70))
+    ) (return (global.get $uop_hist_71))
+    ) (return (global.get $uop_hist_72))
+    ) (return (global.get $uop_hist_73))
+    ) (return (global.get $uop_hist_74))
+    ) (return (global.get $uop_hist_75))
+    ) (return (global.get $uop_hist_76))
+    ) (return (global.get $uop_hist_77))
+    ) (return (global.get $uop_hist_78))
+    ) (return (global.get $uop_hist_79))
+    ) (return (global.get $uop_hist_80))
+    ) (return (global.get $uop_hist_81))
+    ) (return (global.get $uop_hist_82))
+    ) (return (global.get $uop_hist_83))
+    ) (return (global.get $uop_hist_84))
+    ) (return (global.get $uop_hist_85))
+    ) (return (global.get $uop_hist_86))
+    ) (return (global.get $uop_hist_87))
+    ) (return (global.get $uop_hist_88))
+    ) (return (global.get $uop_hist_89))
+    ) (return (global.get $uop_hist_90))
+    ) (return (global.get $uop_hist_91))
+    ) (return (global.get $uop_hist_92))
+    ) (return (global.get $uop_hist_93))
+    ) (return (global.get $uop_hist_94))
+    ) (return (global.get $uop_hist_95))
+    ) (return (global.get $uop_hist_96))
+    ) (return (global.get $uop_hist_97))
+    ) (return (global.get $uop_hist_98))
+    ) (return (global.get $uop_hist_99))
+    ) (return (global.get $uop_hist_100))
+    ) (return (global.get $uop_hist_101))
+    ) (return (global.get $uop_hist_102))
+    ) (return (global.get $uop_hist_103))
+    ) (return (global.get $uop_hist_104))
+    ) (return (global.get $uop_hist_105))
+    ) (return (global.get $uop_hist_106))
+    ) (return (global.get $uop_hist_107))
+    ) (return (global.get $uop_hist_108))
+    ) (return (global.get $uop_hist_109))
+    ) (return (global.get $uop_hist_110))
+    ) (return (global.get $uop_hist_111))
+    ) (return (global.get $uop_hist_112))
+    ) (return (global.get $uop_hist_113))
+    ) (return (global.get $uop_hist_114))
+    ) (return (global.get $uop_hist_115))
+    ) (return (global.get $uop_hist_116))
+    ) (return (global.get $uop_hist_117))
+    ) (return (global.get $uop_hist_118))
+    ) (return (global.get $uop_hist_119))
+    ) (return (global.get $uop_hist_120))
+    ) (return (global.get $uop_hist_121))
+    ) (return (global.get $uop_hist_122))
+    ) (return (global.get $uop_hist_123))
+    ) (return (global.get $uop_hist_124))
+    ) (return (global.get $uop_hist_125))
+    ) (return (global.get $uop_hist_126))
+    ) (return (global.get $uop_hist_127))
+    ) (return (global.get $uop_hist_128))
+    ) (return (global.get $uop_hist_129))
+    ) (return (global.get $uop_hist_130))
+    ) (return (global.get $uop_hist_131))
+    ) (return (global.get $uop_hist_132))
+    ) (return (global.get $uop_hist_133))
+    ) (return (global.get $uop_hist_134))
+    ) (return (global.get $uop_hist_135))
+    ) (return (global.get $uop_hist_136))
+    ) (return (global.get $uop_hist_137))
+    ) (return (global.get $uop_hist_138))
+    ) (return (global.get $uop_hist_139))
+    ) (return (global.get $uop_hist_140))
+    ) (return (global.get $uop_hist_141))
+    ) (return (global.get $uop_hist_142))
+    ) (return (global.get $uop_hist_143))
+    ) (return (global.get $uop_hist_144))
+    ) (return (global.get $uop_hist_145))
+    ) (return (global.get $uop_hist_146))
+    ) (return (global.get $uop_hist_147))
+    ) (return (global.get $uop_hist_148))
+    ) (return (global.get $uop_hist_149))
+    ) (return (global.get $uop_hist_150))
+    ) (return (global.get $uop_hist_151))
+    (unreachable))
+  (func (export "uop_hist_stat") (param $k i32) (result i64)
+    (if (i32.eqz (local.get $k)) (then (return (global.get $uop_hist_total))))
+    (if (i32.eq (local.get $k) (i32.const 1)) (then (return (global.get $uop_hist_blocks))))
+    (global.get $uop_hist_enters))
 
   (func $uop_fast (param $pc i32) (param $budget i32) (result i32)
     (local $ga i32) (local $w i32) (local $v i32) (local $x i64) (local $y i64) (local $q i64)
     (local $n i32) (local $bw i32) (local $dw i32) (local $sw i32)
     (local $t i32) (local $k i32) (local $p i32) (local $c i32) (local $fa f64) (local $fb f64)
+    (local $fs f32)
+    (local $xe i32) (local $xs i32) (local $xm i32) (local $xr i32) (local $xu i64) (local $xz i64) (local $xh i64)
     (loop $L
+      (if (global.get $uop_hist_on)
+        (then (call $uop_hist_note (i32.load (local.get $pc)))))
       (block $svc
       (block $miss
-      (block $c109 (block $c108
+      (block $c146 (block $c145 (block $c144 (block $c143
+      (block $n142 (block $n140 (block $n139 (block $n138 (block $n137 (block $n136 (block $n135 (block $n134 (block $n133 (block $n131 (block $n130 (block $n127 (block $n121 (block $n120
+      (block $c113 (block $c112 (block $c109 (block $c108
       (block $c107 (block $c106 (block $xar (block $c105 (block $c104 (block $c103 (block $c102
       (block $c101 (block $c100 (block $c99 (block $c98 (block $c97 (block $c96 (block $c95
       (block $c94 (block $c93 (block $c92 (block $c91
@@ -1388,11 +2886,27 @@
                   $svc
                   ;; 88-90 X87M / X87MS / X87R: calls, $uop_run's $uop_x87
                   $svc $svc $svc
-                  ;; 91-107 native x87
+                  ;; 91-107 native x87, emitted only under --uop-opt 0x80000 X87N
+                  ;; (102-104 and 106 move 80-bit images: never emitted)
                   $c91 $c92 $c93 $c94 $c95 $c96 $c97 $c98 $c99 $c100 $c101
-                  $c102 $c103 $c104 $c105 $c106 $c107
+                  $svc $svc $svc $c105 $svc $c107
                   ;; 108 SSER, 109 SSEM / 110 SSEMS (one arm)
                   $c108 $c109 $c109
+                  ;; 111 SAHFI: a service op ($uop_run's $uop_cold_op)
+                  $svc
+                  ;; 112 RETX (a service op only while a pending observer
+                  ;; is armed), 113 EXITR
+                  $c112 $c113
+                  ;; 114-119 not emitted here
+                  $c0 $c0 $c0 $c0 $c0 $c0
+                  ;; 120-142 native SSE (--uop-sse-native). The forms that
+                  ;; need a call (122-126, 128, 129, 132, 141) are service
+                  ;; ops: $uop_run's $uop_cold_op runs the same arm.
+                  $n120 $n121 $svc $svc $svc $svc $svc $n127 $svc $svc $n130 $n131 $svc $n133 $n134 $n135 $n136 $n137 $n138 $n139 $n140 $svc $n142
+                  ;; 143 XSWSAHF (--uop-opt 0x10000), 144-146 fused records (0x20000)
+                  $c143 $c144 $c145 $c146
+                  ;; 147 XTAG, 148 EXITC, 149 ICHK, 150 EXITI: $uop_run's
+                  $svc $svc $svc $svc
                   $c0
                   (i32.load (local.get $pc))))
         ;; 0 EXIT eip
@@ -2280,58 +3794,85 @@
         ;; 86 EMMS: the x87 tag word cleared, as $th_emms does
         (global.set $fpu_tag (i32.const 0))
         (local.set $pc (i32.add (local.get $pc) (i32.const 4))) (br $L))
-        ;; 91 XFLD32 code base idx sc disp w x: FLD m32
-        (br_if $svc (ux-ea-miss (i32.const 4))) (br_if $svc (ux-push-bad))
-        (ux-push (f64.promote_f32 (f32.load (ux-wa))))
+        ;; 91 XFLD32 code base idx sc disp w x: FLD m32 (with 0x80000 X87N:
+        ;; every 91-107 arm is 06's exact state change -- "native x87" above)
+        (br_if $svc (ux-ea-miss (i32.const 4))) (br_if $svc (ux-npush-bad))
+        (local.set $fa (f64.promote_f32 (f32.load (ux-wa))))
+        (global.set $fpu_top (local.get $p))
+        (ux-wr (local.get $p) (local.get $fa))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
         ;; 92 XFLD64: FLD m64
-        (br_if $svc (ux-ea-miss (i32.const 8))) (br_if $svc (ux-push-bad))
-        (ux-push (f64.load (ux-wa)))
+        (br_if $svc (ux-ea-miss (i32.const 8))) (br_if $svc (ux-npush-bad))
+        (local.set $fa (f64.load (ux-wa)))
+        (global.set $fpu_top (local.get $p))
+        (ux-wr (local.get $p) (local.get $fa))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
-        ;; 93 XFILD32: FILD m32
-        (br_if $svc (ux-ea-miss (i32.const 4))) (br_if $svc (ux-push-bad))
-        (ux-push (f64.convert_i32_s (i32.load (ux-wa))))
+        ;; 93 XFILD: FILD m32, or (bit 16) FILD m64 -- $fpu_push of the
+        ;; rounded f64, then $fpu_raw_set's exact shadow and its image
+        (if (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 0x10000))
+          (then
+            (br_if $svc (ux-ea-miss (i32.const 8))) (br_if $svc (ux-npush-bad))
+            (local.set $y (i64.load (ux-wa)))
+            (global.set $fpu_top (local.get $p))
+            (local.set $xe (local.get $p))
+            (f64.store (ux-slot (local.get $xe)) (f64.convert_i64_s (local.get $y)))
+            (i64.store offset=64 (ux-slot (local.get $xe)) (local.get $y))
+            (global.set $fpu_raw_tag (i32.or (global.get $fpu_raw_tag) (i32.shl (i32.const 1) (local.get $xe))))
+            (global.set $fpu_tag (i32.or (global.get $fpu_tag) (i32.shl (i32.const 1) (local.get $xe))))
+            (local.set $xs (select (i32.const 0x8000) (i32.const 0) (i64.lt_s (local.get $y) (i64.const 0))))
+            (local.set $x (select (i64.sub (i64.const 0) (local.get $y)) (local.get $y) (i64.lt_s (local.get $y) (i64.const 0))))
+            (if (i64.ne (local.get $x) (i64.const 0))
+              (then
+                (local.set $q (i64.clz (local.get $x)))
+                (local.set $x (i64.shl (local.get $x) (local.get $q)))
+                (local.set $xs (i32.or (local.get $xs) (i32.sub (i32.const 16446) (i32.wrap_i64 (local.get $q)))))))
+            (ux-img-pub)
+            (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L)))
+        (br_if $svc (ux-ea-miss (i32.const 4))) (br_if $svc (ux-npush-bad))
+        (local.set $fa (f64.convert_i32_s (i32.load (ux-wa))))
+        (global.set $fpu_top (local.get $p))
+        (ux-wr (local.get $p) (local.get $fa))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
-        ;; 94 XFST32: FST / FSTP (bit 16) m32
-        (br_if $svc (ux-ea-miss (i32.const 4))) (br_if $svc (ux-state-bad))
+        ;; 94 XFST32: FST / FSTP (bit 16) m32; FST reads the f64 whatever the tag
+        (br_if $svc (ux-ea-miss (i32.const 4)))
         (local.set $c (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 0x10000)))
-        (if (local.get $c) (then (br_if $svc (ux-pop-bad))))
+        (local.set $t (global.get $fpu_top))
+        (if (local.get $c) (then (br_if $svc (ux-npop-bad))))
         (f32.store (ux-wa) (f32.demote_f64 (f64.load (ux-slot (local.get $t)))))
-        (if (local.get $c)
-          (then (ux-pop) (global.set $fpu_tag (local.get $k)) (global.set $fpu_top (local.get $t))))
+        (if (local.get $c) (then (ux-npop)))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
         ;; 95 XFST64: FST / FSTP (bit 16) m64
-        (br_if $svc (ux-ea-miss (i32.const 8))) (br_if $svc (ux-state-bad))
+        (br_if $svc (ux-ea-miss (i32.const 8)))
         (local.set $c (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 0x10000)))
-        (if (local.get $c) (then (br_if $svc (ux-pop-bad))))
-        (f64.store (ux-wa) (f64.load (ux-slot (local.get $t))))
-        (if (local.get $c)
-          (then (ux-pop) (global.set $fpu_tag (local.get $k)) (global.set $fpu_top (local.get $t))))
+        (local.set $t (global.get $fpu_top))
+        (if (local.get $c) (then (br_if $svc (ux-npop-bad))))
+        (i64.store (ux-wa) (i64.load (ux-slot (local.get $t))))
+        (if (local.get $c) (then (ux-npop)))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
-        ;; 96 XFIST32: FIST / FISTP (bit 16) m32, $fpu_to_i32's rounding; a
-        ;; NaN or out-of-range value (IE, the indefinite) is 06's
-        (br_if $svc (ux-ea-miss (i32.const 4))) (br_if $svc (ux-state-bad))
-        (local.set $c (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 0x10000)))
-        (if (local.get $c) (then (br_if $svc (ux-pop-bad))))
-        (local.set $fa (f64.load (ux-slot (local.get $t))))
-        (ux-round)
-        (br_if $svc (i32.or (f64.ne (local.get $fa) (local.get $fa))
-                            (i32.or (f64.ge (local.get $fa) (f64.const 2147483648.0))
-                                    (f64.lt (local.get $fa) (f64.const -2147483648.0)))))
-        (i32.store (ux-wa) (i32.trunc_sat_f64_s (local.get $fa)))
-        (if (local.get $c)
-          (then (ux-pop) (global.set $fpu_tag (local.get $k)) (global.set $fpu_top (local.get $t))))
+        ;; 96 XFIST32: FIST / FISTP (bit 16) m32 from ST(0)'s image as
+        ;; $phys80_fist; IE, a PE under --trace-fpu, a missing image or an
+        ;; empty pop is 06's
+        (br_if $svc (ux-ea-miss (i32.const 4)))
+        (local.set $k (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 0x10000)))
+        (local.set $t (global.get $fpu_top))
+        (br_if $svc (i32.eqz (ux-img-ok (local.get $t))))
+        (if (local.get $k) (then (br_if $svc (ux-npop-bad))))
+        (br_if $svc (ux-fist (i64.const 0x80000000)))
+        (br_if $svc (i32.and (i32.ne (local.get $xs) (i32.const 0)) (i32.ne (global.get $fpu_trace) (i32.const 0))))
+        (i32.store (ux-wa) (i32.wrap_i64 (local.get $y)))
+        (ux-fist-sw)
+        (if (local.get $k) (then (ux-npop)))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
-        ;; 97 XFISTP64: FISTP m64, $fpu_to_i64's rounding (a live exact
-        ;; shadow is ux-state's $svc)
-        (br_if $svc (ux-ea-miss (i32.const 8))) (br_if $svc (ux-state-bad)) (br_if $svc (ux-pop-bad))
-        (local.set $fa (f64.load (ux-slot (local.get $t))))
-        (ux-round)
-        (br_if $svc (i32.or (f64.ne (local.get $fa) (local.get $fa))
-                            (i32.or (f64.ge (local.get $fa) (f64.const 9223372036854775808.0))
-                                    (f64.lt (local.get $fa) (f64.const -9223372036854775808.0)))))
-        (i64.store (ux-wa) (i64.trunc_sat_f64_s (local.get $fa)))
-        (ux-pop) (global.set $fpu_tag (local.get $k)) (global.set $fpu_top (local.get $t))
+        ;; 97 XFISTP64: FISTP m64, the same
+        (br_if $svc (ux-ea-miss (i32.const 8)))
+        (local.set $t (global.get $fpu_top))
+        (br_if $svc (i32.eqz (ux-img-ok (local.get $t))))
+        (br_if $svc (ux-npop-bad))
+        (br_if $svc (ux-fist (i64.const 0x8000000000000000)))
+        (br_if $svc (i32.and (i32.ne (local.get $xs) (i32.const 0)) (i32.ne (global.get $fpu_trace) (i32.const 0))))
+        (i64.store (ux-wa) (local.get $y))
+        (ux-fist-sw)
+        (ux-npop)
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
         ;; 98 XARM32: ST(0) op= m32 (D8 /r), or a compare: the operand, then $xar
         (br_if $svc (ux-ea-miss (i32.const 4)))
@@ -2349,34 +3890,11 @@
         (br_if $svc (ux-ea-miss (i32.const 2)))
         (i32.store16 (ux-wa) (global.get $fpu_cw))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
-        ;; 102 XFLDR code: FLD ST(rm), read before the push
-        (br_if $svc (ux-push-bad))
-        (ux-push (f64.load (ux-slot (i32.and (i32.add (local.get $t)
-                                                      (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 7)))
-                                             (i32.const 7)))))
-        (local.set $pc (i32.add (local.get $pc) (i32.const 8))) (br $L))
-        ;; 103 XFXCH code: FXCH ST(rm), both tagged valid as 06's two
-        ;; $fpu_set leave them
-        (br_if $svc (ux-state-bad))
-        (local.set $p (i32.and (i32.add (local.get $t) (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 7)))
-                               (i32.const 7)))
-        (local.set $fa (f64.load (ux-slot (local.get $t))))
-        (f64.store (ux-slot (local.get $t)) (f64.load (ux-slot (local.get $p))))
-        (f64.store (ux-slot (local.get $p)) (local.get $fa))
-        (global.set $fpu_tag (i32.or (local.get $k)
-          (i32.or (i32.shl (i32.const 1) (local.get $t)) (i32.shl (i32.const 1) (local.get $p)))))
-        (local.set $pc (i32.add (local.get $pc) (i32.const 8))) (br $L))
-        ;; 104 XFSTR code: FST / FSTP (bit 16) ST(rm)
-        (br_if $svc (ux-state-bad))
-        (local.set $c (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 0x10000)))
-        (if (local.get $c) (then (br_if $svc (ux-pop-bad))))
-        (local.set $p (i32.and (i32.add (local.get $t) (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 7)))
-                               (i32.const 7)))
-        (f64.store (ux-slot (local.get $p)) (f64.load (ux-slot (local.get $t))))
-        (local.set $k (i32.or (local.get $k) (i32.shl (i32.const 1) (local.get $p))))
-        (if (local.get $c) (then (ux-pop)))
-        (global.set $fpu_tag (local.get $k)) (global.set $fpu_top (local.get $t))
-        (local.set $pc (i32.add (local.get $pc) (i32.const 8))) (br $L))
+        ;; 102-104, 106 (FLD / FXCH / FST ST(i), FCHS / FABS) move 80-bit
+        ;; images ($phys80_push_copy and friends): never emitted, 06's
+        (br $svc))
+        (br $svc))
+        (br $svc))
         ;; 105 XARR code: register arithmetic or compare with ST(rm), then $xar
         (local.set $fb (f64.load (ux-slot (i32.and (i32.add (global.get $fpu_top)
                                                             (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 7)))
@@ -2384,12 +3902,13 @@
         ;; $xar: ST(0) with $fb (the other operand), the code word's kind.
         ;; Everything that can send the op to 06 is tested before any write.
         (local.set $c (i32.load offset=4 (local.get $pc)))
-        (br_if $svc (ux-state-bad))
+        (local.set $t (global.get $fpu_top))
+        (local.set $k (global.get $fpu_tag))
         (local.set $fa (f64.load (ux-slot (local.get $t))))
         (local.set $n (i32.and (i32.shr_u (local.get $c) (i32.const 22)) (i32.const 3)))
         (if (local.get $n)
           (then
-            (br_if $svc (ux-pop-bad))
+            (br_if $svc (i32.eqz (i32.and (i32.shr_u (local.get $k) (local.get $t)) (i32.const 1))))
             (br_if $svc (i32.and (i32.eq (local.get $n) (i32.const 2))
                                  (i32.eqz (i32.and (i32.shr_u (local.get $k)
                                                               (i32.and (i32.add (local.get $t) (i32.const 1)) (i32.const 7)))
@@ -2397,51 +3916,111 @@
         (local.set $v (i32.and (i32.shr_u (local.get $c) (i32.const 16)) (i32.const 7)))
         (if (i32.eq (local.get $v) (i32.const 4))
           (then
-            ;; $fpu_compare(ST(0), other): C3/C2/C0; unordered is 06's (IE)
-            (br_if $svc (i32.or (f64.ne (local.get $fa) (local.get $fa)) (f64.ne (local.get $fb) (local.get $fb))))
-            (global.set $fpu_sw
-              (i32.or (i32.and (global.get $fpu_sw) (i32.const 0xB8FF))
-                      (select (i32.const 0x0100)
-                              (select (i32.const 0x4000) (i32.const 0) (f64.eq (local.get $fa) (local.get $fb)))
-                              (f64.lt (local.get $fa) (local.get $fb))))))
+            ;; $phys80_compare on the images (ST(0)'s and ST(rm)'s, or the
+            ;; m32/m64 operand's as it derives it): only when it would answer,
+            ;; i.e. both tagged and imaged, canonical, no NaN, infinity or
+            ;; denormal (its DE and its f64 fallback are 06's). C1 cleared.
+            (br_if $svc (i32.eqz (i32.and (i32.shr_u (local.get $k) (local.get $t)) (i32.const 1))))
+            (br_if $svc (i32.eqz (ux-img-ok (local.get $t))))
+            (local.set $xu (i64.load (i32.add (global.get $mmx_base) (i32.shl (local.get $t) (i32.const 3)))))
+            (local.set $xe (i32.load16_u (i32.add (global.get $fpu_image_base) (i32.shl (local.get $t) (i32.const 1)))))
+            (if (i32.and (local.get $c) (i32.const 0x1000000))
+              (then
+                (local.set $p (i32.and (i32.add (local.get $t) (i32.and (local.get $c) (i32.const 7))) (i32.const 7)))
+                (br_if $svc (i32.eqz (i32.and (i32.shr_u (local.get $k) (local.get $p)) (i32.const 1))))
+                (br_if $svc (i32.eqz (ux-img-ok (local.get $p))))
+                (local.set $xz (i64.load (i32.add (global.get $mmx_base) (i32.shl (local.get $p) (i32.const 3)))))
+                (local.set $xs (i32.load16_u (i32.add (global.get $fpu_image_base) (i32.shl (local.get $p) (i32.const 1))))))
+              (else
+                (local.set $x (i64.reinterpret_f64 (local.get $fb)))
+                (local.set $xs (i32.and (i32.wrap_i64 (i64.shr_u (local.get $x) (i64.const 48))) (i32.const 0x8000)))
+                (local.set $xm (i32.and (i32.wrap_i64 (i64.shr_u (local.get $x) (i64.const 52))) (i32.const 2047)))
+                (br_if $svc (i32.eq (local.get $xm) (i32.const 2047)))
+                (local.set $xz (i64.and (local.get $x) (i64.const 0xFFFFFFFFFFFFF)))
+                ;; an f64 denormal operand is a denormal image: 06's
+                (br_if $svc (i32.and (i32.eqz (local.get $xm)) (i64.ne (local.get $xz) (i64.const 0))))
+                (if (local.get $xm)
+                  (then (local.set $xz (i64.or (i64.const 0x8000000000000000) (i64.shl (local.get $xz) (i64.const 11))))
+                        (local.set $xs (i32.or (local.get $xs) (i32.add (local.get $xm) (i32.const 15360))))))))
+            ;; canonical zero (E=0, mantissa 0) or normal finite (0<E<7FFF, J=1)
+            (local.set $xm (i32.and (local.get $xe) (i32.const 32767)))
+            (local.set $xr (i32.and (local.get $xs) (i32.const 32767)))
+            (br_if $svc (i32.or
+              (select (i64.ne (local.get $xu) (i64.const 0))
+                      (i32.or (i32.eq (local.get $xm) (i32.const 32767)) (i64.ge_s (local.get $xu) (i64.const 0)))
+                      (i32.eqz (local.get $xm)))
+              (select (i64.ne (local.get $xz) (i64.const 0))
+                      (i32.or (i32.eq (local.get $xr) (i32.const 32767)) (i64.ge_s (local.get $xz) (i64.const 0)))
+                      (i32.eqz (local.get $xr)))))
+            ;; the relation: C0 below, C3 equal, nothing above
+            (local.set $v
+              (if (result i32) (i32.and (i64.eqz (local.get $xu)) (i64.eqz (local.get $xz)))
+                (then (i32.const 0x4000))
+                (else (if (result i32) (i32.ne (i32.and (local.get $xe) (i32.const 0x8000)) (i32.and (local.get $xs) (i32.const 0x8000)))
+                  (then (select (i32.const 0x0100) (i32.const 0) (i32.and (local.get $xe) (i32.const 0x8000))))
+                  (else (if (result i32) (i32.and (i32.eq (local.get $xm) (local.get $xr)) (i64.eq (local.get $xu) (local.get $xz)))
+                    (then (i32.const 0x4000))
+                    (else (select (i32.const 0x0100) (i32.const 0)
+                            (i32.xor (i32.or (i32.lt_u (local.get $xm) (local.get $xr))
+                                             (i32.and (i32.eq (local.get $xm) (local.get $xr)) (i64.lt_u (local.get $xu) (local.get $xz))))
+                                     (i32.ne (i32.and (local.get $xe) (i32.const 0x8000)) (i32.const 0)))))))))))
+            (global.set $fpu_sw (i32.or (i32.and (global.get $fpu_sw) (i32.const 0xB8FF)) (local.get $v))))
           (else
             ;; x, y = $fa, $fb, swapped by bit 19
             (if (i32.and (local.get $c) (i32.const 0x80000))
               (then (local.set $fa (local.get $fb))
                     (local.set $fb (f64.load (ux-slot (local.get $t))))))
-            ;; $fpu_arith's ZE: a zero divisor
+            ;; $fpu_arith's ZE: a zero divisor; $fpu_mul's PC=24 rounding
             (br_if $svc (i32.and (i32.and (i32.eq (local.get $v) (i32.const 3))
                                           (i32.ne (i32.and (local.get $c) (i32.const 0x100000)) (i32.const 0)))
                                  (f64.eq (local.get $fb) (f64.const 0))))
+            (br_if $svc (i32.and (i32.eq (local.get $v) (i32.const 1))
+                                 (i32.eqz (i32.and (global.get $fpu_cw) (i32.const 0x300)))))
             (local.set $fa
               (if (result f64) (i32.eqz (local.get $v)) (then (f64.add (local.get $fa) (local.get $fb)))
               (else (if (result f64) (i32.eq (local.get $v) (i32.const 1))
-                (then (if (result f64) (i32.and (global.get $fpu_cw) (i32.const 0x300))
-                        (then (f64.mul (local.get $fa) (local.get $fb)))
-                        (else (call $fpu_mul (local.get $fa) (local.get $fb)))))
+                (then (f64.mul (local.get $fa) (local.get $fb)))
               (else (if (result f64) (i32.eq (local.get $v) (i32.const 2))
                 (then (f64.sub (local.get $fa) (local.get $fb)))
                 (else (f64.div (local.get $fa) (local.get $fb)))))))))
-            (local.set $p (select (i32.and (i32.add (local.get $t) (i32.and (local.get $c) (i32.const 7))) (i32.const 7))
-                                  (local.get $t)
-                                  (i32.and (local.get $c) (i32.const 0x200000))))
-            (f64.store (ux-slot (local.get $p)) (local.get $fa))
-            (local.set $k (i32.or (local.get $k) (i32.shl (i32.const 1) (local.get $p))))))
+            (ux-wr (select (i32.and (i32.add (local.get $t) (i32.and (local.get $c) (i32.const 7))) (i32.const 7))
+                           (local.get $t)
+                           (i32.and (local.get $c) (i32.const 0x200000)))
+                   (local.get $fa))))
         (if (local.get $n)
-          (then (ux-pop)
-                (if (i32.eq (local.get $n) (i32.const 2)) (then (ux-pop)))))
-        (global.set $fpu_tag (local.get $k)) (global.set $fpu_top (local.get $t))
+          (then (ux-npop)
+                (if (i32.eq (local.get $n) (i32.const 2)) (then (ux-npop)))))
         (local.set $pc (i32.add (local.get $pc)
                                 (select (i32.const 8) (i32.const 32) (i32.and (local.get $c) (i32.const 0x1000000)))))
+        ;; --uop-opt 0x100000 X87CB: a compare whose code word has bit 25
+        ;; (07e $uc_cb_hoist_rec / $uc_cond) is followed by 143 XSWSAHF,
+        ;; 58 CHK x, 9 ANDI t EAX m and 21 BNEZ / 22 BEQZ t: run their bodies
+        ;; here, in their order, with their writes (AX, SW, the flag record,
+        ;; t), CHK's exit and BNEZ's one-block charge, instead of four more
+        ;; dispatches. The ops are checked as they lie in the program, so
+        ;; any other sequence runs unfused. Call-free ($get_of is ux-of).
+        (if (i32.and (local.get $c) (i32.const 0x2000000))
+          (then
+            (if (i32.and
+                  (i32.and (i32.eq (i32.load (local.get $pc)) (i32.const 143))
+                           (i32.and (i32.eq (i32.load offset=4 (local.get $pc)) (i32.const 58))
+                                    (i32.eq (i32.load offset=12 (local.get $pc)) (i32.const 9))))
+                  (i32.and (i32.and (i32.eq (i32.load offset=20 (local.get $pc)) (global.get $reg_base))
+                                    (i32.lt_u (i32.sub (i32.load offset=28 (local.get $pc)) (i32.const 21)) (i32.const 2)))
+                           (i32.eq (i32.load offset=32 (local.get $pc)) (i32.load offset=16 (local.get $pc)))))
+              (then
+                (ux-swsahf)
+                (if (i32.le_s (local.get $budget) (i32.const 0))
+                  (then (local.set $pc (i32.load offset=8 (local.get $pc))) (br $L)))
+                (local.set $v (i32.and (i32.load (global.get $reg_base)) (i32.load offset=24 (local.get $pc))))
+                (i32.store (i32.load offset=16 (local.get $pc)) (local.get $v))
+                (local.set $budget (i32.sub (local.get $budget) (i32.const 1)))
+                (local.set $pc
+                  (select (i32.load offset=36 (local.get $pc)) (i32.add (local.get $pc) (i32.const 40))
+                          (i32.xor (i32.ne (local.get $v) (i32.const 0))
+                                   (i32.eq (i32.load offset=28 (local.get $pc)) (i32.const 22)))))))))
         (br $L))
-        ;; 106 XUN code: FCHS (rm 0) / FABS (rm 1)
-        (br_if $svc (ux-state-bad))
-        (local.set $fa (f64.load (ux-slot (local.get $t))))
-        (f64.store (ux-slot (local.get $t))
-          (select (f64.abs (local.get $fa)) (f64.neg (local.get $fa))
-                  (i32.and (i32.load offset=4 (local.get $pc)) (i32.const 1))))
-        (global.set $fpu_tag (i32.or (local.get $k) (i32.shl (i32.const 1) (local.get $t))))
-        (local.set $pc (i32.add (local.get $pc) (i32.const 8))) (br $L))
+        (br $svc))
         ;; 107 XFNSTSW code: FNSTSW AX
         (global.set $fpu_sw (i32.or (i32.and (global.get $fpu_sw) (i32.const 0xC7FF))
                                     (i32.shl (global.get $fpu_top) (i32.const 11))))
@@ -2456,17 +4035,278 @@
         (call $uop_sse_mem (i32.load offset=4 (local.get $pc))
           (i32.shr_u (i32.load offset=16 (local.get $pc)) (i32.const 8)) (local.get $ga))
         (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 112 RETX a imm x s -- --uop-opt 0x800: a RET whose address (a, read
+        ;; from [esp]) no call in the program named. What $th_ret does
+        ;; besides the pop goes to threaded code at the RET (x, ESP untouched):
+        ;; address 0, and the thread-return, null-transfer, call-stack and
+        ;; callback-feed recorders. Otherwise the pending seam, ESP += 4 + imm,
+        ;; and on to s, the stub that materializes the flags for EXITR.
+        (local.set $v (i32.load (i32.load offset=4 (local.get $pc))))
+        (if (i32.or (i32.or (i32.eqz (local.get $v)) (i32.ne (global.get $thread_return_slot) (i32.const 0)))
+                    (i32.or (i32.ne (global.get $null_transfer_on) (i32.const 0))
+                            (i32.or (i32.ne (global.get $cs_enabled) (i32.const 0))
+                                    (i32.ne (global.get $callback_feed_enabled) (i32.const 0)))))
+          (then (local.set $pc (i32.load offset=12 (local.get $pc))) (br $L)))
+        ;; an armed pending observer needs $pending_pop (a call): the whole
+        ;; arm runs again in $uop_cold_op, nothing written yet
+        (br_if $svc (i32.or (global.get $dao_status) (global.get $pending_armed)))
+        (i32.store offset=16 (global.get $reg_base)
+          (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.add (i32.const 4) (i32.load offset=8 (local.get $pc)))))
+        (local.set $pc (i32.load offset=16 (local.get $pc)))
+        (br $L))
+        ;; 113 EXITR a -- leave to the address in a as the RET's transfer:
+        ;; one block spent, as $branch_end would; none left, and threaded
+        ;; code would stop the batch at that address (EXITB's form). With
+        ;; blocks left, $uop_run (io kind 3) continues in the program
+        ;; compiled at that address that its enter op would run
+        ;; ($uop_ret_chain, a call): the same charge, without the round trip
+        ;; through $branch_end and the enter.
+        (global.set $eip (i32.load (i32.load offset=4 (local.get $pc))))
+        (if (i32.gt_s (local.get $budget) (i32.const 0))
+          (then (global.set $uop_io_kind (i32.const 3))
+                (global.set $uop_io_budget (i32.sub (local.get $budget) (i32.const 1))))
+          (else (global.set $uop_io_kind (i32.const 0))
+                (global.set $uop_bexit (i32.const 1))
+                (global.set $uop_io_budget (i32.const 0))))
+        (return (local.get $pc)))
+        ;; ---- native SSE (07e $uc_ssen_op, --uop-sse-native) ----
+        ;; Each arm is the 06c handler's arm for that subop on the XMM file,
+        ;; the same helpers in the same order (see 06c $th_sse_rr / the
+        ;; dedicated and --sse-fast handlers), so the result is the threaded
+        ;; one bit for bit. Register forms: d s the XMM byte offsets in the
+        ;; file, a general register its slot address; k the subop.
+        ;; 120 XMOV d s (sub 0: the whole register)
+        (v128.store (ux-xd) (v128.load (ux-xs)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 12))) (br $L))
+        ;; 121 XMOVSS d s: lane 0, the upper 96 bits kept
+        (i32.store (ux-xd) (i32.load (ux-xs)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 12))) (br $L))
+        ;; 127 XSSAR d s k: ADDSS 10 / MULSS 11 / DIVSS 13 / SUBSS 14, lane 0
+        (local.set $n (ux-xd))
+        (ux-ss-arith (i32.load offset=12 (local.get $pc)) (f32.load (ux-xs)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 16))) (br $L))
+        ;; 130 XCVTSI2SS d r: lane 0 from the general register's slot
+        (f32.store (ux-xd) (f32.convert_i32_s (i32.load (i32.load offset=8 (local.get $pc)))))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 12))) (br $L))
+        ;; 131 XCVTSI2SD d r: the low qword
+        (f64.store (ux-xd) (f64.convert_i32_s (i32.load (i32.load offset=8 (local.get $pc)))))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 12))) (br $L))
+        ;; 133 XLOGIC d s k: XORPS 1 / ANDPS 22 / ANDNPS 23 / ORPS 24
+        (local.set $k (i32.load offset=12 (local.get $pc)))
+        (v128.store (ux-xd)
+          (if (result v128) (i32.eq (local.get $k) (i32.const 1))
+            (then (v128.xor (v128.load (ux-xd)) (v128.load (ux-xs))))
+            (else (if (result v128) (i32.eq (local.get $k) (i32.const 22))
+              (then (v128.and (v128.load (ux-xd)) (v128.load (ux-xs))))
+              (else (if (result v128) (i32.eq (local.get $k) (i32.const 23))
+                (then (v128.andnot (v128.load (ux-xs)) (v128.load (ux-xd))))
+                (else (v128.or (v128.load (ux-xd)) (v128.load (ux-xs))))))))))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 16))) (br $L))
+        ;; Memory forms, 109's layout (code base idx sc|h<<8 disp w x; the
+        ;; XMM register in code bits 4-6): proved in the window, else 109's
+        ;; service op runs the handler.
+        ;; 134 XMOVSS_LD: m32 into lane 0, bits 32-127 zeroed
+        (br_if $svc (ux-ea-miss (i32.const 4)))
+        (local.set $n (ux-xm))
+        (i32.store (local.get $n) (i32.load (ux-wa)))
+        (i32.store offset=4 (local.get $n) (i32.const 0))
+        (i64.store offset=8 (local.get $n) (i64.const 0))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 135 XMOVSS_ST: lane 0 to m32
+        (br_if $svc (ux-ea-miss (i32.const 4)))
+        (i32.store (ux-wa) (i32.load (ux-xm)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 136 XMOVSD_LD (MOVSD / MOVQ xmm, m64): the upper qword zeroed
+        (br_if $svc (ux-ea-miss (i32.const 8)))
+        (local.set $n (ux-xm))
+        (i64.store (local.get $n) (i64.load (ux-wa)))
+        (i64.store offset=8 (local.get $n) (i64.const 0))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 137 XMOVSD_ST: the low qword to m64
+        (br_if $svc (ux-ea-miss (i32.const 8)))
+        (i64.store (ux-wa) (i64.load (ux-xm)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 138 XLD128 (sub 0, no alignment check, as 06c's mov arm)
+        (br_if $svc (ux-ea-miss (i32.const 16)))
+        (v128.store (ux-xm) (v128.load (ux-wa)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 139 XST128
+        (br_if $svc (ux-ea-miss (i32.const 16)))
+        (v128.store (ux-wa) (v128.load (ux-xm)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 140 XSSARM: ADD/MUL/DIV/SUBSS xmm, m32 (subop in code bits 8-15)
+        (br_if $svc (ux-ea-miss (i32.const 4)))
+        (local.set $n (ux-xm))
+        (ux-ss-arith (i32.and (i32.shr_u (i32.load offset=4 (local.get $pc)) (i32.const 8)) (i32.const 0xFF))
+                     (f32.load (ux-wa)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 32))) (br $L))
+        ;; 142 XMOVSD d s (sub 37 between registers): the low qword
+        (i64.store (ux-xd) (i64.load (ux-xs)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 12))) (br $L))
+        ;; 143 XSWSAHF -- --uop-opt 0x10000 V2c: FNSTSW AX (107) then SAHF
+        ;; (111) in one op, $load_eflags's raw record built from AH directly.
+        ;; OF is the one flag SAHF keeps, read before the record changes;
+        ;; DF and the other kept bits round-trip through $build_eflags /
+        ;; $load_eflags unchanged, which leaves $eflags_extra masked as it.
+        (ux-swsahf)
+        (local.set $pc (i32.add (local.get $pc) (i32.const 4))) (br $L))
+        ;; 144 RECSUB a b shift mask -- --uop-opt 0x20000 C3: REC 2 a b
+        ;; ((a - b) & mask) shift, the SUB (and ANDI) it needed folded in
+        (local.set $v (i32.load (i32.load offset=4 (local.get $pc))))
+        (local.set $w (i32.load (i32.load offset=8 (local.get $pc))))
+        (global.set $flag_op (i32.const 2))
+        (global.set $flag_a (local.get $v))
+        (global.set $flag_b (local.get $w))
+        (global.set $flag_res (i32.and (i32.sub (local.get $v) (local.get $w)) (i32.load offset=16 (local.get $pc))))
+        (global.set $flag_sign_shift (i32.load offset=12 (local.get $pc)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 20))) (br $L))
+        ;; 145 RECADD r b shift mask: REC 1 ((r - b) & mask) b r shift
+        (local.set $v (i32.load (i32.load offset=4 (local.get $pc))))
+        (local.set $w (i32.load (i32.load offset=8 (local.get $pc))))
+        (global.set $flag_op (i32.const 1))
+        (global.set $flag_a (i32.and (i32.sub (local.get $v) (local.get $w)) (i32.load offset=16 (local.get $pc))))
+        (global.set $flag_b (local.get $w))
+        (global.set $flag_res (local.get $v))
+        (global.set $flag_sign_shift (i32.load offset=12 (local.get $pc)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 20))) (br $L))
+        ;; 146 RECAND x y shift: REC 3 0 0 (x & y) shift
+        (global.set $flag_op (i32.const 3))
+        (global.set $flag_a (i32.const 0))
+        (global.set $flag_b (i32.const 0))
+        (global.set $flag_res (i32.and (i32.load (i32.load offset=4 (local.get $pc)))
+                                       (i32.load (i32.load offset=8 (local.get $pc)))))
+        (global.set $flag_sign_shift (i32.load offset=12 (local.get $pc)))
+        (local.set $pc (i32.add (local.get $pc) (i32.const 16))) (br $L))
+      ;; --uop-opt 0x2000000 TLB: the block is proved already ($uop_tlb_slot);
+      ;; install it and run the op again. Every access that reaches $miss is
+      ;; at most 8 bytes, so one starting at or below block+0xFFF8 is inside
+      ;; the installed window and cannot miss again; one straddling the
+      ;; block's end takes the service. Not under the win census, which
+      ;; follows every window change.
+      (if (i32.and (i32.ne (i32.and (global.get $uop_opt) (i32.const 0x2000000)) (i32.const 0))
+                   (i32.and (i32.le_u (i32.and (local.get $ga) (i32.const 0xFFFF)) (i32.const 0xFFF8))
+                            (i32.eqz (global.get $uwc_on))))
+        (then
+          (local.set $t (i32.add (i32.add (global.get $uop_arena) (global.get $uop_wins_off))
+            (i32.add (i32.const 0x2E00) (i32.and (i32.shr_u (local.get $ga) (i32.const 12)) (i32.const 0xF0)))))
+          (if (i32.and
+                (i32.and (i32.eq (i32.load (local.get $t)) (i32.or (i32.and (local.get $ga) (i32.const 0xFFFF0000)) (i32.const 1)))
+                         (i32.eq (i32.load offset=12 (local.get $t)) (i32.load (global.get $UOP_WIN_EPOCH))))
+                (i32.ge_u (i32.load offset=8 (local.get $t)) (i32.ne (i32.load offset=12 (local.get $w)) (i32.const 0))))
+            (then
+              ;; lo and delta first, the span last ($uop_reguard_wide's order)
+              (i32.store (local.get $w) (i32.and (local.get $ga) (i32.const 0xFFFF0000)))
+              (i32.store offset=8 (local.get $w) (i32.load offset=4 (local.get $t)))
+              (i32.store offset=4 (local.get $w) (i32.const 0x10000))
+              (global.set $uop_tlb_hits (i32.add (global.get $uop_tlb_hits) (i32.const 1)))
+              (br $L)))))
       ;; A memory access left its window: $uop_run re-guards (a call).
       (global.set $uop_io_ga (local.get $ga))
       (global.set $uop_io_w (local.get $w))
       (global.set $uop_io_kind (i32.const 2))
       (global.set $uop_io_budget (local.get $budget))
       (return (local.get $pc)))
+      ;; --uop-opt 0x004: the pending CALL/RET seams 79/80/87 are no-ops
+      ;; while neither observer is armed ($pending_push/$pending_pop/
+      ;; $pending_entry return at once), so step over them here instead of
+      ;; leaving $uop_fast for each.
+      (if (i32.and (i32.ne (i32.and (global.get $uop_opt) (i32.const 4)) (i32.const 0))
+                   (i32.eqz (i32.or (global.get $dao_status) (global.get $pending_armed))))
+        (then
+          (local.set $v (i32.load (local.get $pc)))
+          (if (i32.eq (local.get $v) (i32.const 79))
+            (then (global.set $uop_opt_seams (i32.add (global.get $uop_opt_seams) (i32.const 1)))
+                  (local.set $pc (i32.add (local.get $pc) (i32.const 16))) (br $L)))
+          (if (i32.or (i32.eq (local.get $v) (i32.const 80)) (i32.eq (local.get $v) (i32.const 87)))
+            (then (global.set $uop_opt_seams (i32.add (global.get $uop_opt_seams) (i32.const 1)))
+                  (local.set $pc (i32.add (local.get $pc) (i32.const 12))) (br $L)))))
       ;; An op that needs a call, still at $pc.
       (global.set $uop_io_kind (i32.const 1))
       (global.set $uop_io_budget (local.get $budget))
       (return (local.get $pc)))
     (unreachable))
+
+  ;; The service ops that are $uop_fast arms in all but the call: 111 SAHFI,
+  ;; 112 RETX with a pending observer armed, and the native SSE forms built
+  ;; on a 06c helper (122-126, 128, 129, 132, 141). $uop_fast is a loop
+  ;; whose every arm is call-free (docs/design/uop-optimizer-pipeline.md
+  ;; §5.4): an arm with a call clobbers the registers the engine keeps its
+  ;; loop state in, and V8 then spends a move on every dispatch of every op
+  ;; (measured: 13 -> 14 insns per dispatch on arm64, +1.4-2.9% host
+  ;; instructions with every opt off). Each arm here is the one that left
+  ;; $uop_fast, unchanged, so the result is the same bit for bit; $uop_run
+  ;; calls it without counting a service exit, as the arm was not one.
+  ;; Returns the next pc. (113 EXITR is $uop_run's, it changes the budget.)
+  (func $uop_cold_op (param $pc i32) (result i32)
+    (local $ga i32) (local $w i32) (local $v i32) (local $n i32) (local $x i64) (local $op i32)
+    (local.set $op (i32.load (local.get $pc)))
+    ;; 111 SAHFI: --uop-opt 0x4000, $th_sahf (handler 212) inline -- SF ZF
+    ;; AF PF CF from AH, every other flag as it was
+    (if (i32.eq (local.get $op) (i32.const 111)) (then
+      (call $load_eflags (i32.or
+        (i32.and (call $build_eflags) (i32.const 0xFFFFFF2A))
+        (i32.and (i32.shr_u (i32.load (global.get $reg_base)) (i32.const 8)) (i32.const 0xD5))))
+      (return (i32.add (local.get $pc) (i32.const 4)))))
+    ;; 112 RETX a imm x s: $uop_fast's arm, with the pending seam
+    (if (i32.eq (local.get $op) (i32.const 112)) (then
+      (local.set $v (i32.load (i32.load offset=4 (local.get $pc))))
+      (if (i32.or (i32.or (i32.eqz (local.get $v)) (i32.ne (global.get $thread_return_slot) (i32.const 0)))
+                  (i32.or (i32.ne (global.get $null_transfer_on) (i32.const 0))
+                          (i32.or (i32.ne (global.get $cs_enabled) (i32.const 0))
+                                  (i32.ne (global.get $callback_feed_enabled) (i32.const 0)))))
+        (then (return (i32.load offset=12 (local.get $pc)))))
+      (if (i32.or (global.get $dao_status) (global.get $pending_armed))
+        (then (call $pending_pop (local.get $v) (i32.load offset=16 (global.get $reg_base)))))
+      (i32.store offset=16 (global.get $reg_base)
+        (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.add (i32.const 4) (i32.load offset=8 (local.get $pc)))))
+      (return (i32.load offset=16 (local.get $pc)))))
+    ;; 122 XCVTSS2SD d s: the low qword, the upper kept
+    (if (i32.eq (local.get $op) (i32.const 122)) (then
+      (i64.store (ux-xd) (call $sse_promote_bits (i32.load (ux-xs))))
+      (return (i32.add (local.get $pc) (i32.const 12)))))
+    ;; 123 XCVTPS2PD d s
+    (if (i32.eq (local.get $op) (i32.const 123)) (then
+      (v128.store (ux-xd) (call $sse_promote_pair (v128.load (ux-xs))))
+      (return (i32.add (local.get $pc) (i32.const 12)))))
+    ;; 124 XCVTSD2SS d s: lane 0, the upper kept
+    (if (i32.eq (local.get $op) (i32.const 124)) (then
+      (i32.store (ux-xd) (call $sse_demote_bits (i64.load (ux-xs))))
+      (return (i32.add (local.get $pc) (i32.const 12)))))
+    ;; 125 XCVTPD2PS d s: both lanes read before the write, upper zeroed
+    (if (i32.eq (local.get $op) (i32.const 125)) (then
+      (local.set $n (i32.load offset=8 (local.get $pc)))
+      (local.set $x (i64.extend_i32_u (call $sse_demote_bits
+        (i64.load (i32.add (global.get $xmm_base) (local.get $n))))))
+      (local.set $x (i64.or (local.get $x) (i64.shl (i64.extend_i32_u (call $sse_demote_bits
+        (i64.load offset=8 (i32.add (global.get $xmm_base) (local.get $n))))) (i64.const 32))))
+      (local.set $n (ux-xd))
+      (i64.store (local.get $n) (local.get $x))
+      (i64.store offset=8 (local.get $n) (i64.const 0))
+      (return (i32.add (local.get $pc) (i32.const 12)))))
+    ;; 126 XSDAR d s k: ADDSD 40 / MULSD 41 / SUBSD 42
+    (if (i32.eq (local.get $op) (i32.const 126)) (then
+      (call $sse_sd_arith (i32.sub (i32.load offset=12 (local.get $pc)) (i32.const 40)) (ux-xd) (ux-xs))
+      (return (i32.add (local.get $pc) (i32.const 16)))))
+    ;; 128 XCOMISS d s: (U)COMISS
+    (if (i32.eq (local.get $op) (i32.const 128)) (then
+      (call $sse_compare_flags (f32.load (ux-xd)) (f32.load (ux-xs)))
+      (return (i32.add (local.get $pc) (i32.const 12)))))
+    ;; 129 XCOMISD d s: (U)COMISD
+    (if (i32.eq (local.get $op) (i32.const 129)) (then
+      (call $sse_compare_flags_f64 (f64.load (ux-xd)) (f64.load (ux-xs)))
+      (return (i32.add (local.get $pc) (i32.const 12)))))
+    ;; 132 XCVTTSS2SI r s: d is the general register's slot
+    (if (i32.eq (local.get $op) (i32.const 132)) (then
+      (i32.store (i32.load offset=4 (local.get $pc)) (call $sse_cvtt_f32_i32 (f32.load (ux-xs))))
+      (return (i32.add (local.get $pc) (i32.const 12)))))
+    ;; 141 XCVTSS2SDM: CVTSS2SD xmm, m32, the upper qword kept. Outside its
+    ;; window it is the service exit its fast arm took: counted, and 109's
+    ;; service op re-guards or runs the handler.
+    (if (ux-ea-miss (i32.const 4)) (then
+      (global.set $uop_opt_svc (i32.add (global.get $uop_opt_svc) (i32.const 1)))
+      (return (call $uop_sse_svc (local.get $pc)))))
+    (i64.store (ux-xm) (call $sse_promote_bits (i32.load (ux-wa))))
+    (i32.add (local.get $pc) (i32.const 32)))
 
   ;; ===================================================================
   ;; Installation. A program header, $UOP_HDR (48) bytes, precedes its code:
@@ -2573,9 +4413,25 @@
   ;; program address or 0; everything it wrote is data in $UOP_ARENA.
   ;; Answers 1 when the head's verdict is a settled "never" (a dead or poor
   ;; marker), which 07c turns into the page index's no-bump mark.
+  ;; --uop-heads=LO:HI (debug, main instance): compile only heads in
+  ;; [LO,HI); others stay threaded, asked again at each hot bump and never
+  ;; marked dead. Bisects "which program moves the branch clock". HI 0 = off.
+  (global $uop_dbg_lo (mut i32) (i32.const 0))
+  (global $uop_dbg_hi (mut i32) (i32.const 0))
+  (func (export "set_uop_heads") (param $lo i32) (param $hi i32)
+    (global.set $uop_dbg_lo (local.get $lo))
+    (global.set $uop_dbg_hi (local.get $hi)))
   (func $uop_try (param $eip i32) (result i32)
     (local $pc i32)
     (if (i32.ne (call $uop_map_get (local.get $eip)) (i32.const 0)) (then (return (i32.const 0))))
+    (if (global.get $uop_dbg_hi)
+      (then (if (i32.or (i32.lt_u (local.get $eip) (global.get $uop_dbg_lo))
+                        (i32.ge_u (local.get $eip) (global.get $uop_dbg_hi)))
+              (then (return (i32.const 1))))))
+    (if (i32.ne (i32.and (global.get $uop_opt) (i32.const 1)) (i32.const 0))
+      (then (if (i32.eq (i32.load (call $uop_decl_slot (local.get $eip))) (local.get $eip))
+              (then (global.set $uop_opt_declhits (i32.add (global.get $uop_opt_declhits) (i32.const 1)))
+                    (return (i32.const 1))))))
     (local.set $pc (call $uop_map_slot (local.get $eip)))
     (if (i32.ne (local.get $pc) (i32.const 0))
       (then (if (i32.eq (i32.load offset=4 (local.get $pc)) (i32.const 1)) (then (return (i32.const 1))))))
@@ -2599,6 +4455,8 @@
   ;; $uop_flush_all (the code itself may have changed) forgets every marker.
   (func $uop_mark_dead (param $eip i32)
     (local $s i32)
+    (if (i32.ne (i32.and (global.get $uop_opt) (i32.const 1)) (i32.const 0))
+      (then (i32.store (call $uop_decl_slot (local.get $eip)) (local.get $eip))))
     (local.set $s (call $uop_map_free_way (local.get $eip)))
     (if (i32.eqz (local.get $s)) (then (return)))
     (i32.store (local.get $s) (local.get $eip))
@@ -2766,16 +4624,96 @@
         (global.set $uop_cw_skipped (i32.add (global.get $uop_cw_skipped) (i32.const 1)))
         (return)))
     (global.set $uop_cw_scans (i32.add (global.get $uop_cw_scans) (i32.const 1)))
+    ;; --uop-opt 0x080: a page a guest store reached is written data, and a
+    ;; read-only section's dword in it is not folded again (07e $uc_fold_ok)
+    ;; -- else a loop that writes what it folded recompiles, folds and is
+    ;; killed on every entry.
+    (if (i32.and (global.get $uop_opt) (i32.const 0x80))
+      (then (call $uop_fold_written (local.get $ga))
+            (call $uop_fold_written (i32.sub (local.get $end) (i32.const 1)))))
     (local.set $n0 (global.get $uop_nranges))
     (call $uop_code_write_scan (local.get $ga) (local.get $end))
     (if (i32.ne (global.get $uop_nranges) (local.get $n0))
       ;; A kill: its ranges' bits are now stale.
-      (then (global.set $uop_cw_stale (i32.const 1)))
+      (then (global.set $uop_cw_stale (i32.const 1))
+            (if (i32.le_u (local.get $len) (i32.const 8))
+              (then (call $uop_vol_note (local.get $ga) (local.get $end)))))
       ;; A false "maybe". If ranges have gone since the last rebuild, their
       ;; leftover bits may be the reason, and a rebuild (one pass, the cost of
       ;; one scan) stops the same write paying for them again. Otherwise it
       ;; is two pages sharing a word, and rebuilding would change nothing.
       (else (if (global.get $uop_cw_stale) (then (call $uop_cw_rebuild))))))
+
+  ;; ---- volatile code bytes ---------------------------------------------
+  ;; Operand patching: a program keeps rewriting an immediate or a rel32 of
+  ;; code it runs. Storm (Diablo) patches the closing `jmp rel32` of its
+  ;; generated blit rows on every blit whose width changed, and every patch
+  ;; killed the programs lowered over that jmp, which then recompiled within
+  ;; a frame: 613K compiles / 597K kills on the Diablo menu, almost all of
+  ;; them traces dying a few hundred entries after their compile.
+  ;;
+  ;; A small write (<= 8 bytes) that killed a program counts against each
+  ;; dword it covers; a dword killed through twice is volatile, and the
+  ;; compiler's scan ($uc_form_loop) treats an instruction overlapping one as
+  ;; unsupported, so a program exits to threaded code in front of it instead
+  ;; of lowering it. Its ranges then never cover those bytes and the next
+  ;; patch leaves it alive; threaded code re-decodes the one block.
+  ;;
+  ;; Exactness: this only removes instructions from what is compiled; the
+  ;; ranges still cover every byte that is, so any write to them still
+  ;; kills. The table is process-wide (any instance's kills, any instance's
+  ;; compiles) and unsynchronised: a lost or torn entry is a hint missed or
+  ;; an instruction left to threaded code, never a wrong program.
+  ;; 128 direct-mapped entries {dword index + 1, kills} in the free
+  ;; 0x139400..0x139800 of $UOP_CSCRATCH's last page (see $UOP_FOLD_PAGES).
+  (global $UOP_VOLATILE i32 (region.addr $UOP_CSCRATCH 0x139400))
+  (global $uop_vol_on (mut i32) (i32.const 1))
+  (global $uop_vol_marks (mut i32) (i32.const 0)) ;; dwords that became volatile
+  (global $uop_vol_cuts (mut i32) (i32.const 0))  ;; scan instructions left out
+  (func (export "set_uop_volatile") (param $on i32)
+    (global.set $uop_vol_on (i32.ne (local.get $on) (i32.const 0))))
+  (func (export "get_uop_volatile_stats") (param $k i32) (result i32)
+    (select (global.get $uop_vol_marks) (global.get $uop_vol_cuts) (i32.eqz (local.get $k))))
+  (func $uop_vol_slot (param $g i32) (result i32)
+    (i32.add (global.get $UOP_VOLATILE)
+      (i32.shl (i32.shr_u (i32.mul (local.get $g) (i32.const 0x9E3779B1)) (i32.const 25))
+               (i32.const 3))))
+  (func $uop_vol_note (param $ga i32) (param $end i32)
+    (local $g i32) (local $last i32) (local $s i32) (local $n i32)
+    (if (i32.eqz (global.get $uop_vol_on)) (then (return)))
+    (local.set $g (i32.shr_u (local.get $ga) (i32.const 2)))
+    (local.set $last (i32.shr_u (i32.sub (local.get $end) (i32.const 1)) (i32.const 2)))
+    (block $d (loop $l
+      (local.set $s (call $uop_vol_slot (local.get $g)))
+      (if (i32.eq (i32.load (local.get $s)) (i32.add (local.get $g) (i32.const 1)))
+        (then
+          (local.set $n (i32.load offset=4 (local.get $s)))
+          (if (i32.lt_u (local.get $n) (i32.const 255))
+            (then (i32.store offset=4 (local.get $s) (i32.add (local.get $n) (i32.const 1)))
+                  (if (i32.eq (local.get $n) (i32.const 1))
+                    (then (global.set $uop_vol_marks (i32.add (global.get $uop_vol_marks) (i32.const 1))))))))
+        (else
+          (i32.store (local.get $s) (i32.add (local.get $g) (i32.const 1)))
+          (i32.store offset=4 (local.get $s) (i32.const 1))))
+      (br_if $d (i32.ge_u (local.get $g) (local.get $last)))
+      (local.set $g (i32.add (local.get $g) (i32.const 1)))
+      (br $l))))
+  ;; Does [a, end) overlap a volatile dword?
+  (func $uop_vol_hit (param $a i32) (param $end i32) (result i32)
+    (local $g i32) (local $last i32) (local $s i32)
+    (if (i32.eqz (global.get $uop_vol_on)) (then (return (i32.const 0))))
+    (if (i32.le_u (local.get $end) (local.get $a)) (then (return (i32.const 0))))
+    (local.set $g (i32.shr_u (local.get $a) (i32.const 2)))
+    (local.set $last (i32.shr_u (i32.sub (local.get $end) (i32.const 1)) (i32.const 2)))
+    (block $d (loop $l
+      (local.set $s (call $uop_vol_slot (local.get $g)))
+      (if (i32.and (i32.eq (i32.load (local.get $s)) (i32.add (local.get $g) (i32.const 1)))
+                   (i32.ge_u (i32.load offset=4 (local.get $s)) (i32.const 2)))
+        (then (return (i32.const 1))))
+      (br_if $d (i32.ge_u (local.get $g) (local.get $last)))
+      (local.set $g (i32.add (local.get $g) (i32.const 1)))
+      (br $l)))
+    (i32.const 0))
 
   (func $uop_code_write_scan (param $ga i32) (param $end i32)
     (local $i i32) (local $e i32) (local $last i32)
@@ -2854,6 +4792,10 @@
                  (i32.const 0) (i32.const 0x8000))
     (memory.fill (call $uop_cut_slot (i32.const 0)) (i32.const 0) (i32.const 1024))
     (memory.fill (call $uop_icg_slot (i32.const 0)) (i32.const 0) (i32.const 2048))
+    (memory.fill (i32.add (i32.add (global.get $uop_arena) (global.get $uop_wins_off)) (i32.const 0x3C00))
+                 (i32.const 0) (i32.const 1024))
+    (memory.fill (i32.add (i32.add (global.get $uop_arena) (global.get $uop_wins_off)) (i32.const 0x2E00))
+                 (i32.const 0) (i32.const 256))
     (global.set $uop_icg_retire (i32.const 0)))
 
   ;; Cut-exit landings (docs/uop-tier-design.md section 21.6). A trace's
@@ -2888,15 +4830,42 @@
   ;; carved out of memory that held another thread's threaded code, so the map
   ;; is garbage until this clears it.
   (func $uop_set_arena (param $base i32) (param $size i32)
+    (local $big i32)
+    ;; Up to 1MB (the main arena, a worker's 256KB) the layout is the fixed
+    ;; $UOP_TAIL one. Bigger (A1's $UOP_ARENA_BIG): 8192 ranges and a start
+    ;; bitmap of size/128, so the tail grows with the code it describes.
+    (local.set $big (i32.gt_u (local.get $size) (i32.const 0x00100000)))
+    (global.set $UOP_RANGES_MAX (select (i32.const 8192) (i32.const 4096) (local.get $big)))
+    (global.set $UOP_STARTS_BYTES
+      (select (i32.shr_u (local.get $size) (i32.const 7)) (i32.const 0x2000) (local.get $big)))
     (global.set $uop_arena (local.get $base))
-    (global.set $uop_code_bytes (i32.sub (local.get $size) (global.get $UOP_TAIL)))
+    (global.set $uop_code_bytes
+      (i32.sub (local.get $size)
+        (i32.add (i32.add (i32.const 0x14000) (i32.mul (global.get $UOP_RANGES_MAX) (i32.const 12)))
+                 (global.get $UOP_STARTS_BYTES))))
     (global.set $uop_temps_off (global.get $uop_code_bytes))
     (global.set $uop_wins_off (i32.add (global.get $uop_code_bytes) (i32.const 0x4000)))
     (global.set $uop_map_off (i32.add (global.get $uop_code_bytes) (i32.const 0x8000)))
     (global.set $uop_ranges_off (i32.add (global.get $uop_code_bytes) (i32.const 0x10000)))
-    (global.set $uop_cwmap_off (i32.add (global.get $uop_code_bytes) (i32.const 0x1C000)))
-    (global.set $uop_starts_off (i32.add (global.get $uop_code_bytes) (i32.const 0x20000)))
+    (global.set $uop_cwmap_off (i32.add (global.get $uop_ranges_off)
+                                        (i32.mul (global.get $UOP_RANGES_MAX) (i32.const 12))))
+    (global.set $uop_starts_off (i32.add (global.get $uop_cwmap_off) (global.get $UOP_CWMAP_BYTES)))
     (call $uop_flush_all))
+  ;; A1: the main instance's arena for mask bit 0x8000. A worker's arena is
+  ;; its tid slot and never changes. Answers whether it switched (the switch
+  ;; flushes everything, as $uop_set_arena does).
+  (func $uop_arena_pick (param $mask i32) (result i32)
+    (local $want i32)
+    (if (i32.and (i32.ne (global.get $uop_arena) (global.get $UOP_ARENA))
+                 (i32.ne (global.get $uop_arena) (global.get $UOP_ARENA_BIG)))
+      (then (return (i32.const 0))))
+    (local.set $want (select (global.get $UOP_ARENA_BIG) (global.get $UOP_ARENA)
+                             (i32.ne (i32.and (local.get $mask) (i32.const 0x8000)) (i32.const 0))))
+    (if (i32.eq (local.get $want) (global.get $uop_arena)) (then (return (i32.const 0))))
+    (call $uop_set_arena (local.get $want)
+      (select (global.get $UOP_ARENA_BIG_SIZE) (global.get $UOP_ARENA_SIZE)
+              (i32.eq (local.get $want) (global.get $UOP_ARENA_BIG))))
+    (i32.const 1))
 
   ;; The enter op, first in the head block's threaded code. Its operand is
   ;; the program header. Anything it cannot vouch for falls through into the
@@ -2914,6 +4883,13 @@
           ;; must see the tier running (13-exports.wat $dbg_recompute).
           (i32.eqz (i32.or (global.get $dbg_tier_guard) (global.get $code16))))
       (then
+        ;; --uop-opt: a program compiled with assumptions (nwin top bit,
+        ;; 07e) takes its own enter ($th_uop_enter_opt): stamp check and S1
+        ;; variant pick. Every other program pays this one load and test, so
+        ;; mask 0 runs main's enter.
+        (if (i32.lt_s (i32.load offset=8 (local.get $op)) (i32.const 0))
+          (then (return_call $th_uop_enter_opt (local.get $op))))
+
         ;; Keep the windows the last run proved unless something they depend
         ;; on changed since; else poison them, so the first access through
         ;; each misses and guards its own page.
@@ -2936,6 +4912,9 @@
         (local.set $spent (i32.sub (local.get $b0) (local.get $b1)))
         (global.set $uop_blocks (i64.add (global.get $uop_blocks)
           (i64.extend_i32_s (local.get $spent))))
+        (if (global.get $uop_hist_on) (then
+          (global.set $uop_hist_enters (call $uop_hist_inc (global.get $uop_hist_enters)))
+          (call $uop_hist_charge (local.get $spent))))
         ;; Per-program enters/blocks, kept in locals for the poor test below:
         ;; $spent becomes the running block total.
         (local.set $n (i32.add (i32.load offset=16 (local.get $op)) (i32.const 1)))
@@ -2959,6 +4938,282 @@
             (if (global.get $uop_census) (then (call $uop_census_prog (i32.const 12) (local.get $op))))
             (global.set $uop_icg_retire (i32.const 0))
             (global.set $uop_icg_mkills (i32.add (global.get $uop_icg_mkills) (i32.const 1)))
+            (call $uop_kill (local.get $op))
+            (call $uop_drop_ranges (local.get $op))
+            (i32.store offset=16 (local.get $op) (i32.const 0))
+            (local.set $n (i32.const 0))))
+        ;; EXITB: the batch is over, at the transfer target, as in threaded.
+        (if (global.get $uop_bexit)
+          (then
+            (global.set $uop_bexit (i32.const 0))
+            (global.set $block_budget (i32.const 0))
+            (return)))
+        ;; Resume in threaded code through $branch_end, adding back the block
+        ;; it charges: an exit is not a transfer of its own. (An exit to the
+        ;; head falls straight into the threaded head block instead, since
+        ;; $branch_end would re-enter the program.)
+        (if (i32.or (i32.ne (global.get $eip) (i32.load offset=4 (local.get $op)))
+                    (i32.lt_s (local.get $b1) (i32.const 0)))
+          (then
+            (global.set $block_budget (i32.add (local.get $b1) (i32.const 1)))
+            ;; $uop_poor_check's test, inline: the call is only made to retire
+            (if (i32.and (i32.ge_u (local.get $n) (i32.const 256))
+                         (i32.lt_u (local.get $spent) (i32.shl (local.get $n) (i32.const 1))))
+              (then (call $uop_poor_check (local.get $op))))
+            (return_call $branch_end)))
+        (global.set $uop_head_exits (i32.add (global.get $uop_head_exits) (i32.const 1)))
+        (i32.store offset=24 (local.get $op)
+          (i32.add (i32.load offset=24 (local.get $op)) (i32.const 1)))
+        ;; An exit at the head that spent no block did nothing at all: the
+        ;; first access failed its guard (a store into a page holding decoded
+        ;; code, say), and it will fail the same way next time. Such an entry
+        ;; is exactly as poor as a short trip out of a side exit.
+        (if (i32.eq (local.get $b0) (local.get $b1))
+          (then (call $uop_poor_check (local.get $op))))))
+    (dispatch-next))
+
+  ;; --uop-opt 0x800: the program 07d op 113 EXITR may continue into at
+  ;; $eip, the address a RET popped, instead of leaving through $branch_end
+  ;; (which would charge the block EXITR already charged and dispatch the
+  ;; head's enter op): the code to run, or 0 to leave. 0 for everything that
+  ;; would make $branch_end stop or the enter op fall through -- debug and
+  ;; yield guards, the breakpoint and SBH addresses, 16-bit code, the
+  ;; census (it counts exits per program), a pending-context hook to run --
+  ;; and for a program whose stamp is stale or whose S1 pick declines. The
+  ;; windows are re-proved as the enter would. The blocks it spends are
+  ;; credited to the program that was entered.
+  (global $uop_ret_chains (mut i32) (i32.const 0))
+  (func $uop_ret_chain (param $eip i32) (result i32)
+    (local $op i32) (local $run i32) (local $ep i32)
+    (if (i32.or
+          (i32.or (i32.or (global.get $dbg_tier_guard) (global.get $code16))
+                  (i32.or (global.get $yield_flag) (global.get $yield_reason)))
+          (i32.or (i32.or (global.get $uop_census) (i32.or (global.get $dao_status) (global.get $pending_armed)))
+                  (i32.or (i32.eq (local.get $eip) (global.get $bp_addr))
+                          (i32.or (i32.eq (local.get $eip) (global.get $sbh_eip_a))
+                                  (i32.eq (local.get $eip) (global.get $sbh_eip_b))))))
+      (then (return (i32.const 0))))
+    (local.set $op (call $uop_map_get (local.get $eip)))
+    (if (i32.eqz (local.get $op)) (then (return (i32.const 0))))
+    ;; The enter op's own eip test, and not redundant: a map way outlives the
+    ;; flush that freed its program, and the code bump of the next
+    ;; generation can put another head's live program at that very address.
+    ;; $uop_map_get only proves "a live program starts here". Without this,
+    ;; Spelunky's boot chained a RET into another head's program at batch
+    ;; 3022 and returned to a wild EIP.
+    (if (i32.ne (i32.load offset=4 (local.get $op)) (local.get $eip)) (then (return (i32.const 0))))
+    (local.set $run (local.get $op))
+    (if (i32.lt_s (i32.load offset=8 (local.get $op)) (i32.const 0))
+      (then (if (call $uop_hdr_bad (local.get $op)) (then (return (i32.const 0))))
+            (if (i32.ne (i32.and (global.get $uop_opt) (i32.const 0x200)) (i32.const 0))
+              (then (local.set $run (call $uop_s1_pick (local.get $op)))
+                    (if (i32.eqz (local.get $run)) (then (return (i32.const 0))))))))
+    (local.set $ep (i32.load (global.get $UOP_WIN_EPOCH)))
+    (if (i32.ne (i32.load offset=28 (local.get $run)) (local.get $ep))
+      (then (call $uop_windows_reset (local.get $run) (local.get $ep))))
+    (global.set $uop_ret_chains (i32.add (global.get $uop_ret_chains) (i32.const 1)))
+    (i32.add (local.get $run) (global.get $UOP_HDR)))
+
+  ;; ---- --uop-opt 0x200000: CALL-side chaining (docs/design/uop-optimizer-
+  ;; pipeline.md §10.12) ----
+  ;; 148 EXITC eip p / 150 EXITI v nx e0 p0 e1 p1 leave a program at a CALL
+  ;; whose callee the region does not hold, the push already done, one
+  ;; block charged as EXITR charges a RET's. With blocks left this continues
+  ;; into the program compiled at the callee, by the very tests
+  ;; $uop_ret_chain makes; the site remembers which program that was (EXITC
+  ;; its one callee, EXITI the last two targets the slot held), so a hit
+  ;; costs a compare and the liveness test instead of the map's hash. A
+  ;; remembered program is only ever a hint: it must still be live at the
+  ;; target (a kill, a flush, a code write or a poor retirement all clear
+  ;; its gen word) and start at that EIP, or the map is asked again.
+  (global $uop_call_chains (mut i32) (i32.const 0))
+  (global $uop_pic_hits (mut i32) (i32.const 0))
+  (global $uop_pic_fills (mut i32) (i32.const 0))
+  (global $uop_pic_miss (mut i32) (i32.const 0))
+  (global $uop_icall_refusals (mut i32) (i32.const 0))
+  (global $uop_call_exits (mut i32) (i32.const 0))
+  (func $uop_call_chain (param $pc i32) (result i32)
+    (local $eip i32) (local $op i32) (local $c i32) (local $n i32) (local $k i32)
+    (local $run i32) (local $ep i32)
+    (global.set $uop_call_exits (i32.add (global.get $uop_call_exits) (i32.const 1)))
+    (local.set $eip (global.get $eip))
+    (if (i32.or
+          (i32.or (i32.or (global.get $dbg_tier_guard) (global.get $code16))
+                  (i32.or (global.get $yield_flag) (global.get $yield_reason)))
+          (i32.or (i32.or (global.get $uop_census) (i32.or (global.get $dao_status) (global.get $pending_armed)))
+                  (i32.or (i32.eq (local.get $eip) (global.get $bp_addr))
+                          (i32.or (i32.eq (local.get $eip) (global.get $sbh_eip_a))
+                                  (i32.eq (local.get $eip) (global.get $sbh_eip_b))))))
+      (then (return (i32.const 0))))
+    ;; the site's entries {eip, program}: EXITC's one at +4, EXITI's two at +12
+    (if (i32.eq (i32.load (local.get $pc)) (i32.const 148))
+      (then (local.set $c (i32.add (local.get $pc) (i32.const 4))) (local.set $n (i32.const 1)))
+      (else (local.set $c (i32.add (local.get $pc) (i32.const 12))) (local.set $n (i32.const 2))))
+    (block $hit
+      (loop $l
+        (if (i32.eq (i32.load (i32.add (local.get $c) (i32.shl (local.get $k) (i32.const 3)))) (local.get $eip))
+          (then
+            (local.set $op (i32.load offset=4 (i32.add (local.get $c) (i32.shl (local.get $k) (i32.const 3)))))
+            (if (i32.ne (local.get $op) (i32.const 0))
+              (then (if (call $uop_live (local.get $op))
+                (then (if (i32.eq (i32.load offset=4 (local.get $op)) (local.get $eip))
+                  (then (global.set $uop_pic_hits (i32.add (global.get $uop_pic_hits) (i32.const 1)))
+                        (br $hit)))))))))
+        (local.set $k (i32.add (local.get $k) (i32.const 1)))
+        (br_if $l (i32.lt_u (local.get $k) (local.get $n))))
+      (local.set $op (call $uop_map_get (local.get $eip)))
+      (if (i32.eqz (local.get $op))
+        (then (global.set $uop_pic_miss (i32.add (global.get $uop_pic_miss) (i32.const 1)))
+              (return (i32.const 0))))
+      ;; $uop_ret_chain's eip test, for the same reason
+      (if (i32.ne (i32.load offset=4 (local.get $op)) (local.get $eip)) (then (return (i32.const 0))))
+      ;; newest first: EXITI's older entry moves down
+      (if (i32.eq (local.get $n) (i32.const 2))
+        (then (i64.store offset=8 (local.get $c) (i64.load (local.get $c)))))
+      (i32.store (local.get $c) (local.get $eip))
+      (i32.store offset=4 (local.get $c) (local.get $op))
+      (global.set $uop_pic_fills (i32.add (global.get $uop_pic_fills) (i32.const 1))))
+    (local.set $run (local.get $op))
+    (if (i32.lt_s (i32.load offset=8 (local.get $op)) (i32.const 0))
+      (then (if (call $uop_hdr_bad (local.get $op)) (then (return (i32.const 0))))
+            (if (i32.ne (i32.and (global.get $uop_opt) (i32.const 0x200)) (i32.const 0))
+              (then (local.set $run (call $uop_s1_pick (local.get $op)))
+                    (if (i32.eqz (local.get $run)) (then (return (i32.const 0))))))))
+    (local.set $ep (i32.load (global.get $UOP_WIN_EPOCH)))
+    (if (i32.ne (i32.load offset=28 (local.get $run)) (local.get $ep))
+      (then (call $uop_windows_reset (local.get $run) (local.get $ep))))
+    (global.set $uop_call_chains (i32.add (global.get $uop_call_chains) (i32.const 1)))
+    (i32.add (local.get $run) (global.get $UOP_HDR)))
+
+  ;; 149 ICHK: a target the threaded CALL does more for than push and jump
+  ;; -- an API or COM thunk (win32_dispatch), NULL or a native-wndproc
+  ;; marker, or any target at all under the protected store step -- is left
+  ;; to it: the program exits at the call, before the push.
+  (func $uop_icall_refused (param $t i32) (result i32)
+    (if (i32.or (i32.or (i32.eqz (local.get $t)) (i32.ge_u (local.get $t) (i32.const 0xFFFE0000)))
+                (i32.or (global.get $rep_store_step) (thunk-contains (local.get $t))))
+      (then (global.set $uop_icall_refusals (i32.add (global.get $uop_icall_refusals) (i32.const 1)))
+            (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; 147 XTAG k isptr a (--uop-census only): count an exit of class k (07e
+  ;; $uc_xclass) leaving to a (isptr: the temp a points at). An exit into
+  ;; [$uop_xr_lo, $uop_xr_hi) -- a pacing busy-wait, say -- counts at k+16
+  ;; instead, so a window can leave it out; an exit to an EIP that has a
+  ;; live program counts again at k+32 (what a chain could have reached).
+  ;; 64 counters in the windows area's free 0x2D00..0x2E00.
+  (global $uop_xr_lo (mut i32) (i32.const 0))
+  (global $uop_xr_hi (mut i32) (i32.const 0))
+  (func $uop_xcls_slot (param $k i32) (result i32)
+    (i32.add (i32.add (global.get $uop_arena) (global.get $uop_wins_off))
+             (i32.add (i32.const 0x2D00) (i32.shl (i32.and (local.get $k) (i32.const 63)) (i32.const 2)))))
+  (func $uop_xtag (param $pc i32)
+    (local $k i32) (local $e i32) (local $s i32)
+    (local.set $k (i32.load offset=4 (local.get $pc)))
+    (local.set $e (i32.load offset=12 (local.get $pc)))
+    (if (i32.load offset=8 (local.get $pc)) (then (local.set $e (i32.load (local.get $e)))))
+    (if (i32.lt_u (i32.sub (local.get $e) (global.get $uop_xr_lo))
+                  (i32.sub (global.get $uop_xr_hi) (global.get $uop_xr_lo)))
+      (then (local.set $k (i32.add (local.get $k) (i32.const 16))))
+      (else (if (call $uop_map_get (local.get $e))
+        (then (local.set $s (call $uop_xcls_slot (i32.add (local.get $k) (i32.const 32))))
+              (i32.store (local.get $s) (i32.add (i32.load (local.get $s)) (i32.const 1)))))))
+    (local.set $s (call $uop_xcls_slot (local.get $k)))
+    (i32.store (local.get $s) (i32.add (i32.load (local.get $s)) (i32.const 1))))
+  (func (export "uop_xcls") (param $k i32) (result i32)
+    (i32.load (call $uop_xcls_slot (local.get $k))))
+  (func (export "set_uop_xrange") (param $lo i32) (param $hi i32)
+    (global.set $uop_xr_lo (local.get $lo))
+    (global.set $uop_xr_hi (local.get $hi)))
+  ;; 0 call chains, 1 site-cache hits, 2 fills, 3 no program at the callee,
+  ;; 4 ICHK refusals, 5 EXITC/EXITI transfers
+  (func (export "uop_call_stat") (param $k i32) (result i32)
+    (if (i32.eqz (local.get $k)) (then (return (global.get $uop_call_chains))))
+    (if (i32.eq (local.get $k) (i32.const 1)) (then (return (global.get $uop_pic_hits))))
+    (if (i32.eq (local.get $k) (i32.const 2)) (then (return (global.get $uop_pic_fills))))
+    (if (i32.eq (local.get $k) (i32.const 3)) (then (return (global.get $uop_pic_miss))))
+    (if (i32.eq (local.get $k) (i32.const 4)) (then (return (global.get $uop_icall_refusals))))
+    (if (i32.eq (local.get $k) (i32.const 5)) (then (return (global.get $uop_call_exits))))
+    (call $uc_call_stat (i32.sub (local.get $k) (i32.const 6))))
+
+  ;; The enter for a program with an assumption block (header +8 top bit):
+  ;; the same steps as $th_uop_enter, after the stamp check and the S1 pick.
+  (func $th_uop_enter_opt (param $op i32)
+    (local $nx_fn i32) (local $nx_op i32)
+    (local $ep i32) (local $b0 i32) (local $b1 i32) (local $n i32) (local $spent i32) (local $run i32)
+    ;; $uop_live, not just the gen word: this op outlives the flush that
+    ;; freed its program, and the bytes it names get reused.
+    (if (i32.and
+          (i32.and (call $uop_live (local.get $op))
+                   (i32.eq (i32.load offset=4 (local.get $op)) (global.get $eip)))
+          ;; $dbg_tier_guard, not $dbg_chain_guard: the handler histogram
+          ;; must see the tier running (13-exports.wat $dbg_recompute).
+          (i32.eqz (i32.or (global.get $dbg_tier_guard) (global.get $code16))))
+      (then
+        ;; --uop-opt: what the program assumed when compiled ($uop_hdr_bad).
+        ;; A stale stamp drops every program (they recompile under the new
+        ;; state) and this entry falls through to the threaded block.
+        ;; S1 (0x200): the variant to run instead, if its guard holds; the
+        ;; generic program ($op) keeps every statistic below.
+        (local.set $run (local.get $op))
+        (if (i32.lt_s (i32.load offset=8 (local.get $op)) (i32.const 0))
+          (then (if (call $uop_hdr_bad (local.get $op))
+                  (then (global.set $uop_opt_stampfail (i32.add (global.get $uop_opt_stampfail) (i32.const 1)))
+                        (call $uop_flush)
+                        (dispatch-next)))
+                (if (i32.and (global.get $uop_opt) (i32.const 0x200))
+                  (then (local.set $run (call $uop_s1_pick (local.get $op)))
+                        (if (i32.eqz (local.get $run)) (then (dispatch-next)))))))
+        ;; Keep the windows the last run proved unless something they depend
+        ;; on changed since; else poison them, so the first access through
+        ;; each misses and guards its own page.
+        ;; A plain load: an atomic one is a full barrier on arm64 (dmb ish
+        ;; either side) on every entry, and orders nothing this needs -- the
+        ;; epoch can move the instant after either load, and a program that
+        ;; then runs on proven windows is exactly as covered by the per-access
+        ;; guards as one that read it a moment earlier.
+        (local.set $ep (i32.load (global.get $UOP_WIN_EPOCH)))
+        (if (i32.eq (i32.load offset=28 (local.get $run)) (local.get $ep))
+          (then (global.set $uop_win_kept (i32.add (global.get $uop_win_kept) (i32.const 1))))
+          (else
+            (global.set $uop_win_reset (i32.add (global.get $uop_win_reset) (i32.const 1)))
+            (call $uop_windows_reset (local.get $run) (local.get $ep))))
+        (local.set $b0 (global.get $block_budget))
+        (local.set $b1 (call $uop_run (i32.add (local.get $run) (global.get $UOP_HDR))
+                                      (local.get $b0)))
+        (global.set $block_budget (local.get $b1))
+        (global.set $uop_enters (i32.add (global.get $uop_enters) (i32.const 1)))
+        (local.set $spent (i32.sub (local.get $b0) (local.get $b1)))
+        (global.set $uop_blocks (i64.add (global.get $uop_blocks)
+          (i64.extend_i32_s (local.get $spent))))
+        (if (global.get $uop_hist_on) (then
+          (global.set $uop_hist_enters (call $uop_hist_inc (global.get $uop_hist_enters)))
+          (call $uop_hist_charge (local.get $spent))))
+        ;; Per-program enters/blocks, kept in locals for the poor test below:
+        ;; $spent becomes the running block total.
+        (local.set $n (i32.add (i32.load offset=16 (local.get $op)) (i32.const 1)))
+        (i32.store offset=16 (local.get $op) (local.get $n))
+        (local.set $spent (i32.add (i32.load offset=20 (local.get $op)) (local.get $spent)))
+        (i32.store offset=20 (local.get $op) (local.get $spent))
+        ;; A trace's exit said how far it got (84 WORK); saturating, so a
+        ;; long-lived program's sum never wraps back to "poor".
+        (if (global.get $uop_xwork)
+          (then
+            (local.set $ep (i32.add (i32.load offset=32 (local.get $op)) (global.get $uop_xwork)))
+            (i32.store offset=32 (local.get $op)
+              (select (i32.const 0x40000000) (local.get $ep) (i32.gt_u (local.get $ep) (i32.const 0x40000000))))
+            (global.set $uop_xwork (i32.const 0))))
+        (if (global.get $uop_census) (then (call $uop_census_exit (local.get $op))))
+        ;; It left through a megamorphic site's guard ($uop_icg_count): kill
+        ;; it so the head recompiles without that inline cache. Its enters
+        ;; are zeroed so neither poor test below can mark the head.
+        (if (global.get $uop_icg_retire)
+          (then
+            (if (global.get $uop_census) (then (call $uop_census_prog (i32.const 12) (local.get $op))))
+            (global.set $uop_icg_retire (i32.const 0))
+            (global.set $uop_icg_mkills (i32.add (global.get $uop_icg_mkills) (i32.const 1)))
+            (if (i32.ne (local.get $run) (local.get $op))
+              (then (call $uop_kill (local.get $run)) (call $uop_drop_ranges (local.get $run))))
             (call $uop_kill (local.get $op))
             (call $uop_drop_ranges (local.get $op))
             (i32.store offset=16 (local.get $op) (i32.const 0))

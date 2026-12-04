@@ -44,7 +44,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { scan } = require('./func-index');
+const { scan, facts } = require('./func-index');
 
 const ROOT = path.join(__dirname, '..');
 const DEFAULT_WASM = path.join(ROOT, 'build', 'wine-assembly.wasm');
@@ -69,19 +69,29 @@ function findTool(envVar, candidates, hint) {
   process.exit(1);
 }
 
-// Function indices count imports first, then definitions in source order --
-// the same walk tools/func-index.js does, so the names cannot drift apart.
+// func-index metadata describes a source/build, not an arbitrary wasm file.
+// Only the default module may implicitly use this checkout's name table.
+// An alternate module without explicit source remains numerically addressable,
+// but must never acquire names (including call-target labels) from this build.
 // `--wat=` points the name table at some other module's source, so this works
 // on anything we compile and not just the shipped build -- e.g. a toyvm module
 // with a JIT region in it (tools/toyvm/region-jit.js --emit=).
-function nameTable(watPath) {
+// Explicit WAT is caller-supplied metadata; this does not verify its provenance.
+function nameTable(watPath, wasmPath = DEFAULT_WASM) {
+  if (!watPath && path.resolve(wasmPath) !== DEFAULT_WASM) {
+    return { byIndex: new Map(), byName: new Map(), importCount: null };
+  }
+  watPath = watPath ? path.resolve(watPath) : COMBINED;
   if (!fs.existsSync(watPath)) {
     console.error(watPath === COMBINED
       ? `${COMBINED} is missing; run bash tools/build.sh first.`
       : `${watPath} is missing (--wat=)`);
     process.exit(1);
   }
-  const { imports, defined } = scan(fs.readFileSync(watPath, 'utf8'));
+  // The shipped build is named from the compiler's own table (see facts() in
+  // tools/func-index.js); the text walk misnames every index past the first
+  // compiler-generated function. `--wat=` modules keep the walk.
+  const { imports, defined } = (watPath === COMBINED && facts()) || scan(fs.readFileSync(watPath, 'utf8'));
   const byIndex = new Map();
   imports.forEach((f, i) => byIndex.set(i, f.name));
   defined.forEach((f, i) => byIndex.set(imports.length + i, f.name));
@@ -91,6 +101,7 @@ function nameTable(watPath) {
 }
 
 function extract(smPath, wasmPath, tier, outBin) {
+  if (!['ion', 'baseline'].includes(tier)) throw Error(`invalid SpiderMonkey tier: ${tier}`);
   const script = `
 const bytes = os.file.readFile(${JSON.stringify(wasmPath)}, 'binary');
 const mod = new WebAssembly.Module(bytes);
@@ -124,10 +135,9 @@ print('JSON' + JSON.stringify(segs.map(s =>
       { encoding: 'utf8', maxBuffer: 1 << 28 });
     const line = out.split('\n').find(l => l.startsWith('JSON'));
     if (!line) {
-      console.error(out.trim() || 'the shell produced no segment table');
-      process.exit(1);
+      throw Error(out.trim() || 'the shell produced no segment table');
     }
-    return JSON.parse(line.slice(4));
+    return validateSegments(JSON.parse(line.slice(4)), fs.statSync(outBin).size);
   } finally {
     fs.unlinkSync(tmp);
   }
@@ -153,29 +163,61 @@ function extractV8(d8Path, wasmPath, outBin) {
     const dump = fs.readdirSync(dir).find(f => /^jit-\d+\.dump$/.test(f));
     if (!dump) { console.error('d8 wrote no jitdump (--perf-prof)'); process.exit(1); }
     const b = fs.readFileSync(path.join(dir, dump));
-    const parts = [], segs = [];
-    let at = b.readUInt32LE(8), out = 0;
-    while (at + 16 <= b.length) {
-      const id = b.readUInt32LE(at), size = b.readUInt32LE(at + 4);
-      if (size < 16) break;
-      if (id === 0) {
-        const codeSize = Number(b.readBigUInt64LE(at + 16 + 8 + 16));
-        const nameAt = at + 16 + 40;
-        const nul = b.indexOf(0, nameAt);
-        const m = /^JS:wasm-function\[(\d+)\]/.exec(b.toString('latin1', nameAt, nul));
-        if (m) {
-          parts.push(b.subarray(nul + 1, nul + 1 + codeSize));
-          segs.push([Number(m[1]), out, out + codeSize]);
-          out += codeSize;
-        }
-      }
-      at += size;
-    }
-    fs.writeFileSync(outBin, Buffer.concat(parts));
-    return segs;
+    const parsed = parseV8Jitdump(b);
+    fs.writeFileSync(outBin, parsed.code);
+    return parsed.segments;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+// V8 uses the declaration name when a name section is present, for example
+// JS:uop_fast-1618-turbofan. The trailing index remains the module index;
+// declaration names can themselves contain hyphens and numbers.
+function parseV8Jitdump(b) {
+  const check = (v, m) => { if (!v) throw Error('V8 jitdump: ' + m); };
+  check(b.length >= 40 && b.readUInt32LE(0) === 0x4a695444, 'invalid header');
+  let at = b.readUInt32LE(8), out = 0;
+  check(at >= 40 && at <= b.length, 'invalid header size');
+  const chunks = [], segments = [], seen = new Set();
+  while (at < b.length) {
+    check(at + 16 <= b.length, 'truncated record header');
+    const id = b.readUInt32LE(at), size = b.readUInt32LE(at + 4), end = at + size;
+    check(size >= 16 && end <= b.length, 'truncated/invalid record');
+    if (id === 0) {
+      check(size >= 57, 'truncated code record');
+      const codeSize = Number(b.readBigUInt64LE(at + 40)), nameAt = at + 56;
+      const nul = b.indexOf(0, nameAt);
+      check(nul >= nameAt && nul < end && Number.isSafeInteger(codeSize) && nul + 1 + codeSize === end, 'invalid code/name extent');
+      const name = b.toString('latin1', nameAt, nul);
+      const plain = /^JS:wasm-function\[(\d+)\](?:-(\d+)-(?:turbofan|liftoff))?$/.exec(name);
+      const named = !name.startsWith('JS:wasm-function[') && /^JS:.+-(\d+)-(?:turbofan|liftoff)$/.exec(name);
+      if (plain || named) {
+        check(!name.endsWith('-liftoff'), 'Liftoff code is not TurboFan evidence');
+        check(!plain || plain[2] === undefined || plain[1] === plain[2], 'conflicting function indices');
+        const index = Number((plain || named)[1]);
+        check(Number.isSafeInteger(index) && index >= 0 && !seen.has(index), 'invalid/duplicate function index');
+        seen.add(index); chunks.push(b.subarray(nul + 1, end));
+        segments.push([index, out, out + codeSize]); out += codeSize;
+      }
+    }
+    at = end;
+  }
+  validateSegments(segments, out);
+  return { code: Buffer.concat(chunks), segments };
+}
+
+function validateSegments(segments, byteLength) {
+  if (!Array.isArray(segments) || !segments.length) throw Error('no native function segments');
+  const seen = new Set();
+  for (const s of segments) {
+    if (!Array.isArray(s) || s.length !== 3 || !s.every(Number.isSafeInteger) ||
+        s[0] < 0 || seen.has(s[0]) || s[1] < 0 || s[2] <= s[1] || s[2] > byteLength) {
+      throw Error('invalid/duplicate native function segment or code extent');
+    }
+    seen.add(s[0]);
+  }
+  return segments;
 }
 
 function disassemble(objdump, bin, begin, end) {
@@ -185,10 +227,16 @@ function disassemble(objdump, bin, begin, end) {
   // objdump numbers the blob from its own start; --adjust-vma cannot take a
   // negative, so the rebase to "offset within this function" happens in the
   // caller, on the printed addresses.
-  return execFileSync(objdump, [
+  const text = execFileSync(objdump, [
     '-b', 'binary', '-m', machine, '-D',
     `--start-address=${begin}`, `--stop-address=${end}`, bin,
   ], { encoding: 'utf8', maxBuffer: 1 << 28 });
+  const instructions = text.split('\n').filter(l => {
+    const m = l.match(/^\s*([0-9a-f]+):\t(.*)$/);
+    return m && parseInt(m[1], 16) >= begin && parseInt(m[1], 16) < end;
+  });
+  if (!instructions.length) throw Error('objdump produced no instruction lines in the requested code extent');
+  return text;
 }
 
 function main() {
@@ -196,6 +244,10 @@ function main() {
   const engine = arg('engine', 'sm');
   if (!['sm', 'v8'].includes(engine)) { console.error(`--engine= is sm or v8, not ${engine}`); process.exit(1); }
   const tier = engine === 'v8' ? 'turbofan' : arg('tier', 'ion');
+  if ((engine === 'sm' && !['ion', 'baseline'].includes(tier)) ||
+      (engine === 'v8' && arg('tier', 'turbofan') !== 'turbofan')) {
+    throw Error(`invalid --tier for ${engine}`);
+  }
   const limit = parseInt(arg('limit', '120'), 10);
   const top = arg('top', null);
   const keep = arg('out', null);
@@ -208,18 +260,23 @@ function main() {
       '/usr/local/bin/sm', '/opt/homebrew/bin/sm',
     ], 'Install it with:  npx jsvu@latest --engines=spidermonkey');
 
-  const watPath = path.resolve(arg('wat', COMBINED));
-  const names = nameTable(watPath);
+  const watArg = arg('wat', null);
+  const watPath = watArg === null ? null : path.resolve(watArg);
+  const names = nameTable(watPath, wasmPath);
+  if (!watPath && wasmPath !== DEFAULT_WASM && arg('func', null) !== null &&
+      arg('index', null) === null && top === null) {
+    throw Error('an alternate --wasm requires explicit --wat for --func naming; use --index=N for unnamed disassembly');
+  }
   const bin = keep ? path.resolve(keep) : path.join(os.tmpdir(), `wasm-native-${process.pid}.bin`);
 
-  const segs = engine === 'v8' ? extractV8(shell, wasmPath, bin) : extract(shell, wasmPath, tier, bin);
-  const total = segs.reduce((a, s) => a + (s[2] - s[1]), 0);
-  console.log(`${path.relative(ROOT, wasmPath)}: ${segs.length} functions, ` +
-    `${(total / 1024).toFixed(0)}KB of ${tier} code for ` +
-    `${(fs.statSync(wasmPath).size / 1024).toFixed(0)}KB of wasm ` +
-    `(${(total / fs.statSync(wasmPath).size).toFixed(2)}x)`);
-
   try {
+    const segs = engine === 'v8' ? extractV8(shell, wasmPath, bin) : extract(shell, wasmPath, tier, bin);
+    const total = segs.reduce((a, s) => a + (s[2] - s[1]), 0);
+    console.log(`${path.relative(ROOT, wasmPath)}: ${segs.length} functions, ` +
+      `${(total / 1024).toFixed(0)}KB of ${tier} code for ` +
+      `${(fs.statSync(wasmPath).size / 1024).toFixed(0)}KB of wasm ` +
+      `(${(total / fs.statSync(wasmPath).size).toFixed(2)}x)`);
+
     if (top !== null) {
       const n = parseInt(top, 10) || 20;
       const rows = segs.slice().sort((a, b) => (b[2] - b[1]) - (a[2] - a[1])).slice(0, n);
@@ -241,7 +298,7 @@ function main() {
     if (index === null) {
       const key = wanted.startsWith('$') ? wanted : `$${wanted}`;
       if (!names.byName.has(key)) {
-        console.error(`${key} is not a function in ${path.relative(ROOT, watPath)}`);
+        console.error(`${key} is not a function in ${path.relative(ROOT, watPath || COMBINED)}`);
         process.exit(1);
       }
       index = names.byName.get(key);
@@ -297,6 +354,6 @@ function main() {
 // Importable, so a second tool can disassemble MANY functions from ONE
 // SpiderMonkey run instead of paying its ~4s startup per name. Used by
 // tools/indirect-census.js.
-module.exports = { findTool, nameTable, extract, extractV8, disassemble, DEFAULT_WASM, COMBINED };
+module.exports = { findTool, nameTable, extract, extractV8, parseV8Jitdump, disassemble, DEFAULT_WASM, COMBINED };
 
 if (require.main === module) main();

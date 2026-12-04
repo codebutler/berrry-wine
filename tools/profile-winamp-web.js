@@ -1729,8 +1729,9 @@ async function main() {
         const treeItems = () => {
           if (!dv) return [];
           const out = [];
-          const tvBase = e.treeview_get_table_base ? (e.treeview_get_table_base() >>> 0) : 0x07F00000;
-          const tvSlots = e.treeview_get_slot_limit ? (e.treeview_get_slot_limit() | 0) : 32;
+          // No export, no table: an allocated base is not a constant to guess.
+          const tvBase = e.treeview_get_table_base ? (e.treeview_get_table_base() >>> 0) : 0;
+          const tvSlots = !tvBase ? 0 : e.treeview_get_slot_limit ? (e.treeview_get_slot_limit() | 0) : 32;
           for (let i = 0; i < tvSlots; i++) {
             const base = tvBase + i * 32;
             const handle = dv.getUint32(base, true) >>> 0;

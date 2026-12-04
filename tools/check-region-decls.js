@@ -435,7 +435,6 @@ function checkOwners(list) {
 module.exports = { collectDeclarations, collectGlobals, ownerVerdict, watTopLevelForms };
 if (require.main !== module) return;
 
-const globals = collectGlobals();
 const decls = collectDeclarations();
 
 if (CHECK_OWNERS) {
@@ -450,6 +449,9 @@ if (LIST) {
   process.exit(0);
 }
 
+// Owner and placement listings only consume declarations. Read all global
+// definitions for the reconciliation below, after those CLI modes have exited.
+const globals = collectGlobals();
 const errors = [];
 const warnings = [];
 const seen = new Set();

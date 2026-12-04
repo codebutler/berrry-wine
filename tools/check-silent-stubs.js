@@ -99,8 +99,8 @@ const digest = crypto.createHash('sha256')
 // The inventory is a ratchet, not approval of its existing entries. Historical
 // count changes and their behavior rationale live in
 // docs/silent-handler-inventory.md; executable policy and the pin stay here.
-const EXPECTED_COUNT = 230;
-const EXPECTED_SHA256 = 'a804927c9f317fea8147aa5d5cb80254537d54ff0d8a1d493010bf95d7782733';
+const EXPECTED_COUNT = 229;
+const EXPECTED_SHA256 = '4cff2357d410779be4e06458b07003b9a71c621f916d89ac40feec54f80e6bb2';
 
 const pinLines = () => [
   `const EXPECTED_COUNT = ${quiet.length};`,

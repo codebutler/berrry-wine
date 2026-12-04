@@ -138,9 +138,11 @@
     ;; +25616 copied MultiplyTransform input, owned by this device.
     ;; +25680 CreateDevice BehaviorFlags, +25684 SetSoftwareVertexProcessing
     ;; (a mixed device's current mode); both survive Reset.
-    (local.set $state (call $heap_alloc (i32.const 25688)))
+    ;; +25688 ClipUnion, +25692 ClipIntersection: device-owned API status.
+    (local.set $state (call $heap_alloc (i32.const 25696)))
     (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))
-    (call $zero_memory (call $g2w (local.get $state)) (i32.const 25688))
+    (call $zero_memory (call $g2w (local.get $state)) (i32.const 25696))
+    (call $gs32 (i32.add (local.get $state) (i32.const 25692)) (i32.const -1))
     (call $gs32 (i32.add (local.get $state) (i32.const 21780)) (global.get $current_thread_id))
     (loop $texture_stages
       (local.set $sampler (i32.add (call $g2w (local.get $state))
@@ -217,6 +219,7 @@
     (param $data i32) (param $count i32) (param $pixel i32) (param $get i32)
     (local $state i32) (local $limit i32) (local $offset i32) (local $bytes i32) (local $block i32) (local $dest i32)
     (local $source i32) (local $index i32) (local $n i32) (local $mask i32) (local $value i32)
+    (local $shared i32) (local $span i32)
     (i32.store offset=0 (global.get $reg_base) (i32.const 0x8876086C))
     (local.set $limit (select (i32.const 8) (i32.const 256) (local.get $pixel)))
     (if (i32.gt_u (local.get $start) (local.get $limit)) (then (return)))
@@ -227,8 +230,13 @@
     (if (i32.eqz (local.get $count)) (then (i32.store offset=0 (global.get $reg_base) (i32.const 0)) (return)))
     (local.set $bytes (i32.mul (local.get $count) (i32.const 16)))
     ;; Validate the entire guest span before changing either data or recording masks.
-    (local.set $source (call $d3d9_state_bytes (local.get $data) (local.get $bytes)))
+    (local.set $shared (call $shared_heap_address (local.get $data)))
+    (if (local.get $shared) (then
+      (local.set $source (call $guest_span_in (local.get $data) (local.get $bytes))))
+    (else
+      (local.set $source (call $d3d9_state_bytes (local.get $data) (local.get $bytes)))))
     (if (i32.eqz (local.get $source)) (then (return)))
+    (local.set $span (local.get $source))
     (local.set $block (call $gl32 (i32.add (local.get $state) (i32.const 1740))))
     (if (local.get $block) (then (local.set $block (call $g2w (local.get $block)))))
     (loop $registers
@@ -259,6 +267,10 @@
       (local.set $source (i32.add (local.get $source) (i32.const 16)))
       (local.set $n (i32.add (local.get $n) (i32.const 1)))
       (br_if $registers (i32.lt_u (local.get $n) (local.get $count))))
+    (if (local.get $shared) (then
+      (if (local.get $get) (then
+        (call $guest_span_writeback (local.get $data) (local.get $span) (local.get $bytes)))
+      (else (call $guest_span_release (local.get $span) (local.get $bytes))))))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0)))
 
   ;; Shader COM object: vtable, external refs, owning device, version, byte
@@ -962,17 +974,29 @@
       (i32.store offset=28 (local.get $wa) (i32.const 0x80000)) ;; hardware rasterization
       ;; BLENDOP is real in the software executor; the WebGL executor still
       ;; supports ADD only. Never advertise another backend's operations.
+      ;; Software channel writes preserve disabled channels after blending;
+      ;; Clear independently writes all channels. Public pixel tests cover it.
       (i32.store offset=32 (local.get $wa)
-        (select (i32.const 0x800) (i32.const 0) (call $d3d9_caps_software (local.get $profile))))
+        (select (i32.const 0x900) (i32.const 0) (call $d3d9_caps_software (local.get $profile))))
       (i32.store offset=40 (local.get $wa) (i32.const 255)) ;; depth comparisons
       (i32.store offset=44 (local.get $wa) (i32.const 0x7ff)) ;; source blend factors
       (i32.store offset=48 (local.get $wa) (i32.const 0x3ff)) ;; destination blend factors
+      ;; AlphaCmpCaps: software public COM pixels prove NEVER, LESS, EQUAL,
+      ;; LESSEQUAL, GREATER, NOTEQUAL, GREATEREQUAL and ALWAYS at byte boundaries.
+      ;; Other profiles retain zero until their comparisons are proven.
+      (if (call $d3d9_caps_software (local.get $profile)) (then
+        (i32.store offset=52 (local.get $wa) (i32.const 0xff))))
       (i32.store offset=60 (local.get $wa) (i32.const 0x4147)) ;; sampled 2D mip textures, conditional NPOT
       (i32.store offset=64 (local.get $wa) (i32.const 0x03030300)) ;; point/linear min,mag,mip
       (i32.store offset=76 (local.get $wa) (i32.const 0x17)) ;; wrap/mirror/clamp, independent UV
       (i32.store offset=100 (local.get $wa) (i32.const 2048))
       (i32.store offset=104 (local.get $wa) (i32.const 2048))
       (f32.store offset=112 (local.get $wa) (f32.const 1.0e10)) ;; MaxVertexW
+      ;; Software public COM pixel proof covers only DISABLE, SELECTARG1,
+      ;; SELECTARG2 and MODULATE (D3DTEXOPCAPS 1|2|4|8). Other executors
+      ;; retain their existing answer until independently covered.
+      (if (call $d3d9_caps_software (local.get $profile)) (then
+        (i32.store offset=144 (local.get $wa) (i32.const 0x0f)))) ;; TextureOpCaps
       ;; MaxTextureBlendStages: the six stages ValidateDevice and the fixed
       ;; cascade ($d3d_fixed_compile_cascade_table, count <= 6) implement. It
       ;; was left 0, which no real device reports: Pirates! (2004) requires
@@ -1314,8 +1338,15 @@
     (local.set $state (call $d3d9_program_state (local.get $arg0)))
     (if (i32.and (i32.eqz (local.get $arg1))
       (i32.and (i32.ne (local.get $state) (i32.const 0)) (i32.ne (local.get $arg2) (i32.const 0)))) (then
-      (memory.copy (call $g2w (local.get $arg2))
-        (call $g2w (i32.add (local.get $state) (i32.const 20648))) (i32.const 16))
+      ;; D3DDISPLAYMODE may live in the caller's allocated HEAP_SHARED memory.
+      (call $gs32 (local.get $arg2)
+        (call $gl32 (i32.add (local.get $state) (i32.const 20648))))
+      (call $gs32 (i32.add (local.get $arg2) (i32.const 4))
+        (call $gl32 (i32.add (local.get $state) (i32.const 20652))))
+      (call $gs32 (i32.add (local.get $arg2) (i32.const 8))
+        (call $gl32 (i32.add (local.get $state) (i32.const 20656))))
+      (call $gs32 (i32.add (local.get $arg2) (i32.const 12))
+        (call $gl32 (i32.add (local.get $state) (i32.const 20660))))
       (i32.store offset=0 (global.get $reg_base) (i32.const 0))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
@@ -1325,8 +1356,15 @@
     (i32.store offset=0 (global.get $reg_base) (i32.const 0x8876086c))
     (local.set $state (call $d3d9_program_state (local.get $arg0)))
     (if (i32.and (i32.ne (local.get $state) (i32.const 0)) (i32.ne (local.get $arg1) (i32.const 0))) (then
-      (memory.copy (call $g2w (local.get $arg1))
-        (call $g2w (i32.add (local.get $state) (i32.const 20632))) (i32.const 16))
+      ;; The caller may allocate D3DDEVICE_CREATION_PARAMETERS in HEAP_SHARED.
+      (call $gs32 (local.get $arg1)
+        (call $gl32 (i32.add (local.get $state) (i32.const 20632))))
+      (call $gs32 (i32.add (local.get $arg1) (i32.const 4))
+        (call $gl32 (i32.add (local.get $state) (i32.const 20636))))
+      (call $gs32 (i32.add (local.get $arg1) (i32.const 8))
+        (call $gl32 (i32.add (local.get $state) (i32.const 20640))))
+      (call $gs32 (i32.add (local.get $arg1) (i32.const 12))
+        (call $gl32 (i32.add (local.get $state) (i32.const 20644))))
       (i32.store offset=0 (global.get $reg_base) (i32.const 0))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
@@ -1436,7 +1474,10 @@
 
   ;; IDirect3DDevice9_GetRasterStatus — 3 args (incl. this)
   (func $handle_IDirect3DDevice9_GetRasterStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (call $crash_unimplemented (local.get $name_ptr))
+    ;; D3DCAPS9::Caps does not advertise D3DCAPS_READ_SCANLINE. There is no
+    ;; monitor raster clock in this backend, so return the documented failure
+    ;; for unsupported scan-line reads without fabricating output or timing.
+    (i32.store offset=0 (global.get $reg_base) (i32.const 0x8876086C))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
   ;; IDirect3DDevice9_SetDialogBoxMode — 2 args (incl. this)
@@ -1591,13 +1632,19 @@
 
   ;; IDirect3DDevice9_GetRenderTarget — 3 args (incl. this)
   (func $handle_IDirect3DDevice9_GetRenderTarget (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $rt i32) (local $surface i32) (local $state i32)
+    (local $rt i32) (local $surface i32) (local $state i32) (local $valid i32)
     (i32.store offset=0 (global.get $reg_base) (i32.const 0x8876086c))
     (local.set $state (call $d3d9_program_state (local.get $arg0)))
-    (if (i32.or (i32.eqz (local.get $state)) (i32.eqz (call $d3d9_state_bytes (local.get $arg2) (i32.const 4)))) (then
+    ;; Shared outputs have authority-backed storage, never a linear address.
+    ;; Probe the complete DWORD before acquiring a returned surface reference.
+    (if (call $shared_heap_address (local.get $arg2)) (then
+      (drop (call $gl32 (local.get $arg2)))
+      (local.set $valid (i32.const 1)))
+      (else (local.set $valid (call $d3d9_state_bytes (local.get $arg2) (i32.const 4)))))
+    (if (i32.or (i32.eqz (local.get $state)) (i32.eqz (local.get $valid))) (then
       (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))) (return)))
     (if (i32.and (i32.ne (local.get $state) (i32.const 0))
-      (i32.and (i32.eqz (local.get $arg1)) (i32.ne (call $d3d9_state_bytes (local.get $arg2) (i32.const 4)) (i32.const 0)))) (then
+      (i32.and (i32.eqz (local.get $arg1)) (i32.ne (local.get $valid) (i32.const 0)))) (then
       (local.set $surface (call $gl32 (i32.add (local.get $state) (i32.const 22020))))
       (if (local.get $surface) (then
         (if (call $gl32 (i32.add (local.get $surface) (i32.const 72))) (then
@@ -1751,14 +1798,41 @@
     (call $d3d9_stateblock_end (local.get $arg0) (local.get $arg1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
+  ;; Store/retrieve the two raw D3DCLIPSTATUS9 DWORDs. This API storage is
+  ;; independent of draw-time clip-code accumulation and state blocks.
+  (func $d3d9_clip_status (param $device i32) (param $data i32) (param $get i32)
+    (local $state i32) (local $p i32) (local $slot i32) (local $shared i32)
+    (i32.store offset=0 (global.get $reg_base) (i32.const 0x8876086c))
+    (local.set $state (call $d3d9_program_state (local.get $device)))
+    (if (i32.eqz (local.get $state)) (then (return)))
+    ;; Both methods are supported only during software vertex processing.
+    (if (i32.eqz (call $gl32 (i32.add (local.get $state) (i32.const 25684))))
+      (then (return)))
+    (local.set $shared (call $shared_heap_address (local.get $data)))
+    (if (local.get $shared) (then
+      (local.set $p (call $guest_span_in (local.get $data) (i32.const 8))))
+    (else
+      (local.set $p (call $d3d9_state_bytes (local.get $data) (i32.const 8)))))
+    (if (i32.eqz (local.get $p)) (then (return)))
+    (local.set $slot (i32.add (call $g2w (local.get $state)) (i32.const 25688)))
+    (if (local.get $get) (then
+      (memory.copy (local.get $p) (local.get $slot) (i32.const 8))
+      (if (local.get $shared) (then
+        (call $guest_span_writeback (local.get $data) (local.get $p) (i32.const 8)))))
+    (else
+      (memory.copy (local.get $slot) (local.get $p) (i32.const 8))
+      (if (local.get $shared) (then
+        (call $guest_span_release (local.get $p) (i32.const 8))))))
+    (i32.store offset=0 (global.get $reg_base) (i32.const 0)))
+
   ;; IDirect3DDevice9_SetClipStatus — 2 args (incl. this)
   (func $handle_IDirect3DDevice9_SetClipStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (i32.store offset=0 (global.get $reg_base) (i32.const 0))
+    (call $d3d9_clip_status (local.get $arg0) (local.get $arg1) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
   ;; IDirect3DDevice9_GetClipStatus — 2 args (incl. this)
   (func $handle_IDirect3DDevice9_GetClipStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (call $crash_unimplemented (local.get $name_ptr))
+    (call $d3d9_clip_status (local.get $arg0) (local.get $arg1) (i32.const 1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
   ;; IDirect3DDevice9_GetTexture — 3 args (incl. this)

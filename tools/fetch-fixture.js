@@ -1,0 +1,763 @@
+#!/usr/bin/env node
+'use strict';
+
+// Bounded recovery: recorded ZIPs only, no installers, subprocesses or webpage
+// discovery. SHA-1-only historical records remain labelled SHA-1-only; the
+// computed SHA-256 receipt is never promoted into a recorded provenance pin.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const zlib = require('node:zlib');
+const http = require('node:http');
+const https = require('node:https');
+const { validateLocalManifestSync } = require('../lib/app-files');
+const ROOT = path.resolve(__dirname, '..');
+const LIMIT = 256 * 1024 * 1024;
+const RECIPES = Object.freeze({
+  cave_story: { candidate: 'cave-story', fileRoot: 'doukutsu' },
+  elasto_mania: { candidate: 'elasto-mania', fileRoot: 'Elma' },
+});
+// Manual recovery record, deliberately NOT a fetch/extraction recipe. Package
+// SHA-1 is from Archive's original-file metadata, not a computed SHA-256 pin.
+const CLAW = {
+  destination: 'test/binaries/candidates/captain-claw-demo',
+  sourcePage: 'https://archive.org/details/CaptainClaw',
+  package: {
+    url: 'https://archive.org/download/CaptainClaw/claw_demo.exe',
+    metadata: 'https://archive.org/metadata/CaptainClaw',
+    source: 'original', format: 'Windows Executable',
+    size: 11275313, sha1: '140c8526420de9b7f4d60f8d000f27dd7258964f',
+  },
+  payloads: [
+    { name: 'clawdemo.exe', size: 1227776, sha256: '16021c5b6c5566650af364edd6468f1384e19de5d0941346858d564c7a361376' },
+    { name: 'clawdemo.rez', size: 16414408, sha256: '7e9da15bfbeca783f638e2162d2f1184046d6ef0d9c2546f811f3c65089af97c' },
+    { name: 'mss32.dll', size: 159232, sha256: 'cc7e8d381b21049175ff25f2f628347718df7c8070661dfb31ec4c71fc47ab85' },
+  ],
+};
+// Original installer pins are independent of the installed executable pin.
+// The remaining installed files have no complete authentic pinset: manual only.
+const LF2 = {
+  destination: 'test/binaries/candidates/little-fighter-2-installer',
+  sourcePage: 'https://archive.org/details/lf2_v19',
+  package: {
+    url: 'https://archive.org/download/lf2_v19/lf2_v19.exe',
+    size: 12669116, sha1: '708c6be6dc4a195c1011fde480157862c60fbdee',
+    sha256: '1e4e93510fc47ac636c918cdde97c645e02bcac611ec9d3181f4ecaf9733b819',
+    format: 'original-win32-installer',
+  },
+  executableSHA256: '41ee2d29f41eb8e6975d14b42922fe40481d40c6b11eb7a2c6b239fbc578f251',
+};
+// Only the outer distribution has a recorded hash. Extracted setup files and
+// installed game files are separate, unpinned payloads, even when present.
+const HEROES3 = {
+  destination: 'test/binaries/candidates/heroes-3-demo-installer',
+  sourcePage: 'https://archive.org/details/HeroesOfMightAndMagicIiiTheRestorationOfErathia',
+  package: {
+    url: 'https://archive.org/download/HeroesOfMightAndMagicIiiTheRestorationOfErathia/h3demo.exe',
+    sha1: '8d44f794a3fe80bea524f90b38fed3325ca3d1cb',
+    size: null, sha256: null, format: 'original-installshield-wrapper',
+  },
+  gameRoot: 'installed-extracted/Program_Files/',
+  gameFiles: [
+    'BINKW32.DLL', 'MP3DEC.ASI', 'MSS32.DLL', 'SMACKW32.DLL',
+    'Data/H3BITMAP.LOD', 'Data/H3SPRITE.LOD', 'Data/HEROES3.SND', 'Data/VIDEO.VID', 'Maps/H3demo.h3m',
+    ...['StrongHold.mp3', 'Surrender Battle.mp3', 'WATER.MP3', 'Win Scenario.mp3',
+      'Retreat Battle.mp3', 'UltimateLose.mp3', 'LoseCombat.mp3', 'Defend Castle.mp3',
+      'Win Battle.mp3', 'LoseCastle.mp3', 'MAINMENU.MP3', 'DIRT.MP3', 'COMBAT01.MP3',
+      'AITHEME0.MP3'].map(name => 'MP3/' + name),
+  ],
+  diskFiles: ['_INST32I.EX_', 'Setup.exe', 'lang.dat', 'DATA.TAG', '_sys1.hdr',
+    'setup.ins', '_user1.hdr', 'SETUP.INI', 'setup.lid', 'data1.cab', '_Setup.dll',
+    '_sys1.cab', '_ISDel.exe', '_user1.cab', 'data1.hdr', 'layout.bin', 'os.dat'],
+};
+// Original source SHA-1 and historical local observations are separate records.
+// Seal the historical record itself; do not promote today's surviving bytes to
+// provenance or quietly accept an edited pinset. This is manual recovery only.
+const DIABLO2 = {
+  destination: 'test/binaries/candidates/diablo-2-demo-installer',
+  sourcePage: 'https://archive.org/details/DiabloIiDemo',
+  url: 'https://archive.org/download/DiabloIiDemo/DiabloIIDemo.exe',
+  sha1: 'f7aa7f76b9f4c7584d4980cb32a7de97394a3f05',
+  record: 'docs/re-notes/diablo2-fixtures-20261019.json',
+  recordSHA256: 'd477deb786be87aa1c051d78778ed37c6c8c2ed8c9fae6aa168fac5eb9bbbd4a',
+  dlls: ['d2cmp.dll', 'd2lang.dll', 'd2net.dll', 'd2sound.dll', 'd2win.dll',
+    'd2gfx.dll', 'd2ddraw.dll', 'binkw32.dll', 'smackw32.dll', 'ijl11.dll', 'storm.dll', 'fog.dll'],
+  files: ['d2.lng', 'd2direct3d.dll', 'd2gdi.dll', 'd2glide.dll', 'd2char.mpq',
+    'd2data.mpq', 'd2music.mpq', 'd2sfx.mpq', 'd2speech.mpq', 'patch_d2.mpq', 'd2readme.htm', 'license.txt'],
+};
+
+// Manual original-chain recovery only. The 71 registered inputs are not the
+// historical 73 installer payloads; there is no complete authentic payload pinset.
+const GTA2 = {
+  destination: 'test/binaries/candidates/gta2-demo',
+  sourcePage: 'https://archive.org/details/gta2-1999',
+  package: {
+    url: 'https://archive.org/download/gta2-1999/Files/Demo/gta2demo.exe',
+    size: 12972175, sha1: '0566061b695ce975f78ef56da22fd527034ff918',
+    sha256: 'f8fc0a9653932f008a03e56ea892fb31dbeb98d228cc4df61b910bcb35d08d21',
+  },
+  anchors: [
+    { name: 'gta2.exe', size: 2893824, sha256: '97ad743b6ec9ea1be95282053c3127084acd764a7f37a3e57e2268af52d02ae3' },
+    { name: 'mss32.dll', size: 331776, sha256: '0974b244354a5d13e0711db15430c05f7949dc279b63897146f304d1401153fc' },
+  ],
+  companions: `
+    3dfx.dll D3DPoly.dll DMAGlide.dll Dmavideo.dll Polygon.dll d3ddll.dll
+    data/Audio/FSTYLE.RAW data/Audio/FSTYLE.SDT data/Audio/bil.lst
+    data/Audio/bil.raw data/Audio/bil.sdt data/Audio/dmaudio.dma
+    data/Audio/fstyle.lst data/Keyboard/ENG_KB.cfg data/Keyboard/FRE_KB.cfg
+    data/Keyboard/GER_KB.cfg data/Keyboard/ITA_KB.cfg
+    data/Keyboard/POR_KB.cfg data/Keyboard/SPA_KB.cfg data/bob_e.gxt
+    data/e.gxt data/frontend/1.tga data/frontend/1_Options.tga
+    data/frontend/1_Play.tga data/frontend/1_Quit.tga data/frontend/2.tga
+    data/frontend/2_Bonus1.tga data/frontend/2_Bonus2.tga
+    data/frontend/2_Bonus3.tga data/frontend/2_League.tga
+    data/frontend/2_Level1.tga data/frontend/2_Level2.tga
+    data/frontend/2_Level3.tga data/frontend/2_Name.tga
+    data/frontend/2_Restart.tga data/frontend/3.tga
+    data/frontend/3_Tables.tga data/frontend/Credits.tga
+    data/frontend/DemoInfo.tga data/frontend/GameComplete.tga
+    data/frontend/LevelComplete.tga data/frontend/MPLose.tga
+    data/frontend/Mask.tga data/frontend/Mask2.tga data/frontend/Mask3.tga
+    data/frontend/PlayerDead.tga data/fstyle.sty data/nyc.gci
+    data/test1.seq data/wil.sty data/wildemo.SCR data/wildemo.gmp
+    data/wildemo/wil_le1.SCR data/wildemo/wil_le2.SCR
+    data/wildemo/wil_ye1.SCR data/wildemo/wil_ye2.SCR
+    data/wildemo/wil_ze1.SCR data/wildemo/wil_ze2.SCR gta2_manager.exe
+    player/hiscores.hsc player/plyslot0.dat player/plyslot1.dat
+    player/plyslot2.dat player/plyslot3.dat player/plyslot4.dat
+    player/plyslot5.dat player/plyslot6.dat player/plyslot7.dat readme.txt
+  `.trim().split(/\s+/).map(n => n.replace('gta2_manager.exe', 'gta2 manager.exe')),
+};
+
+function fail(message) { throw new Error(message); }
+function safeRelative(value) {
+  if (typeof value !== 'string' || !value || value.includes('\\') ||
+      /[\x00-\x1f:]/.test(value) || value.startsWith('/') ||
+      value.split('/').some(p => !p || p === '.' || p === '..' || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))) {
+    fail(`unsafe relative path: ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+function stat(file) { return fs.lstatSync(file, { throwIfNoEntry: false }); }
+function inside(root, relative) { return path.join(root, safeRelative(relative)); }
+function noLinks(root, relative) {
+  let current = path.resolve(root);
+  if (stat(current)?.isSymbolicLink()) fail(`symlink root: ${current}`);
+  for (const part of safeRelative(relative).split('/')) {
+    current = path.join(current, part);
+    if (stat(current)?.isSymbolicLink()) fail(`symlink path: ${current}`);
+  }
+  return current;
+}
+function digest(bytes, algorithm) { return crypto.createHash(algorithm).update(bytes).digest('hex'); }
+function physical(relative) {
+  // The documented binaries alias may be absent after a Boat restore. Resolve
+  // that known alias lexically, without creating it or following arbitrary links.
+  return relative.startsWith('binaries/') ? `test/${relative}` : relative;
+}
+function localFile(root, relative, size) {
+  const file = noLinks(root, physical(relative));
+  const info = stat(file);
+  return !!info?.isFile() && (size === undefined ? info.size > 0 : size === info.size);
+}
+function loadInputs(root = ROOT) {
+  // apps.js is the inspected, pure-JS registry; no host, compiler or guest imports.
+  const { APPS } = require(path.join(root, 'lib/apps.js'));
+  return {
+    root, apps: APPS,
+    manifest: JSON.parse(fs.readFileSync(path.join(root, 'test/candidate-corpus/manifest.json'), 'utf8')),
+    sources: fs.readFileSync(path.join(root, 'test/binaries/SOURCES.md'), 'utf8'),
+    originalSources: fs.readFileSync(path.join(root, 'sources.md'), 'utf8'),
+    lf2Notes: fs.readFileSync(path.join(root, 'docs/re-notes/little-fighter-2.md'), 'utf8'),
+    heroes3Notes: fs.readFileSync(path.join(root, 'docs/re-notes/heroes3-demo.md'), 'utf8'),
+    diablo2Record: fs.readFileSync(path.join(root, DIABLO2.record), 'utf8'),
+    diablo2Notes: fs.readFileSync(path.join(root, 'docs/re-notes/diablo2-demo.md'), 'utf8'),
+    gta2Notes: fs.readFileSync(path.join(root, 'docs/re-notes/gta2-demo.md'), 'utf8'),
+  };
+}
+function pinnedLocal(root, relative, pin, algorithm) {
+  const filename = noLinks(root, relative), info = stat(filename);
+  if (!info) return 'absent';
+  if (!info.isFile() || (pin.size != null && info.size !== pin.size)) return 'invalid';
+  const size = pin.size ?? info.size; // Hash-only records do not invent size pins.
+  const hash = crypto.createHash(algorithm), buffer = Buffer.alloc(65536);
+  const fd = fs.openSync(filename, 'r');
+  try {
+    let total = 0, count;
+    while ((count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size + 1 - total), null))) {
+      total += count; hash.update(buffer.subarray(0, count));
+      if (total > size) return 'invalid';
+    }
+    return total === size && hash.digest('hex') === pin[algorithm] ? 'verified' : 'invalid';
+  } finally { fs.closeSync(fd); }
+}
+function clawPlan(inputs, candidate, result) {
+  const { root, apps, sources, originalSources = '' } = inputs;
+  const app = apps.captain_claw_demo, destination = CLAW.destination;
+  const target = name => `${destination}/installed/${name}`;
+  const file = (app.files || []).find(f => f.url === target('clawdemo.rez'));
+  // Keep the manual-only registration and authentic original installation
+  // anchors authoritative. Never silently accept a replacement/repack mapping.
+  if (candidate?.id !== 'captain-claw-demo' || candidate.sourcePage !== CLAW.sourcePage ||
+      candidate.packages?.length !== 0 || !candidate.localOnly ||
+      candidate.browser?.exe !== 'installed/clawdemo.exe' ||
+      candidate.browser?.fileRoot !== 'installed' ||
+      candidate.executables?.length !== 1 || candidate.executables[0] !== 'installed/clawdemo.exe' ||
+      candidate.cli?.dlls?.length !== 1 || candidate.cli.dlls[0] !== 'installed/mss32.dll' ||
+      (candidate.fixture || candidate.id) !== 'captain-claw-demo' ||
+      inputs.manifest.assetRoot !== 'test/binaries/candidates' ||
+      app.exe !== target('clawdemo.exe') || app.dlls?.length !== 1 || app.dlls[0] !== target('mss32.dll') ||
+      app.localFileManifest || app.files?.length !== 1 ||
+      file?.size !== CLAW.payloads[1].size ||
+      !sources.includes('test/candidate-corpus/manifest.json') ||
+      !originalSources.includes(CLAW.sourcePage) || !originalSources.includes('11,275,313') ||
+      !CLAW.payloads.every(p => originalSources.includes(p.sha256) && originalSources.includes(p.name))) {
+    result.status = 'missing-provenance';
+    result.local.complete = false;
+    result.reason = 'Claw manual recovery requires its original source/install pins and exact registered EXE, REZ and native DLL destinations; no acquisition or extraction authorized.';
+    return result;
+  }
+  const payloads = CLAW.payloads.map(p => ({ ...p, destination: target(p.name), localState: pinnedLocal(root, target(p.name), p, 'sha256') }));
+  const packagePath = `${destination}/claw_demo.exe`;
+  result.recovery = {
+    kind: 'manual-installed-payload-sync', automaticExtraction: false,
+    historicalAcquisition: 'original-package-and-installer-produced-payload-recorded',
+    originalArchive: { record: CLAW.package.metadata, source: CLAW.package.source,
+      meaning: 'Original distribution package; not a pin for the installed payloads and not a supported extraction recipe.' },
+    records: ['sources.md (2026-08-23 Captain Claw demo gameplay)', 'docs/re-notes/captain-claw-demo.md', 'test/candidate-corpus/manifest.json'],
+    package: { ...CLAW.package, recordedSHA256: null, destination: packagePath, localState: pinnedLocal(root, packagePath, CLAW.package, 'sha1') },
+    payloads,
+    steps: [
+      'Sync the three unchanged original installed payloads from a retained installation to the exact destinations listed; preserve existing partial sync files and verify every size and SHA-256 before use.',
+      'If only claw_demo.exe survives, retain it and verify its recorded size/SHA-1. InstallShield self-extraction -> Win16 bootstrap -> 32-bit setup engine -> C:\\GAMES\\CLAWDEMO is required; this tool cannot extract that format and never runs installers.',
+      'If neither installed payloads nor package survives locally, recover the recorded original package from the listed URL or a retained copy; package acquisition alone does not restore gameplay. Arrange original installed-file sync separately.',
+      'Recheck with node tools/fetch-fixture.js captain_claw_demo --plan after sync. No repack, substitute DLL, guest patch or host-extracted replacement is an accepted recovery.',
+    ],
+  };
+  result.local = { complete: payloads.every(p => p.localState === 'verified'), verification: 'recorded-size-and-sha256-all-three-payloads', missingManifest: false,
+    missing: payloads.filter(p => p.localState === 'absent').map(p => p.destination), invalid: payloads.filter(p => p.localState === 'invalid').map(p => p.destination) };
+  result.status = result.local.complete ? 'local-complete' : stat(noLinks(root, `${destination}/installed`)) ? 'local-partial-sync' : 'unsupported';
+  result.reason = result.local.complete ? 'All original installed payload pins verified; no recovery needed.' :
+    'Original acquisition is recorded, not never-acquired. Installed files are absent or invalid; preserve partial sync. Package acquisition and unsupported InstallShield extraction are separate prerequisites; sync original installed payloads using recovery.steps.';
+  return result;
+}
+function lf2Plan(inputs, candidate, result) {
+  const { root, apps, sources, originalSources = '', lf2Notes = '' } = inputs;
+  const game = apps.little_fighter_2, installer = apps.little_fighter_2_installer;
+  const destination = LF2.destination, installed = destination + '/installed';
+  const packagePath = destination + '/lf2_v19.exe', exe = installed + '/lf2.exe';
+  const pkg = candidate?.packages?.[0];
+  if (candidate?.id !== 'little-fighter-2-installer' || candidate.kind !== 'installer' ||
+      candidate.version !== '1.9' || candidate.sourcePage !== LF2.sourcePage ||
+      (candidate.fixture || candidate.id) !== 'little-fighter-2-installer' ||
+      candidate.executables?.length !== 1 || candidate.executables[0] !== 'lf2_v19.exe' ||
+      candidate.packages?.length !== 1 || pkg.url !== LF2.package.url || pkg.sha1 !== LF2.package.sha1 ||
+      pkg.type !== 'file' || pkg.destination !== 'lf2_v19.exe' ||
+      Object.keys(pkg).some(k => !['url', 'sha1', 'type', 'destination'].includes(k)) ||
+      candidate.browser || candidate.postExtract?.length || candidate.files?.length ||
+      Object.keys(candidate.cli || {}).some(k => !['maxBatches', 'batchSize'].includes(k)) ||
+      inputs.manifest.assetRoot !== 'test/binaries/candidates' ||
+      game?.exe !== exe || game.files?.length !== 0 || game.dlls?.length ||
+      game.localFileManifest !== installed + '/.wine-assembly-browser.json' || !game.requiredFiles ||
+      installer?.exe !== packagePath || installer.files?.length || installer.dlls?.length || installer.localFileManifest ||
+      !sources.includes('test/candidate-corpus/manifest.json') ||
+      !originalSources.includes(LF2.sourcePage) || !originalSources.includes('12,669,116') ||
+      !originalSources.includes(LF2.package.sha1) ||
+      !lf2Notes.includes(LF2.package.sha256) || !lf2Notes.includes(LF2.executableSHA256)) {
+    result.status = 'missing-provenance'; result.local.complete = false;
+    result.reason = 'LF2 recovery requires the exact recorded original installer, installed executable pin and registered dependencies; no replacement, acquisition or extraction authorized.';
+    return result;
+  }
+  const packageStates = Object.fromEntries(['sha1', 'sha256'].map(a => [a, pinnedLocal(root, packagePath, LF2.package, a)]));
+  const packageState = Object.values(packageStates).every(s => s === 'verified') ? 'verified' : packageStates.sha1 === 'absent' ? 'absent' : 'invalid';
+  const executable = { destination: exe, size: null, sha256: LF2.executableSHA256,
+    localState: pinnedLocal(root, exe, { sha256: LF2.executableSHA256 }, 'sha256') };
+  result.recovery = {
+    kind: 'manual-original-installation', automaticExtraction: false,
+    historicalAcquisition: 'original-installer-and-installed-game-recorded',
+    availability: packageState === 'absent' ? 'missing-after-loss' : packageState === 'invalid' ? 'invalid-local-original' : 'verified-local-original-installer',
+    extraction: 'unsupported-original-win32-installer',
+    records: ['test/candidate-corpus/manifest.json', 'sources.md (Little Fighter 2 v1.9 freeware)', 'docs/re-notes/little-fighter-2.md'],
+    package: { ...LF2.package, destination: packagePath, localState: packageState, verifiedAlgorithms: packageState === 'verified' ? ['sha1', 'sha256'] : [] },
+    installed: { executable, completePayloadPins: false, gameplayReady: false,
+      availability: stat(noLinks(root, installed)) ? 'partial-or-unverified-local' : 'missing-after-loss',
+      verification: 'Only installed lf2.exe has an independent recorded SHA-256; local manifest entries and review inventory hashes do not prove all installer output.' },
+    steps: [
+      'Preserve partial installed/ sync. Recover only the recorded original lf2_v19.exe from a retained copy or the recorded URL, then verify its size, SHA-1 and SHA-256. Missing-after-loss is not never-acquired.',
+      'Original installation is required; this tool neither downloads nor executes/extracts this Win32 installer. The documented wizard is Welcome -> Directory (default) -> Confirmation -> End; stop at the successfully installed End page and export its VFS.',
+      'Follow docs/re-notes/little-fighter-2.md and test/test-little-fighter-2-candidate.js for manual preparation: validate original installed lf2.exe SHA-256, readme and background, preserve the complete installed tree and generate installed/.wine-assembly-browser.json. The maintained preparation replaces data/data.txt with its reduced compatibility index; it is not the stock roster.',
+      'Sync the retained original installation and its manifest to the registered installed/ paths. Recheck with node tools/fetch-fixture.js little_fighter_2 --plan; installer presence or a verified executable alone cannot verify all installed payloads or restored gameplay. No repack, replacement or substitute DLL is accepted.',
+    ],
+  };
+  if (result.appId === 'little_fighter_2_installer') {
+    result.local = { complete: packageState === 'verified', verification: 'recorded-installer-size-sha1-and-sha256-only',
+      missingManifest: false, missing: packageState === 'absent' ? [packagePath] : [], invalid: packageState === 'invalid' ? [packagePath] : [] };
+    result.status = result.local.complete ? 'local-complete' : packageState === 'absent' ? 'unsupported' : 'local-partial-sync';
+  } else {
+    result.local.complete = false;
+    result.local.verification = 'incomplete-installed-payload-pinset';
+    result.local.invalid = executable.localState === 'invalid' ? [exe] : [];
+    result.status = stat(noLinks(root, installed)) ? 'local-partial-sync' : 'unsupported';
+  }
+  result.reason = 'Original acquisition is recorded. Installer verification is separate from installed payload verification; extraction is unsupported and the full installed payload pinset is unavailable. Restored gameplay is unverified; use recovery.steps.';
+  return result;
+}
+function heroes3Plan(inputs, candidate, result) {
+  const { root, apps, sources, heroes3Notes = '' } = inputs;
+  const base = HEROES3.destination, gameRoot = base + '/' + HEROES3.gameRoot;
+  const game = apps.heroes3_demo, setup = apps.heroes3_demo_installer;
+  const engine = ['_ins5576._mp', 'zdatai51.dll', '_wutl951.dll'].map(n => base + '/installer-engine/' + n);
+  const gameFiles = HEROES3.gameFiles.map(n => gameRoot + n);
+  const setupFiles = HEROES3.diskFiles.map(n => base + '/installer-files/Disk1/' + n).concat(engine.slice(1));
+  const urls = items => (items || []).map(f => typeof f === 'string' ? f : f.url);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const pkg = candidate?.packages?.[0];
+  if (candidate?.id !== 'heroes-3-demo-installer' || candidate.kind !== 'installer' ||
+      candidate.version !== '1999 Restoration of Erathia demo' || candidate.sourcePage !== HEROES3.sourcePage ||
+      (candidate.fixture || candidate.id) !== 'heroes-3-demo-installer' ||
+      !same(candidate.executables, ['h3demo.exe']) || candidate.packages?.length !== 1 ||
+      pkg.url !== HEROES3.package.url || pkg.sha1 !== HEROES3.package.sha1 ||
+      pkg.type !== 'file' || pkg.destination !== 'h3demo.exe' ||
+      Object.keys(pkg).some(k => !['url', 'sha1', 'type', 'destination'].includes(k)) ||
+      candidate.browser || candidate.postExtract?.length || candidate.files?.length ||
+      Object.keys(candidate.cli || {}).some(k => !['maxBatches', 'batchSize'].includes(k)) ||
+      inputs.manifest.assetRoot !== 'test/binaries/candidates' ||
+      game?.exe !== gameRoot + 'h3demo.exe' || !same(urls(game.files), gameFiles) ||
+      !same(game.dlls, ['BINKW32.DLL', 'MSS32.DLL', 'SMACKW32.DLL'].map(n => gameRoot + n)) ||
+      game.localFileManifest || !game.requiredFiles || setup?.exe !== engine[0] ||
+      !same(urls(setup.files), setupFiles) || !same(setup.dlls, engine.slice(1)) ||
+      setup.localFileManifest || !setup.requiredFiles ||
+      !sources.includes('test/candidate-corpus/manifest.json') ||
+      !heroes3Notes.includes('outer InstallShield wrapper') ||
+      !heroes3Notes.includes('copies the complete game payload')) {
+    result.status = 'missing-provenance'; result.local.complete = false;
+    result.reason = 'Heroes III manual recovery requires the recorded original wrapper, installation history and exact registered game/setup dependencies; no acquisition or extraction authorized.';
+    return result;
+  }
+  const packagePath = base + '/h3demo.exe';
+  const packageState = pinnedLocal(root, packagePath, HEROES3.package, 'sha1');
+  const inventory = paths => paths.map(destination => ({ destination, size: null, sha256: null,
+    localState: localFile(root, destination) ? 'present-unverified' : 'absent-or-empty' }));
+  const installed = inventory([game.exe, ...gameFiles]);
+  const extractedSetup = inventory([engine[0], ...setupFiles]);
+  const selected = result.appId === 'heroes3_demo' ? installed : extractedSetup;
+  result.recovery = {
+    kind: 'manual-original-installation', automaticExtraction: false,
+    historicalAcquisition: 'original-wrapper-and-extracted-setup-and-installed-game-recorded',
+    availability: packageState === 'absent' ? 'missing-after-loss' : packageState === 'invalid' ? 'invalid-local-original' : 'verified-local-original-wrapper-sha1-only',
+    extraction: 'unsupported-installshield-wrapper-and-cabinets',
+    records: ['test/candidate-corpus/manifest.json', 'test/binaries/SOURCES.md (candidate manifest authority)',
+      'docs/re-notes/heroes3-demo.md (Local payload and completed installer)', 'lib/apps.js (registered destinations)'],
+    package: { ...HEROES3.package, destination: packagePath, localState: packageState,
+      verifiedAlgorithms: packageState === 'verified' ? ['sha1'] : [] },
+    installed: { completePayloadPins: false, gameplayReady: false, files: installed,
+      availability: stat(noLinks(root, base + '/installed-extracted')) ? 'partial-or-unverified-local' : 'missing-after-loss' },
+    extractedSetup: { completePayloadPins: false, installerReady: false, files: extractedSetup,
+      availability: stat(noLinks(root, base + '/installer-engine')) || stat(noLinks(root, base + '/installer-files')) ? 'partial-or-unverified-local' : 'missing-after-loss' },
+    steps: [
+      'Preserve every existing partial laptop sync. Recover only the recorded original outer h3demo.exe from a retained copy or the listed URL to package.destination; verify its recorded SHA-1. No recorded package size or SHA-256 pin is available; current inventory hashes are observations, not distribution provenance.',
+      'Sync the unchanged retained game tree to installed.files destinations, including h3demo.exe, all four middleware files, Data, Maps and fourteen MP3s. The outer h3demo.exe is the installer, not the installed game executable of the same name.',
+      'For the separate installer app, sync installer-engine/_ins5576._mp and both native DLLs plus every installer-files/Disk1 file listed in extractedSetup.files. A verified outer wrapper alone cannot restore this app.',
+      'If only the original wrapper survives, manual InstallShield preparation is required: outer wrapper -> Disk1 Setup.exe -> installer-engine/_ins5576._mp; the documented wizard accepts Welcome, License, System Requirements and default C:\\Program Files\\3DO\\Heroes III Demo, then copies the game and reaches the final shortcut/readme page. See docs/re-notes/heroes3-demo.md. This tool neither downloads nor extracts nor executes installers; its ZIP reader does not support this chain.',
+      'Recheck node tools/fetch-fixture.js heroes3_demo --plan (or heroes3_demo_installer). The complete installed and setup SHA-256 pinsets are unavailable, so presence cannot verify recovery or gameplay. Missing-after-loss is not never-acquired. Do not substitute repacks, DLLs or modified guest files.',
+    ],
+  };
+  result.local = { complete: false, verification: 'incomplete-installed-and-setup-payload-pinsets', missingManifest: false,
+    missing: selected.filter(p => p.localState === 'absent-or-empty').map(p => p.destination), invalid: [] };
+  result.status = stat(noLinks(root, base)) ? 'local-partial-sync' : 'unsupported';
+  result.reason = 'Original acquisition and installation are recorded; missing-after-loss is distinct from never-acquired. Only the outer wrapper has a recorded SHA-1. Setup and installed payloads lack complete SHA-256 provenance, and InstallShield extraction is unsupported. Use recovery.steps; presence alone never verifies readiness.';
+  return result;
+}
+function diablo2Plan(inputs, candidate, result) {
+  const { root, apps, sources, diablo2Record = '', diablo2Notes = '' } = inputs;
+  const base = DIABLO2.destination, installed = base + '/installed-extracted';
+  const game = apps.diablo2_demo, setup = apps.diablo2_demo_installer;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const pkg = candidate?.packages?.[0];
+  // Exact dependency sets include dynamically loaded renderers as files and
+  // every preloaded native DLL. Optional on-disk metadata is not a dependency.
+  const record = digest(diablo2Record, 'sha256') === DIABLO2.recordSHA256 ? JSON.parse(diablo2Record) : null;
+  if (candidate?.id !== 'diablo-2-demo-installer' || candidate.kind !== 'installer' ||
+      candidate.version !== '2000 Barbarian demo' || candidate.sourcePage !== DIABLO2.sourcePage ||
+      (candidate.fixture || candidate.id) !== 'diablo-2-demo-installer' ||
+      !same(candidate.executables, ['DiabloIIDemo.exe']) || candidate.packages?.length !== 1 ||
+      pkg.url !== DIABLO2.url || pkg.sha1 !== DIABLO2.sha1 || pkg.type !== 'file' ||
+      pkg.destination !== 'DiabloIIDemo.exe' ||
+      Object.keys(pkg).some(k => !['url', 'sha1', 'type', 'destination'].includes(k)) ||
+      candidate.browser || candidate.postExtract?.length || candidate.files?.length ||
+      Object.keys(candidate.cli || {}).some(k => !['maxBatches', 'batchSize'].includes(k)) ||
+      inputs.manifest.assetRoot !== 'test/binaries/candidates' ||
+      game?.exe !== installed + '/diablo ii.exe' || !game.requiredFiles || game.localFileManifest ||
+      !same(game.dlls, DIABLO2.dlls.map(n => installed + '/' + n)) ||
+      !same(game.files, DIABLO2.files.map(n => ({ url: installed + '/' + n,
+        size: record?.files.find(p => p.path === 'installed-extracted/' + n)?.bytes }))) ||
+      setup?.exe !== base + '/DiabloIIDemo.exe' || setup.dlls?.length || setup.files?.length || setup.localFileManifest ||
+      !sources.includes('test/candidate-corpus/manifest.json') ||
+      !diablo2Notes.includes('89352716523e474514553e2092a1ae9349c5c7ff9e79c7861dd65fe19be88b61') ||
+      !diablo2Notes.includes('installer-produced payload') ||
+      !record) {
+    result.status = 'missing-provenance'; result.local.complete = false;
+    result.reason = 'Diablo II manual recovery requires its unchanged historical identity record, original source and exact registered EXE/MPQ/native DLL dependencies.';
+    return result;
+  }
+  const packagePin = record.files.find(p => p.path === 'DiabloIIDemo.exe');
+  const packagePath = base + '/DiabloIIDemo.exe';
+  const pin = { size: packagePin.bytes, sha256: packagePin.sha256, sha1: DIABLO2.sha1 };
+  const states = ['sha1', 'sha256'].map(a => pinnedLocal(root, packagePath, pin, a));
+  const packageState = states.every(s => s === 'verified') ? 'verified' : states.every(s => s === 'absent') ? 'absent' : 'invalid';
+  const files = record.files.filter(p => p.path.startsWith('installed-extracted/')).map(p => ({
+    destination: base + '/' + p.path, size: p.bytes, sha256: p.sha256,
+    localState: pinnedLocal(root, base + '/' + p.path, { size: p.bytes, sha256: p.sha256 }, 'sha256'),
+  }));
+  const complete = files.every(p => p.localState === 'verified');
+  result.recovery = {
+    kind: 'manual-original-installation', automaticExtraction: false,
+    extraction: 'unsupported-original-launcher-installshield-chain',
+    historicalAcquisition: 'original-package-and-installer-produced-payload-recorded',
+    availability: packageState === 'absent' ? 'missing-after-loss' : packageState === 'invalid' ? 'invalid-local-original' : 'verified-local-original-package',
+    records: ['test/candidate-corpus/manifest.json', DIABLO2.record, 'docs/re-notes/diablo2-demo.md', 'lib/apps.js'],
+    package: { destination: packagePath, url: DIABLO2.url, size: pin.size, sha1: pin.sha1, sha256: pin.sha256,
+      sourceRecordPin: 'candidate-package-sha1', sha256Provenance: 'historical-local-observation', localState: packageState },
+    installed: { files, completePayloadPins: true, identitiesVerified: complete, gameplayReady: false,
+      pinProvenance: 'historical-local-observations-20261019-not-publisher-authentication',
+      recordSHA256: DIABLO2.recordSHA256, sourceCommit: record.sourceCommit,
+      availability: complete ? 'verified-historical-identities' : stat(noLinks(root, installed)) ? 'partial-or-invalid-local' : 'missing-after-loss' },
+    optionalMetadataRequired: false,
+    steps: [
+      'Preserve every partial laptop sync. Prefer syncing the unchanged retained original installed files to all 25 exact installed.files destinations, including every EXE, MPQ and native DLL. Verify every historical size/SHA-256; do not omit preloaded DLLs or alternate renderers. No local metadata manifest is registered or required.',
+      'If installed files are unavailable, recover the original DiabloIIDemo.exe from a retained copy or the listed URL to package.destination. Verify source-recorded SHA-1 plus historical size/SHA-256 separately. These local October observations are not publisher signatures or newly established source pins; package verification alone cannot verify installed payloads.',
+      'Manual original installation: follow test/test-diablo2-demo-installer.js and docs/re-notes/diablo2-demo.md. In Wine Assembly open Diablo II Shareware Setup, choose Install, follow the real InstallShield controls with the default path, and allow the 127 MiB copy. The recorded outer window remained on Adding shortcuts to the start menu..; export the VFS and verify the complete installed payload rather than treating that window as proof of completion. This tool never downloads, executes or extracts this launcher/InstallShield chain; supported ZIP extraction is unavailable.',
+      'Sync only the unchanged original installed payload into installed-extracted/ at the listed destinations, preserving existing sync files. Recheck node tools/fetch-fixture.js diablo2_demo --plan; use diablo2_demo_installer --plan for the separate package identity. A missing recovery installer does not invalidate a fully matching installed set. Missing-after-loss is not never-acquired. Restored gameplay requires a separate ordinary emulator run and remains unverified here; no repack, replacement DLL or guest patch is accepted.',
+    ],
+  };
+  const selected = result.appId === 'diablo2_demo_installer'
+    ? [{ destination: packagePath, localState: packageState }] : files;
+  result.local = { complete: selected.every(p => p.localState === 'verified'),
+    verification: result.appId === 'diablo2_demo_installer' ? 'source-sha1-and-historical-package-size-sha256' : 'all-25-historical-installed-size-sha256-identities',
+    missingManifest: false, missing: selected.filter(p => p.localState === 'absent').map(p => p.destination),
+    invalid: selected.filter(p => p.localState === 'invalid').map(p => p.destination) };
+  result.status = result.local.complete ? 'local-complete' : stat(noLinks(root, base)) ? 'local-partial-sync' : 'unsupported';
+  result.reason = 'Original acquisition is recorded. Source package SHA-1, historical installed identities and current bytes are distinct; manual recovery only, no supported ZIP extraction. Matching identities do not establish restored gameplay.';
+  return result;
+}
+function gta2Plan(inputs, candidate, result) {
+  const { root, apps, sources, originalSources = '', gta2Notes = '' } = inputs;
+  const app = apps.gta2_demo, base = GTA2.destination;
+  const installed = base + '/installed/Program_Executable_Files';
+  const target = name => installed + '/' + name;
+  const expectedFiles = GTA2.companions.map(name => ({ url: target(name), vfsPath: 'c:\\' + name.replaceAll('/', '\\') }));
+  const pkg = candidate?.packages?.[0];
+  if (candidate?.id !== 'gta2-demo' || candidate.sourcePage !== GTA2.sourcePage ||
+      !candidate.localOnly || candidate.kind !== 'installer' ||
+      (candidate.fixture || candidate.id) !== 'gta2-demo' || candidate.postExtract?.length ||
+      JSON.stringify(candidate.executables) !== JSON.stringify(['gta2demo.exe']) ||
+      candidate.packages?.length !== 1 || pkg.url !== GTA2.package.url ||
+      pkg.sha1 !== GTA2.package.sha1 || pkg.type !== 'file' || pkg.destination !== 'gta2demo.exe' || pkg.into ||
+      inputs.manifest.assetRoot !== 'test/binaries/candidates' ||
+      app.exe !== target('gta2.exe') || JSON.stringify(app.dlls) !== JSON.stringify([target('mss32.dll')]) ||
+      app.files?.length !== expectedFiles.length || expectedFiles.some((expected, index) => {
+        const actual = app.files[index];
+        return !actual || actual.url !== expected.url || actual.vfsPath !== expected.vfsPath ||
+          Object.keys(actual).some(key => !['url', 'vfsPath', 'size'].includes(key));
+      }) || !app.requiredFiles ||
+      app.localFileManifest || app.startupRegistry?.length ||
+      !sources.includes('test/candidate-corpus/manifest.json') ||
+      !originalSources.includes(GTA2.package.url) || !originalSources.includes(GTA2.package.sha256) ||
+      !gta2Notes.includes(GTA2.package.sha256) || !GTA2.anchors.every(p => gta2Notes.includes(p.sha256)) ||
+      !gta2Notes.includes('73 payload files') || !gta2Notes.includes('It does not use Unshield.')) {
+    result.local.complete = false;
+    result.status = 'missing-provenance';
+    result.reason = 'GTA2 manual recovery requires the recorded original installer, installed anchors and exact registered 71-file mapping; no acquisition or extraction authorized.';
+    return result;
+  }
+  const packagePath = base + '/gta2demo.exe';
+  const packageSHA1 = pinnedLocal(root, packagePath, GTA2.package, 'sha1');
+  const packageSHA256 = pinnedLocal(root, packagePath, GTA2.package, 'sha256');
+  const anchors = GTA2.anchors.map(p => ({ ...p, destination: target(p.name),
+    localState: pinnedLocal(root, target(p.name), p, 'sha256') }));
+  const files = [...GTA2.anchors.map(p => target(p.name)), ...GTA2.companions.map(target)].map(destination => {
+    const info = stat(noLinks(root, destination));
+    const registeredSize = app.files.find(f => f.url === destination)?.size;
+    return { destination, registeredSize: registeredSize ?? null,
+      localState: !info ? 'absent' : info.isFile() && info.size > 0 &&
+        (registeredSize === undefined || info.size === registeredSize) ? 'present-unverified' : 'invalid' };
+  });
+  for (const anchor of anchors) files.find(f => f.destination === anchor.destination).localState = anchor.localState;
+  const missing = files.filter(f => f.localState === 'absent').map(f => f.destination);
+  const invalid = files.filter(f => f.localState === 'invalid').map(f => f.destination);
+  result.local = { complete: false, verification: 'two-installed-anchors-only-no-complete-payload-pinset',
+    registeredClosurePresent: missing.length === 0 && invalid.length === 0,
+    missingManifest: false, missing, invalid };
+  result.recovery = {
+    kind: 'manual-original-installer-chain', automaticExtraction: false,
+    historicalAcquisition: 'original-package-and-authentic-installer-acceptance-recorded',
+    records: ['sources.md', 'test/candidate-corpus/manifest.json', 'docs/re-notes/gta2-demo.md', 'test/test-gta2-demo-installer.js'],
+    package: { ...GTA2.package, destination: packagePath, sha1State: packageSHA1, sha256State: packageSHA256 },
+    installed: { root: installed, registeredFileCount: files.length, documentedPayloadCount: 73,
+      documentedInstalledCountIncludingUninstaller: 74, completePayloadPins: false,
+      installerAcceptanceVerified: false, gameplayReady: false, anchors, files },
+    steps: [
+      'Preserve every existing original and partial sync. Recheck with node tools/fetch-fixture.js gta2_demo --plan; missing and invalid list exact registered destinations. This tool is read-only for GTA2, including without --plan; it never downloads, executes, extracts or merges.',
+      'If registered paths are missing, sync only unchanged retained original installed files to the exact listed destinations, including mss32.dll and all 69 companion paths. Preserve existing files; resolve any differing bytes separately. No local metadata manifest or startup registry seed is registered.',
+      'The registered closure is 71 files, distinct from the documented 73 authentic payloads plus uninst.isu. Two passing anchors and companion presence cannot verify full installed provenance or installer acceptance. Diagnostic Unshield output, file counts and newly computed hashes are not installer acceptance.',
+      'If authentic installation must be recovered, first verify the original gta2demo.exe size, SHA-1 and SHA-256 separately. Use the retained original, not a new package identity. A missing installer does not itself mean registered gameplay inputs are missing; missing-after-20261201 is not an emulator regression.',
+      'Manual acceptance procedure: test/test-gta2-demo-installer.js runs original PackageForTheWeb -> emitted Disk1/Setup.exe /SMS -> emitted _INS5576._MP with the generated command line and real wizard clicks. Require both final GTA2 completion texts, 74 output files including uninst.isu, and installed EXE/Miles anchors. Preserve stage outputs and acceptance logs; no Unshield substitute. This planner does not run that procedure.',
+      'After separately authorized authentic installation, map the accepted C:\\Program Files\\GTA2 DEMO payload into the registered Program_Executable_Files layout only in a fresh staging directory; verify paths and anchors before any non-overwriting sync. The acceptance test does not publish to test/binaries. Preserve source/acceptance records, and do not invent the two historical unregistered payload identities.',
+      'If all registered inputs are present, no missing-fixture fetch is indicated. Follow docs/re-notes/gta2-demo.md for a separately authorized ordinary build and bounded gameplay run; current gameplay and perf-suite qualification remain unverified here. For full provenance recovery, supply the retained authentic 73-file inventory/acceptance output or rerun the documented original chain under separate runtime authorization.',
+    ],
+  };
+  result.status = stat(noLinks(root, installed)) ? 'local-partial-sync' : 'unsupported';
+  result.reason = result.local.registeredClosurePresent ?
+    'All 71 registered inputs are present and both installed anchors match; full 73-payload provenance and current installer/gameplay acceptance remain unverified. No fetch indicated.' :
+    'Original acquisition is recorded; preserve incomplete originals and sync exact missing/invalid registered paths. Full installed payload pins and current installer/gameplay acceptance remain unverified; manual original-chain recovery only.';
+  return result;
+}
+function plan(appId, inputs) {
+  const { root, apps, manifest, sources } = inputs;
+  const app = apps[appId];
+  if (!app) fail(`unknown registered appId: ${appId}`);
+  const exe = physical(safeRelative(app.exe));
+  const required = [{ url: exe }];
+  for (const item of app.files || []) required.push(typeof item === 'string' ? { url: item } : item);
+  let manifestMissing = false;
+  let verification = 'presence-and-recorded-sizes-only';
+  if (app.localFileManifest) {
+    const relative = physical(safeRelative(app.localFileManifest));
+    const filename = noLinks(root, relative);
+    if (!stat(filename)) manifestMissing = true;
+    else {
+      const local = JSON.parse(fs.readFileSync(filename, 'utf8'));
+      if (local.schemaVersion !== 1 || !Array.isArray(local.files)) fail('invalid local file manifest');
+      for (const item of local.files) {
+        const url = typeof item === 'string' ? item : item.url;
+        required.push({ ...(typeof item === 'object' ? item : {}), url: path.posix.dirname(relative) + '/' + safeRelative(url) });
+      }
+      if (app.localManifestIntegrity) {
+        // Use the ordinary hosts' opt-in contract, including the inventory pin,
+        // exact companion mappings and every payload identity. Keep path/link
+        // checks on all reads, including the registry-nominated inventory.
+        validateLocalManifestSync(app, local, {
+          resolve: url => path.posix.dirname(relative) + '/' + safeRelative(url),
+          read: url => fs.readFileSync(noLinks(root, physical(safeRelative(url)))),
+          sha256: bytes => digest(bytes, 'sha256'),
+        });
+        verification = 'registered-inventory-size-and-sha256';
+      }
+    }
+  }
+  const missing = required.filter(item => !localFile(root, item.url, item.size) && !item.optional).map(item => item.url);
+  const candidates = manifest.candidates || [];
+  const spec = RECIPES[appId];
+  const candidate = candidates.find(c => c.id === spec?.candidate) || candidates.find(c => {
+    const prefix = `${manifest.assetRoot}/${c.fixture || c.id}/`;
+    return exe.startsWith(prefix);
+  });
+  const result = {
+    appId, status: 'unsupported', local: { complete: !manifestMissing && missing.length === 0, verification, missingManifest: manifestMissing, missing },
+    provenance: { record: 'test/candidate-corpus/manifest.json', sourcesRecord: 'test/binaries/SOURCES.md', sourcePage: candidate?.sourcePage || null },
+    reason: null, recipe: null,
+  };
+  if (appId === 'captain_claw_demo') return clawPlan(inputs, candidate, result);
+  if (appId === 'gta2_demo') return gta2Plan(inputs, candidate, result);
+  if (['diablo2_demo', 'diablo2_demo_installer'].includes(appId)) return diablo2Plan(inputs, candidate, result);
+  if (['heroes3_demo', 'heroes3_demo_installer'].includes(appId)) return heroes3Plan(inputs, candidate, result);
+  if (['little_fighter_2', 'little_fighter_2_installer'].includes(appId)) return lf2Plan(inputs, candidate, result);
+  // Manual recovery planners above own their exact DLL registrations and pins.
+  // For every other app, DLL seeds are required just as in the ordinary host.
+  result.local.missing.push(...(app.dlls || []).filter(url => !localFile(root, url)));
+  result.local.complete = !manifestMissing && result.local.missing.length === 0;
+  if (result.local.complete) { result.status = 'local-complete'; return result; }
+  if (!candidate) { result.status = 'missing-provenance'; result.reason = 'No candidate package mapping for registered paths; SOURCES.md may require a manual recipe.'; return result; }
+  if (!candidate.sourcePage || !/^https:\/\//.test(candidate.sourcePage) || !sources.includes('test/candidate-corpus/manifest.json')) {
+    result.status = 'missing-provenance'; result.reason = 'Missing authentic recorded sourcePage or SOURCES.md manifest authority.'; return result;
+  }
+  const packages = candidate.packages || [];
+  const pins = packages.map(p => Object.fromEntries(['sha256', 'sha1'].filter(a => new RegExp(`^[a-f0-9]{${a === 'sha256' ? 64 : 40}}$`, 'i').test(p[a] || '')).map(a => [a, p[a].toLowerCase()])));
+  if (!packages.length || pins.some(p => !Object.keys(p).length) || packages.some(p => !/^https:\/\//.test(p.url || ''))) {
+    result.status = 'missing-provenance'; result.reason = 'Never acquired or missing recorded exact package URL/hash; sourcePage alone is not a download recipe.'; return result;
+  }
+  if (!spec || packages.length !== 1 || packages[0].type !== 'archive' || !/\.zip$/i.test(new URL(packages[0].url).pathname) ||
+      candidate.postExtract?.length || packages[0].into || packages[0].destination) {
+    result.reason = 'Recorded package exists, but no supported direct ZIP-to-registered-path recipe; installer/SFX and postExtract are never executed.'; return result;
+  }
+  const destination = `${safeRelative(manifest.assetRoot)}/${safeRelative(candidate.fixture || candidate.id)}`;
+  if (!exe.startsWith(destination + '/') || app.localFileManifest !== destination + '/.wine-assembly-browser.json') fail('recipe does not match registered paths');
+  result.recipe = { candidate: candidate.id, destination, fileRoot: spec.fileRoot, exe: exe.slice(destination.length + 1), url: packages[0].url, hashes: pins[0], size: packages[0].size || null, format: 'zip' };
+  result.provenance.recordedSHA256 = pins[0].sha256 || null;
+  result.status = 'files-not-local-known-recipe';
+  if (stat(noLinks(root, destination))) {
+    result.status = 'local-partial-sync';
+    result.reason = 'Fixture directory already exists but is incomplete; preserve laptop sync and do not download or merge. Recheck after sync or recover manually.';
+  }
+  return result;
+}
+
+// Validate the full central directory and every local header before returning
+// any bytes for publication. Only ordinary stored/deflated ZIP entries qualify.
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function unzip(bytes, limit = LIMIT) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 22 || bytes.length > limit) fail('ZIP size limit/invalid archive');
+  let end = bytes.length - 22;
+  while (end >= Math.max(0, bytes.length - 65557) && bytes.readUInt32LE(end) !== 0x06054b50) end--;
+  if (end < Math.max(0, bytes.length - 65557)) fail('ZIP end record missing (SFX/installer unsupported)');
+  if (end + 22 + bytes.readUInt16LE(end + 20) !== bytes.length) fail('ZIP trailing data');
+  const count = bytes.readUInt16LE(end + 10), start = bytes.readUInt32LE(end + 16);
+  if (bytes.readUInt16LE(end + 4) || bytes.readUInt16LE(end + 6) || bytes.readUInt16LE(end + 8) !== count || count === 65535 || count > 10000 || start + bytes.readUInt32LE(end + 12) !== end) fail('ZIP multidisk/ZIP64/directory limits unsupported');
+  const output = new Map(), names = new Set(), ranges = [];
+  let cursor = start, total = 0;
+  for (let i = 0; i < count; i++) {
+    if (cursor + 46 > end || bytes.readUInt32LE(cursor) !== 0x02014b50) fail('invalid ZIP directory');
+    const flags = bytes.readUInt16LE(cursor + 8), method = bytes.readUInt16LE(cursor + 10);
+    const crc = bytes.readUInt32LE(cursor + 16), compressed = bytes.readUInt32LE(cursor + 20), size = bytes.readUInt32LE(cursor + 24);
+    const len = bytes.readUInt16LE(cursor + 28), extra = bytes.readUInt16LE(cursor + 30), comment = bytes.readUInt16LE(cursor + 32);
+    const attrs = bytes.readUInt32LE(cursor + 38), offset = bytes.readUInt32LE(cursor + 42);
+    if (cursor + 46 + len + extra + comment > end || bytes.readUInt16LE(cursor + 34)) fail('invalid ZIP directory lengths/disk');
+    const raw = bytes.subarray(cursor + 46, cursor + 46 + len);
+    // Non-ASCII names without UTF-8 need a recorded encoding recipe, not a guess.
+    if (!(flags & 0x800) && raw.some(b => b > 127)) fail('ZIP filename encoding unsupported');
+    const name = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    const directory = name.endsWith('/');
+    const relative = safeRelative(directory ? name.slice(0, -1) : name);
+    const key = relative.toLowerCase();
+    if (names.has(key)) fail(`duplicate ZIP path: ${relative}`);
+    names.add(key);
+    const mode = (attrs >>> 16) & 0xf000;
+    if (mode && mode !== (directory ? 0x4000 : 0x8000)) fail(`ZIP symlink/special file: ${relative}`);
+    if (flags & ~(method === 8 ? 0x80e : 0x808) || ![0, 8].includes(method)) fail('ZIP encryption/flags/compression unsupported');
+    if (offset + 30 > start || bytes.readUInt32LE(offset) !== 0x04034b50) fail('invalid ZIP local header');
+    const localLen = bytes.readUInt16LE(offset + 26), localExtra = bytes.readUInt16LE(offset + 28);
+    const dataStart = offset + 30 + localLen + localExtra, dataEnd = dataStart + compressed;
+    if (dataEnd > start || bytes.readUInt16LE(offset + 6) !== flags || bytes.readUInt16LE(offset + 8) !== method || !bytes.subarray(offset + 30, offset + 30 + localLen).equals(raw)) fail('ZIP local/central mismatch');
+    if (!(flags & 8) && (bytes.readUInt32LE(offset + 14) !== crc || bytes.readUInt32LE(offset + 18) !== compressed || bytes.readUInt32LE(offset + 22) !== size)) fail('ZIP local sizes/CRC mismatch');
+    ranges.push([offset, dataEnd]);
+    total += size;
+    if (total > limit || size > limit || (directory && size)) fail('ZIP expansion limit');
+    const packed = bytes.subarray(dataStart, dataEnd);
+    const data = method === 0 ? packed : zlib.inflateRawSync(packed, { maxOutputLength: Math.max(1, size) });
+    if (data.length !== size || crc32(data) !== crc) fail('ZIP size/CRC mismatch');
+    if (!directory) output.set(relative, data);
+    cursor += 46 + len + extra + comment;
+  }
+  if (cursor !== end || !output.size) fail('ZIP directory size/empty archive');
+  ranges.sort((a, b) => a[0] - b[0]);
+  if (ranges[0]?.[0] !== 0 || ranges.some((r, i) => i && r[0] < ranges[i - 1][1])) fail('ZIP overlapping entries or SFX prefix');
+  const fileNames = new Set([...output.keys()].map(name => name.toLowerCase()));
+  for (const name of fileNames) {
+    const parts = name.split('/');
+    while (parts.length > 1) { parts.pop(); if (fileNames.has(parts.join('/'))) fail('ZIP file/directory collision'); }
+  }
+  return output;
+}
+
+function download(url, { limit = LIMIT, timeoutMs = 30000 } = {}) {
+  // One fixed deadline includes redirects/body; byte limits bound memory/disk.
+  return new Promise((resolve, reject) => {
+    let active;
+    const timer = setTimeout(() => { active?.destroy(); reject(new Error('download deadline exceeded')); }, timeoutMs);
+    const finish = (error, bytes) => { clearTimeout(timer); error ? reject(error) : resolve(bytes); };
+    function get(address, left) {
+      const target = new URL(address);
+      if (!['https:', 'http:'].includes(target.protocol) || target.username || target.password) return finish(new Error('unsupported download URL'));
+      active = (target.protocol === 'https:' ? https : http).get(target, response => {
+        if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+          // The body is unused. Draining a peer that never sends EOF leaves
+          // its socket alive after the download settles and clears its timer.
+          response.destroy();
+          if (!left || !response.headers.location) return finish(new Error('download redirect limit/location'));
+          // Redirect parsing runs in an HTTP callback, outside the Promise
+          // executor. Reject normally so the fetcher's finally releases its
+          // stage and lock even when a server sends a malformed Location.
+          let next;
+          try { next = new URL(response.headers.location, target); }
+          catch (error) { return finish(error); }
+          if (target.protocol === 'https:' && next.protocol !== 'https:') return finish(new Error('HTTPS downgrade refused'));
+          return get(next.href, left - 1);
+        }
+        if (response.statusCode !== 200) { response.destroy(); return finish(new Error(`HTTP ${response.statusCode}`)); }
+        let length = 0;
+        const chunks = [];
+        response.on('data', chunk => {
+          length += chunk.length;
+          if (length > limit) { response.destroy(); return finish(new Error('download byte limit exceeded')); }
+          chunks.push(chunk);
+        });
+        response.on('end', () => finish(null, Buffer.concat(chunks)));
+        response.on('error', error => finish(error));
+      });
+      active.on('error', error => finish(error));
+    }
+    get(url, 5);
+  });
+}
+
+async function fetchFixture(appId, inputs, options = {}) {
+  const first = plan(appId, inputs);
+  if (options.planOnly || first.status !== 'files-not-local-known-recipe') return first;
+  const { root } = inputs, recipe = first.recipe;
+  const destination = noLinks(root, recipe.destination);
+  const parent = path.dirname(destination);
+  // Parent must already exist; do not touch media ancestors during planning.
+  if (!stat(parent)?.isDirectory()) fail(`missing fixture parent: ${parent}`);
+  const lock = path.join(parent, `.${recipe.candidate}.fetch-lock`);
+  try { fs.mkdirSync(lock); } catch (error) { if (error.code === 'EEXIST') return { ...first, status: 'fetch-in-progress', reason: `Existing lock ${lock}; no download. Inspect stale locks manually.` }; throw error; }
+  let stage;
+  try {
+    const current = plan(appId, inputs);
+    if (current.status !== 'files-not-local-known-recipe') return current;
+    stage = fs.mkdtempSync(path.join(parent, `.${recipe.candidate}.fetch-`));
+    const archive = await (options.transport || download)(recipe.url);
+    if (!Buffer.isBuffer(archive) || archive.length > LIMIT) fail('download byte limit exceeded');
+    if (recipe.size !== null && recipe.size !== archive.length) fail('recorded archive size mismatch');
+    for (const [algorithm, expected] of Object.entries(recipe.hashes)) {
+      if (digest(archive, algorithm) !== expected) fail(`recorded archive ${algorithm} mismatch; nothing extracted`);
+    }
+    const sha256 = digest(archive, 'sha256');
+    const entries = unzip(archive);
+    if (!entries.has(recipe.exe)) fail(`ZIP missing registered executable: ${recipe.exe}`);
+    const files = [];
+    for (const [relative, data] of entries) {
+      if (relative.startsWith('.') || !relative.startsWith(recipe.fileRoot + '/')) fail(`ZIP outside recorded fileRoot: ${relative}`);
+      const filename = inside(stage, relative);
+      fs.mkdirSync(path.dirname(filename), { recursive: true });
+      fs.writeFileSync(filename, data, { flag: 'wx', mode: 0o600 });
+      if (relative !== recipe.exe) files.push({ url: relative, vfsPath: 'c:\\' + relative.slice(recipe.fileRoot.length + 1).replaceAll('/', '\\'), size: data.length });
+    }
+    fs.writeFileSync(path.join(stage, '.wine-assembly-browser.json'), JSON.stringify({ schemaVersion: 1, files }, null, 2) + '\n', { flag: 'wx' });
+    // Recheck after network/validation. Never merge with a laptop sync directory.
+    if (stat(noLinks(root, recipe.destination))) return { ...plan(appId, inputs), reason: 'Fixture appeared during download; discarded owned stage, preserved sync.' };
+    // mkdir is no-replace. Publish with exclusive hard links; never rename over
+    // a foreign file. If a sync starts mid-publication, conflicts fail closed.
+    fs.mkdirSync(destination);
+    for (const relative of [...entries.keys(), '.wine-assembly-browser.json']) {
+      const target = noLinks(root, recipe.destination + '/' + relative);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      noLinks(root, recipe.destination + '/' + relative);
+      fs.linkSync(inside(stage, relative), target);
+    }
+    const final = plan(appId, inputs);
+    return { ...final, status: final.local.complete ? 'fetched' : final.status, archive: { url: recipe.url, bytes: archive.length, sha256, verifiedRecordedHashes: recipe.hashes }, publishedFiles: entries.size };
+  } finally {
+    if (stage) fs.rmSync(stage, { recursive: true, force: true });
+    fs.rmdirSync(lock);
+  }
+}
+
+async function main(argv) {
+  if (argv.length === 1 && ['--help', '-h'].includes(argv[0])) {
+    console.log('usage: node tools/fetch-fixture.js <appId> [--plan|--status]\nDefault: fetch supported recorded ZIP when absent. Existing partial fixture directories are preserved for sync.\nSupported direct ZIP recipes: cave_story, elasto_mania. captain_claw_demo: manual original installed-payload sync only; package SHA-1 and installed SHA-256 pins are reported separately, never downloaded or extracted. little_fighter_2 / little_fighter_2_installer: manual original installation only; installer pins are separate from the incomplete installed payload pinset, gameplay remains unverified. heroes3_demo / heroes3_demo_installer: manual original InstallShield recovery; only the outer wrapper has a recorded SHA-1, full game/setup payload SHA-256 pins are unavailable, readiness stays unverified. diablo2_demo / diablo2_demo_installer: manual original installation only; source package SHA-1 and all 25 historical installed size/SHA-256 identities are checked separately, gameplay remains unverified. gta2_demo: read-only manual original installer-chain recovery; original package and two installed anchors checked separately from the 71 registered inputs; full 73-payload provenance, installer acceptance and gameplay remain unverified. See docs/re-notes/gta2-original-fixture-recovery-recipe-20261203.md. Other recorded packages report precise unsupported/missing provenance.');
+    return;
+  }
+  if (!argv[0] || argv[0].startsWith('-') || argv.length > 2 || (argv[1] && !['--plan', '--status'].includes(argv[1]))) fail('usage: node tools/fetch-fixture.js <appId> [--plan|--status]');
+  const result = await fetchFixture(argv[0], loadInputs(), { planOnly: argv.length === 2 });
+  console.log(JSON.stringify(result, null, 2));
+  if (!['local-complete', 'fetched', 'files-not-local-known-recipe'].includes(result.status)) process.exitCode = 2;
+}
+module.exports = { plan, loadInputs, fetchFixture, unzip, crc32, digest, download, RECIPES };
+if (require.main === module) main(process.argv.slice(2)).catch(error => { console.error(JSON.stringify({ status: 'error', reason: error.message })); process.exitCode = 1; });

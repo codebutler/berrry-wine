@@ -262,10 +262,11 @@
   (func $handle_GetPath (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $count i32) (local $points i32) (local $types i32)
     (local $temporary i32) (local $result i32) (local $i i32) (local $bytes i32)
-    (local.set $points (if (result i32) (local.get $arg1)
-      (then (call $g2w (local.get $arg1))) (else (i32.const 0))))
-    (local.set $types (if (result i32) (local.get $arg2)
-      (then (call $g2w (local.get $arg2))) (else (i32.const 0))))
+    ;; Query/error/empty paths only need pointer presence. Translate actual
+    ;; output below after validating the count; HEAP_SHARED has no linear
+    ;; address and must reach the existing temporary-buffer/gs8 fallback.
+    (local.set $points (i32.ne (local.get $arg1) (i32.const 0)))
+    (local.set $types (i32.ne (local.get $arg2) (i32.const 0)))
     (block $done
       ;; Query the retained count without touching either output. Capacity is
       ;; an upper bound, so only the actual points may be scattered back.
@@ -415,9 +416,57 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 40))))
 
   ;; 158: BitBlt
+  ;; BitBlt / StretchBlt destination descriptor. For a ROP that reads no
+  ;; destination pixel, a deferred DirectDraw DC is held rather than read
+  ;; back (09abg "Opaque GDI blits onto a deferred DC"); the handler then
+  ;; brackets its raster call with $gdi_blt_opaque_begin / _end.
+  (func $gdi_blt_dst_descriptor (param $hdc i32) (param $desc i32) (param $rop3 i32) (result i32)
+    (local $ok i32)
+    (global.set $d3g_gdi_held_t (i32.const 0))
+    (global.set $gdi_dx_opaque (i32.or
+      (i32.or (i32.eqz (local.get $rop3)) (i32.eq (local.get $rop3) (i32.const 0xFF)))
+      (i32.or (i32.eq (local.get $rop3) (i32.const 0x33)) (i32.eq (local.get $rop3) (i32.const 0xCC)))))
+    (local.set $ok (call $gdi_surface_descriptor (local.get $hdc) (local.get $desc)))
+    (global.set $gdi_dx_opaque (i32.const 0))
+    (if (i32.eqz (local.get $ok)) (then (call $d3dim_gps_gdi_land_held)))
+    (local.get $ok))
+
+  ;; Before the raster call: a held target stays held only when the blit
+  ;; writes every pixel of its destination rect: positive extents, a source
+  ;; rect inside the source (for SRCCOPY / NOTSRCCOPY), no clip region and
+  ;; no LockWindowUpdate that could swallow the output.
+  (func $gdi_blt_opaque_begin (param $hdc i32) (param $dw i32) (param $dh i32) (param $src i32)
+      (param $sx i32) (param $sy i32) (param $sw i32) (param $sh i32) (param $rop3 i32)
+    (local $ok i32) (local $locked i32)
+    (if (i32.eqz (global.get $d3g_gdi_held_t)) (then (return)))
+    (block $no
+      (br_if $no (i32.or (i32.le_s (local.get $dw) (i32.const 0)) (i32.le_s (local.get $dh) (i32.const 0))))
+      (if (i32.or (i32.eq (local.get $rop3) (i32.const 0x33)) (i32.eq (local.get $rop3) (i32.const 0xCC))) (then
+        (br_if $no (i32.eqz (local.get $src)))
+        (br_if $no (i32.or (i32.le_s (local.get $sw) (i32.const 0)) (i32.le_s (local.get $sh) (i32.const 0))))
+        (br_if $no (i32.or (i32.lt_s (local.get $sx) (i32.const 0)) (i32.lt_s (local.get $sy) (i32.const 0))))
+        (br_if $no (i64.gt_s (i64.add (i64.extend_i32_s (local.get $sx)) (i64.extend_i32_s (local.get $sw)))
+                             (i64.extend_i32_s (i32.load offset=4 (local.get $src)))))
+        (br_if $no (i64.gt_s (i64.add (i64.extend_i32_s (local.get $sy)) (i64.extend_i32_s (local.get $sh)))
+                             (i64.extend_i32_s (i32.load offset=8 (local.get $src)))))))
+      (br_if $no (i32.eqz (call $gdi_dc_clip_none (local.get $hdc))))
+      (local.set $locked (i32.atomic.load (global.get $WINDOW_UPDATE_LOCK)))
+      (br_if $no (i32.eqz (i32.or (i32.eqz (local.get $locked)) (i32.eq (local.get $locked) (i32.const -1)))))
+      (local.set $ok (i32.const 1)))
+    (if (i32.eqz (local.get $ok)) (then (call $d3dim_gps_gdi_land_held))))
+
+  ;; After it: report the written rect, or land the target if the blit failed.
+  (func $gdi_blt_opaque_end (param $ok i32) (param $dx i32) (param $dy i32) (param $dw i32) (param $dh i32)
+    (if (i32.eqz (global.get $d3g_gdi_held_t)) (then (return)))
+    (if (local.get $ok)
+      (then (call $d3dim_gps_gdi_rect_written (local.get $dx) (local.get $dy)
+        (i32.add (local.get $dx) (local.get $dw)) (i32.add (local.get $dy) (local.get $dh))))
+      (else (call $d3dim_gps_gdi_land_held))))
+
   (func $handle_BitBlt (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $dst i32) (local $src i32) (local $src_hdc i32)
     (local $dw i32) (local $dh i32)
+    (local $sw i32) (local $sh i32)
     (local $sx i32) (local $sy i32) (local $rop i32) (local $rop3 i32)
     (local $dx i32) (local $dy i32) (local $dw i32) (local $dh i32)
     (local $pattern i32) (local $ok i32)
@@ -428,7 +477,7 @@
     (local.set $sy (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 32))))
     (local.set $rop (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 36))))
     (local.set $rop3 (i32.and (i32.shr_u (local.get $rop) (i32.const 16)) (i32.const 0xFF)))
-    (if (call $gdi_surface_descriptor (local.get $arg0) (local.get $dst))
+    (if (call $gdi_blt_dst_descriptor (local.get $arg0) (local.get $dst) (local.get $rop3))
       (then
         (local.set $dx (call $gdi_line_map_x (local.get $dst) (local.get $arg1)))
         (local.set $dy (call $gdi_line_map_y (local.get $dst) (local.get $arg2)))
@@ -446,6 +495,14 @@
               (then (local.set $src (i32.const 0))))
             (if (local.get $src)
               (then
+                ;; cx/cy describe both rectangles in their own logical units.
+                ;; Preserve the source extents before replacing its origins.
+                (local.set $sw (i32.sub
+                  (call $gdi_line_map_x (local.get $src) (i32.add (local.get $sx) (local.get $arg3)))
+                  (call $gdi_line_map_x (local.get $src) (local.get $sx))))
+                (local.set $sh (i32.sub
+                  (call $gdi_line_map_y (local.get $src) (i32.add (local.get $sy) (local.get $arg4)))
+                  (call $gdi_line_map_y (local.get $src) (local.get $sy))))
                 (local.set $sx (call $gdi_line_map_x (local.get $src) (local.get $sx)))
                 (local.set $sy (call $gdi_line_map_y (local.get $src) (local.get $sy))))))
           (else (local.set $src (i32.const 0))))
@@ -456,10 +513,22 @@
               (i32.eqz (local.get $src)))
           (then (local.set $ok (i32.const 0)))
           (else
-            (local.set $ok (call $gdi_raster_bitblt
-              (local.get $arg0) (local.get $src_hdc) (local.get $dst) (local.get $dx) (local.get $dy)
-              (local.get $dw) (local.get $dh) (local.get $src)
-              (local.get $sx) (local.get $sy) (local.get $pattern) (local.get $rop)))))
+            (call $gdi_blt_opaque_begin (local.get $arg0) (local.get $dw) (local.get $dh) (local.get $src)
+              (local.get $sx) (local.get $sy) (local.get $sw) (local.get $sh) (local.get $rop3))
+            (if (i32.and (i32.ne (local.get $src) (i32.const 0))
+                  (i32.and (call $gdi_rop3_uses_source (local.get $rop3))
+                    (i32.or (i32.ne (local.get $sw) (local.get $dw))
+                      (i32.ne (local.get $sh) (local.get $dh)))))
+              (then (local.set $ok (call $gdi_raster_stretch_blt
+                (local.get $arg0) (local.get $src_hdc) (local.get $dst) (local.get $dx) (local.get $dy)
+                (local.get $dw) (local.get $dh) (local.get $src)
+                (local.get $sx) (local.get $sy) (local.get $sw) (local.get $sh)
+                (local.get $pattern) (local.get $rop))))
+              (else (local.set $ok (call $gdi_raster_bitblt
+                (local.get $arg0) (local.get $src_hdc) (local.get $dst) (local.get $dx) (local.get $dy)
+                (local.get $dw) (local.get $dh) (local.get $src)
+                (local.get $sx) (local.get $sy) (local.get $pattern) (local.get $rop)))))))
+        (call $gdi_blt_opaque_end (local.get $ok) (local.get $dx) (local.get $dy) (local.get $dw) (local.get $dh))
         (if (local.get $ok)
           (then
             (if (global.get $win16_in_call32)
@@ -828,8 +897,11 @@
     (local.set $i (i32.const 0))
     (block $output_valid (loop $validate_output
       (br_if $output_valid (i32.ge_u (local.get $i) (local.get $required)))
-      (if (i32.eqz (call $guest_addr_mapped
-            (i32.add (local.get $buffer) (local.get $i))))
+      ;; Shared bytes have no linear mapping. The gathered span reads them
+      ;; through the heap authority before any output is written back.
+      (if (i32.eqz (i32.or
+            (call $shared_heap_address (i32.add (local.get $buffer) (local.get $i)))
+            (call $guest_addr_mapped (i32.add (local.get $buffer) (local.get $i)))))
         (then (return (i32.const 0))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $validate_output)))
@@ -1648,7 +1720,7 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))))
 
   (func $handle_GetBitmapBits (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $len i32) (local $buffer i32)
+    (local $len i32) (local $buffer i32) (local $copy_g i32) (local $i i32)
     ;; Reuse canonical BITMAP metadata to clamp the guest span to stored bytes.
     (if (i32.gt_s (local.get $arg1) (i32.const 0))
       (then
@@ -1659,15 +1731,41 @@
               (i32.load offset=8 (global.get $GDI_BITMAP_PLAN))))
             (if (i32.gt_u (local.get $len) (local.get $arg1))
               (then (local.set $len (local.get $arg1))))))))
-    (local.set $buffer (call $guest_span_in (local.get $arg2) (local.get $len)))
+    (if (i32.and (i32.ne (local.get $arg2) (i32.const 0))
+          (i32.ne (local.get $len) (i32.const 0)))
+      (then
+        (local.set $buffer (call $g2w_affine_span (local.get $arg2) (local.get $len)))
+        (if (i32.eq (local.get $buffer) (global.get $NULL_SENTINEL))
+          (then
+            ;; Invocation-owned storage cannot exhaust or disturb a live span lease.
+            (local.set $buffer (i32.const 0))
+            (local.set $copy_g (call $heap_alloc (local.get $len)))
+            (if (local.get $copy_g)
+              (then
+                (local.set $buffer (call $g2w (local.get $copy_g)))
+                (loop $gather
+                  (i32.store8 (i32.add (local.get $buffer) (local.get $i))
+                    (call $gl8 (i32.add (local.get $arg2) (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $gather (i32.lt_u (local.get $i) (local.get $len))))))))))
     (i32.store offset=0 (global.get $reg_base) (call $gdi_bitmap_bits
       (local.get $arg0) (local.get $arg1) (local.get $buffer) (i32.const 0)))
-    (if (local.get $buffer)
-      (then (call $guest_span_writeback (local.get $arg2) (local.get $buffer) (local.get $len))))
+    (if (local.get $copy_g)
+      (then
+        (local.set $i (i32.const 0))
+        (loop $scatter
+          (call $gs8 (i32.add (local.get $arg2) (local.get $i))
+            (i32.load8_u (i32.add (local.get $buffer) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $scatter (i32.lt_u (local.get $i) (local.get $len))))
+        (call $heap_free (local.get $copy_g)))
+      (else
+        (if (local.get $buffer)
+          (then (call $page_watch_write (local.get $buffer) (local.get $len))))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
   (func $handle_SetBitmapBits (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $len i32) (local $buffer i32)
+    (local $len i32) (local $buffer i32) (local $copy_g i32) (local $i i32)
     ;; Reuse canonical BITMAP metadata to clamp the guest span to stored bytes.
     (if (i32.gt_s (local.get $arg1) (i32.const 0))
       (then
@@ -1678,10 +1776,26 @@
               (i32.load offset=8 (global.get $GDI_BITMAP_PLAN))))
             (if (i32.gt_u (local.get $len) (local.get $arg1))
               (then (local.set $len (local.get $arg1))))))))
-    (local.set $buffer (call $guest_span_in (local.get $arg2) (local.get $len)))
+    (if (i32.and (i32.ne (local.get $arg2) (i32.const 0))
+          (i32.ne (local.get $len) (i32.const 0)))
+      (then
+        (local.set $buffer (call $g2w_affine_span (local.get $arg2) (local.get $len)))
+        (if (i32.eq (local.get $buffer) (global.get $NULL_SENTINEL))
+          (then
+            ;; The public byte limit is independent of the 16KB shared arena.
+            (local.set $buffer (i32.const 0))
+            (local.set $copy_g (call $heap_alloc (local.get $len)))
+            (if (local.get $copy_g)
+              (then
+                (local.set $buffer (call $g2w (local.get $copy_g)))
+                (loop $gather
+                  (i32.store8 (i32.add (local.get $buffer) (local.get $i))
+                    (call $gl8 (i32.add (local.get $arg2) (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $gather (i32.lt_u (local.get $i) (local.get $len))))))))))
     (i32.store offset=0 (global.get $reg_base) (call $gdi_bitmap_bits
       (local.get $arg0) (local.get $arg1) (local.get $buffer) (i32.const 1)))
-    (call $guest_span_release (local.get $buffer) (local.get $len))
+    (if (local.get $copy_g) (then (call $heap_free (local.get $copy_g))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
   (func $handle_GetBitmapDimensionEx (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
@@ -1741,17 +1855,31 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
   (func $handle_GetRegionData (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (i32.store offset=0 (global.get $reg_base) (call $gdi_rgn_get_data
-      (local.get $arg0) (local.get $arg1)
-      (if (result i32) (local.get $arg2)
-        (then (call $g2w (local.get $arg2))) (else (i32.const 0)))))
+    (local $required i32) (local $data i32) (local $result i32)
+    (local.set $required (call $gdi_rgn_get_data
+      (local.get $arg0) (i32.const 0) (i32.const 0)))
+    (local.set $result (local.get $required))
+    ;; Query before gathering: never touch an output for an invalid region,
+    ;; a size query, or a buffer too small for the serialized region.
+    (if (i32.and (i32.ne (local.get $arg2) (i32.const 0))
+                 (i32.ne (local.get $arg1) (i32.const 0)))
+      (then
+        (local.set $result (i32.const 0))
+        (if (i32.and (i32.ne (local.get $required) (i32.const 0))
+                     (i32.ge_u (local.get $arg1) (local.get $required)))
+          (then
+            (local.set $data (call $guest_span_in (local.get $arg2) (local.get $required)))
+            (local.set $result (call $gdi_rgn_get_data
+              (local.get $arg0) (local.get $arg1) (local.get $data)))
+            (call $guest_span_writeback (local.get $arg2) (local.get $data) (local.get $required))))))
+    (i32.store offset=0 (global.get $reg_base) (local.get $result))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
   (func $handle_MaskBlt (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $dst i32) (local $src i32) (local $mask i32) (local $src_hdc i32)
     (local $sx i32) (local $sy i32) (local $mask_bitmap i32)
     (local $mx i32) (local $my i32) (local $rop4 i32)
-    (local $dx i32) (local $dy i32) (local $ok i32) (local $locked i32)
+    (local $dx i32) (local $dy i32) (local $ok i32) (local $locked i32) (local $esp i32)
     (local.set $dst (global.get $GDI_BLIT_DST_DESC))
     (local.set $src (global.get $GDI_BLIT_SRC_DESC))
     (local.set $mask (global.get $GDI_BRUSH_DESC))
@@ -1762,6 +1890,20 @@
     (local.set $mx (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 40))))
     (local.set $my (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 44))))
     (local.set $rop4 (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 48))))
+    ;; With no mask, Microsoft specifies exactly BitBlt with the foreground
+    ;; ROP3 (bits 16..23). Borrow its matching first eight arguments and ROP
+    ;; stack slot, then restore that slot and account for our extra arguments.
+    (if (i32.eqz (local.get $mask_bitmap))
+      (then
+        (local.set $esp (i32.load offset=16 (global.get $reg_base)))
+        (call $gs32 (i32.add (local.get $esp) (i32.const 36))
+          (i32.and (local.get $rop4) (i32.const 0x00FF0000)))
+        (call $handle_BitBlt (local.get $arg0) (local.get $arg1) (local.get $arg2)
+          (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
+        (call $gs32 (i32.add (local.get $esp) (i32.const 36)) (i32.const 0))
+        (i32.store offset=16 (global.get $reg_base)
+          (i32.add (local.get $esp) (i32.const 52)))
+        (return)))
     (if (i32.and
           (i32.and (call $gdi_surface_descriptor (local.get $arg0) (local.get $dst))
             (call $gdi_surface_descriptor (local.get $src_hdc) (local.get $src)))
@@ -1800,10 +1942,52 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 52))))
 
   (func $handle_AnimatePalette (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (i32.store offset=0 (global.get $reg_base) (call $gdi_palette_animate
-      (local.get $arg0) (local.get $arg1) (local.get $arg2)
-      (if (result i32) (local.get $arg3)
-        (then (call $g2w (local.get $arg3))) (else (i32.const 0)))))
+    (local $src i32) (local $record i32) (local $total i32) (local $entries i32)
+    (local $i i32) (local $offset i32) (local $copy_g i32) (local $copy i32) (local $ok i32)
+    (if (local.get $arg3) (then (local.set $src (call $g2w (local.get $arg3)))))
+    (block $done
+      ;; The helper rejects these ranges before consuming any entries. Only
+      ;; a validated palette range (at most 256 DWORDs) may need a copy.
+      (local.set $record (call $gdi_palette_record (local.get $arg0)))
+      (if (i32.and (i32.ne (local.get $record) (i32.const 0))
+            (i32.and (i32.ne (local.get $arg3) (i32.const 0))
+              (i32.ne (local.get $arg2) (i32.const 0))))
+        (then
+          (local.set $total (i32.load offset=8 (local.get $record)))
+          (if (i32.and (i32.le_u (local.get $arg1) (local.get $total))
+                (i32.le_u (local.get $arg2) (i32.sub (local.get $total) (local.get $arg1))))
+            (then
+              (if (i32.eq (call $g2w_affine_span (local.get $arg3)
+                    (i32.shl (local.get $arg2) (i32.const 2))) (global.get $NULL_SENTINEL))
+                (then
+                  (local.set $entries (i32.load offset=24 (local.get $record)))
+                  (block $gathered (loop $gather
+                    (br_if $gathered (i32.ge_u (local.get $i) (local.get $arg2)))
+                    (local.set $offset (i32.shl (local.get $i) (i32.const 2)))
+                    ;; Match the helper's read set: nonreserved old entries
+                    ;; do not consume their corresponding input DWORD.
+                    (if (i32.ne (i32.and (i32.load8_u offset=3
+                          (i32.add (local.get $entries)
+                            (i32.shl (i32.add (local.get $arg1) (local.get $i)) (i32.const 2))))
+                          (i32.const 1)) (i32.const 0))
+                      (then
+                        (if (i32.eqz (local.get $copy_g))
+                          (then
+                            (local.set $copy_g (call $heap_alloc
+                              (i32.shl (local.get $arg2) (i32.const 2))))
+                            (br_if $done (i32.eqz (local.get $copy_g)))
+                            (local.set $copy (call $g2w_affine_span (local.get $copy_g)
+                              (i32.shl (local.get $arg2) (i32.const 2))))
+                            (br_if $done (i32.eq (local.get $copy) (global.get $NULL_SENTINEL)))))
+                        (i32.store (i32.add (local.get $copy) (local.get $offset))
+                          (call $gl32 (i32.add (local.get $arg3) (local.get $offset))))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $gather)))
+                  (if (local.get $copy_g) (then (local.set $src (local.get $copy))))))))))
+      (local.set $ok (call $gdi_palette_animate
+        (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $src))))
+    (if (local.get $copy_g) (then (call $heap_free (local.get $copy_g))))
+    (i32.store offset=0 (global.get $reg_base) (local.get $ok))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))))
 
   (func $handle_GetGraphicsMode (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
@@ -1881,14 +2065,14 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
   (func $handle_DescribePixelFormat (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (if (i32.or
-          (i32.eqz (call $gdi_dc_state_entry (local.get $arg0) (i32.const 0)))
-          (i32.ne (local.get $arg1) (i32.const 1)))
+    (local $span i32) (local $copy i32) (if (i32.or (i32.eqz (call $gdi_dc_state_entry (local.get $arg0) (i32.const 0))) (i32.ne (local.get $arg1) (i32.const 1)))
       (then (i32.store offset=0 (global.get $reg_base) (i32.const 0)))
       (else
-        (if (local.get $arg3)
-          (then (drop (call $gdi_pixel_format_write
-            (call $g2w (local.get $arg3)) (local.get $arg2)))))
+        (local.set $copy (select (i32.const 40) (local.get $arg2) (i32.gt_u (local.get $arg2) (i32.const 40))))
+        (if (i32.and (i32.ne (local.get $arg3) (i32.const 0)) (i32.ne (local.get $copy) (i32.const 0))) (then
+          (local.set $span (call $guest_span_in (local.get $arg3) (local.get $copy)))
+          (drop (call $gdi_pixel_format_write (local.get $span) (local.get $copy)))
+          (call $guest_span_writeback (local.get $arg3) (local.get $span) (local.get $copy))))
         (i32.store offset=0 (global.get $reg_base) (i32.const 1))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))))
 
@@ -1938,21 +2122,49 @@
     (i32.store offset=0 (global.get $reg_base) (local.get $ok))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))))
 
+  ;; ExtentEx has three independently allocated outputs. Shared guest heaps
+  ;; have no linear address; gather each output and scatter in LIFO order.
+  ;; Keep the font/spacing helper's linear-pointer contract unchanged.
+  (func $gdi_text_extent_ex_guest (param $hdc i32) (param $text i32)
+        (param $count i32) (param $max_extent i32) (param $fit_g i32)
+        (param $dx_g i32) (param $size_g i32) (param $wide i32) (result i32)
+    (local $size i32) (local $fit i32) (local $dx i32)
+    (local $dx_bytes i32) (local $result i32)
+    ;; Match the measurement helper's validation before multiplying count or
+    ;; gathering outputs. Invalid counts must not consume the span arena.
+    (if (i32.or (i32.eqz (local.get $size_g))
+          (i32.gt_u (local.get $count) (i32.const 65536)))
+      (then (return (i32.const 0))))
+    (local.set $dx_bytes (i32.shl (local.get $count) (i32.const 2)))
+    (local.set $size (call $guest_span_in (local.get $size_g) (i32.const 8)))
+    (local.set $fit (call $guest_span_in (local.get $fit_g) (i32.const 4)))
+    (local.set $dx (call $guest_span_in (local.get $dx_g) (local.get $dx_bytes)))
+    (local.set $result (call $gdi_text_extent_ex
+      (local.get $hdc) (local.get $text) (local.get $count) (local.get $max_extent)
+      (local.get $fit) (local.get $dx) (local.get $size) (local.get $wide)))
+    (if (local.get $result)
+      (then
+        (if (local.get $dx) (then
+          (call $guest_span_writeback (local.get $dx_g) (local.get $dx) (local.get $dx_bytes))))
+        (if (local.get $fit) (then
+          (call $guest_span_writeback (local.get $fit_g) (local.get $fit) (i32.const 4))))
+        (call $guest_span_writeback (local.get $size_g) (local.get $size) (i32.const 8)))
+      (else
+        (call $guest_span_release (local.get $dx) (local.get $dx_bytes))
+        (call $guest_span_release (local.get $fit) (i32.const 4))
+        (call $guest_span_release (local.get $size) (i32.const 8))))
+    (local.get $result))
+
   (func $handle_GetTextExtentExPointA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $dx_g i32) (local $size_g i32)
     (local.set $dx_g (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
     (local.set $size_g (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28))))
-    (i32.store offset=0 (global.get $reg_base) (call $gdi_text_extent_ex
+    (i32.store offset=0 (global.get $reg_base) (call $gdi_text_extent_ex_guest
       (local.get $arg0)
       (if (result i32) (local.get $arg1)
         (then (call $g2w (local.get $arg1))) (else (i32.const 0)))
       (local.get $arg2) (local.get $arg3)
-      (if (result i32) (local.get $arg4)
-        (then (call $g2w (local.get $arg4))) (else (i32.const 0)))
-      (if (result i32) (local.get $dx_g)
-        (then (call $g2w (local.get $dx_g))) (else (i32.const 0)))
-      (if (result i32) (local.get $size_g)
-        (then (call $g2w (local.get $size_g))) (else (i32.const 0)))
+      (local.get $arg4) (local.get $dx_g) (local.get $size_g)
       (i32.const 0)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 32))))
 
@@ -1960,17 +2172,12 @@
     (local $dx_g i32) (local $size_g i32)
     (local.set $dx_g (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
     (local.set $size_g (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28))))
-    (i32.store offset=0 (global.get $reg_base) (call $gdi_text_extent_ex
+    (i32.store offset=0 (global.get $reg_base) (call $gdi_text_extent_ex_guest
       (local.get $arg0)
       (if (result i32) (local.get $arg1)
         (then (call $g2w (local.get $arg1))) (else (i32.const 0)))
       (local.get $arg2) (local.get $arg3)
-      (if (result i32) (local.get $arg4)
-        (then (call $g2w (local.get $arg4))) (else (i32.const 0)))
-      (if (result i32) (local.get $dx_g)
-        (then (call $g2w (local.get $dx_g))) (else (i32.const 0)))
-      (if (result i32) (local.get $size_g)
-        (then (call $g2w (local.get $size_g))) (else (i32.const 0)))
+      (local.get $arg4) (local.get $dx_g) (local.get $size_g)
       (i32.const 1)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 32))))
 
@@ -2121,7 +2328,7 @@
     (local $dc i32) (local $handle i32) (local $face i32) (local $object i32)
     (local $data i32) (local $size i32) (local $tag i32)
     (local $off i32) (local $len i32) (local $avail i32) (local $n i32) (local $record i32)
-    (local $dst i32) (local $src i32) (local $left i32) (local $chunk i32)
+    (local $dst i32) (local $src i32) (local $left i32) (local $chunk i32) (local $out i32)
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
     (i32.store offset=0 (global.get $reg_base) (i32.const -1))
     (local.set $dc (call $gdi_dc_state_entry (local.get $arg0) (i32.const 0)))
@@ -2183,7 +2390,8 @@
     (if (local.get $n)
       (then
         ;; sfnt table offsets address physical font storage. Only the output
-        ;; is guest memory: translate each destination page separately.
+        ;; is guest memory: adapt each destination page, including authority
+        ;; memory from HEAP_SHARED, and release its span after writeback.
         (local.set $dst (local.get $arg3))
         (local.set $src (i32.add (local.get $data)
           (i32.add (local.get $off) (local.get $arg2))))
@@ -2193,8 +2401,10 @@
             (i32.and (local.get $dst) (i32.const 4095))))
           (if (i32.gt_u (local.get $chunk) (local.get $left))
             (then (local.set $chunk (local.get $left))))
-          (memory.copy (call $g2w (local.get $dst))
+          (local.set $out (call $guest_span_in (local.get $dst) (local.get $chunk)))
+          (memory.copy (local.get $out)
             (local.get $src) (local.get $chunk))
+          (call $guest_span_writeback (local.get $dst) (local.get $out) (local.get $chunk))
           (local.set $dst (i32.add (local.get $dst) (local.get $chunk)))
           (local.set $src (i32.add (local.get $src) (local.get $chunk)))
           (local.set $left (i32.sub (local.get $left) (local.get $chunk)))
@@ -3648,6 +3858,20 @@
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28))) ;; 6 args + ret
   )
 
+  ;; Public MSIMG32 ABI: eleven DWORD arguments, plus the return address.
+  ;; Keep the nine-argument native-control adapter separate.
+  (func $handle_TransparentBlt (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (i32.store offset=0 (global.get $reg_base)
+      (call $gdi_hdc_transparent_stretch_blt
+        (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4)
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28)))
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 32)))
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 36)))
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 40)))
+        (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 44)))))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 48))))
+
   ;; 450: StretchBlt(hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, dwRop)
   (func $handle_StretchBlt (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $dst i32) (local $src i32) (local $src_hdc i32)
@@ -3664,7 +3888,7 @@
     (local.set $sh (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 40))))
     (local.set $rop (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 44))))
     (local.set $rop3 (i32.and (i32.shr_u (local.get $rop) (i32.const 16)) (i32.const 0xFF)))
-    (if (call $gdi_surface_descriptor (local.get $arg0) (local.get $dst))
+    (if (call $gdi_blt_dst_descriptor (local.get $arg0) (local.get $dst) (local.get $rop3))
       (then
         (local.set $dx (call $gdi_line_map_x (local.get $dst) (local.get $arg1)))
         (local.set $dy (call $gdi_line_map_y (local.get $dst) (local.get $arg2)))
@@ -3699,11 +3923,14 @@
               (i32.eqz (local.get $src)))
           (then (local.set $ok (i32.const 0)))
           (else
+            (call $gdi_blt_opaque_begin (local.get $arg0) (local.get $dw) (local.get $dh) (local.get $src)
+              (local.get $sx) (local.get $sy) (local.get $sw) (local.get $sh) (local.get $rop3))
             (local.set $ok (call $gdi_raster_stretch_blt
               (local.get $arg0) (local.get $src_hdc) (local.get $dst) (local.get $dx) (local.get $dy)
               (local.get $dw) (local.get $dh) (local.get $src)
               (local.get $sx) (local.get $sy) (local.get $sw) (local.get $sh)
               (local.get $pattern) (local.get $rop)))))
+        (call $gdi_blt_opaque_end (local.get $ok) (local.get $dx) (local.get $dy) (local.get $dw) (local.get $dh))
         (if (local.get $ok)
           (then (call $gdi_geometry_present (local.get $arg0) (local.get $dst)
             (local.get $dx) (local.get $dy)
@@ -3716,23 +3943,47 @@
 
   ;; 451: Polygon(hdc, lpPoints, nCount) — 3 args stdcall
   (func $handle_Polygon (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $desc i32) (local $points_wa i32)
-    (local.set $points_wa (call $g2w (local.get $arg1)))
-    (if (call $gdi_dc_path_is_open (local.get $arg0))
-      (then
-        (i32.store offset=0 (global.get $reg_base) (call $gdi_dc_path_record_polygon
-          (local.get $arg0) (local.get $points_wa) (local.get $arg2)))
-        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
-        (return)))
-    (local.set $desc (global.get $GDI_LINE_DESC))
-    (if (call $gdi_surface_descriptor (local.get $arg0) (local.get $desc))
-      (then (i32.store offset=0 (global.get $reg_base) (call $gdi_polygon_desc
-        (local.get $arg0) (local.get $desc) (local.get $points_wa) (local.get $arg2)
-        (call $gdi_dc_get_field (local.get $arg0) (i32.const 4) (i32.const 0x30017))
-        (call $gdi_dc_get_field (local.get $arg0) (i32.const 8) (i32.const 0x30010))
-        (call $gdi_dc_get_rop2 (local.get $arg0))
-        (call $gdi_dc_get_field (local.get $arg0) (i32.const 76) (i32.const 1)))))
-      (else (i32.store offset=0 (global.get $reg_base) (i32.const 0))))
+    (local $desc i32) (local $points_wa i32) (local $path i32)
+    (local $len i32) (local $copy_g i32) (local $offset i32) (local $ok i32)
+    (local.set $path (call $gdi_dc_path_is_open (local.get $arg0)))
+    (block $done
+      ;; Match each consumer's count limits before sizing or reading input.
+      (br_if $done (i32.eqz (local.get $arg1)))
+      (br_if $done (i32.lt_u (local.get $arg2)
+        (select (i32.const 2) (i32.const 3) (local.get $path))))
+      (br_if $done (i32.gt_u (local.get $arg2)
+        (select (i32.const 4096) (global.get $GDI_REGION_MAX_RECTS) (local.get $path))))
+      (local.set $len (i32.shl (local.get $arg2) (i32.const 3)))
+      (br_if $done (i32.gt_u (local.get $arg1)
+        (i32.sub (i32.const -1) (i32.sub (local.get $len) (i32.const 1)))))
+      (local.set $points_wa (call $g2w_affine_span (local.get $arg1) (local.get $len)))
+      (if (i32.eq (local.get $points_wa) (global.get $NULL_SENTINEL))
+        (then
+          ;; Path input can exceed the fixed span arena. Keep the temporary
+          ;; invocation-owned, and translate each LONG even across page cuts.
+          (local.set $copy_g (call $heap_alloc (local.get $len)))
+          (br_if $done (i32.eqz (local.get $copy_g)))
+          (local.set $points_wa (call $g2w_affine_span (local.get $copy_g) (local.get $len)))
+          (br_if $done (i32.eq (local.get $points_wa) (global.get $NULL_SENTINEL)))
+          (loop $copy
+            (i32.store (i32.add (local.get $points_wa) (local.get $offset))
+              (call $gl32 (i32.add (local.get $arg1) (local.get $offset))))
+            (local.set $offset (i32.add (local.get $offset) (i32.const 4)))
+            (br_if $copy (i32.lt_u (local.get $offset) (local.get $len))))))
+      (if (local.get $path)
+        (then (local.set $ok (call $gdi_dc_path_record_polygon
+          (local.get $arg0) (local.get $points_wa) (local.get $arg2))))
+        (else
+          (local.set $desc (global.get $GDI_LINE_DESC))
+          (if (call $gdi_surface_descriptor (local.get $arg0) (local.get $desc))
+            (then (local.set $ok (call $gdi_polygon_desc
+              (local.get $arg0) (local.get $desc) (local.get $points_wa) (local.get $arg2)
+              (call $gdi_dc_get_field (local.get $arg0) (i32.const 4) (i32.const 0x30017))
+              (call $gdi_dc_get_field (local.get $arg0) (i32.const 8) (i32.const 0x30010))
+              (call $gdi_dc_get_rop2 (local.get $arg0))
+              (call $gdi_dc_get_field (local.get $arg0) (i32.const 76) (i32.const 1)))))))))
+    (if (local.get $copy_g) (then (call $heap_free (local.get $copy_g))))
+    (i32.store offset=0 (global.get $reg_base) (local.get $ok))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))  ;; stdcall, 3 args + ret
   )
 

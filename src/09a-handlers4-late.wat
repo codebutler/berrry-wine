@@ -263,10 +263,11 @@
 
   ;; 1266: GetUpdateRgn(hWnd, hRgn, bErase) — copy updateRgn into hRgn.
   (func $handle_GetUpdateRgn (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $rv i32) (local $rect i32)
+    (local $rv i32) (local $rect i32) (local $hdc i32) (local $kind i32)
     (local.set $rect (call $paint_scratch_take))
     (local.set $rv (call $update_get_rect (local.get $arg0) (local.get $rect)))
-    (if (i32.and (i32.ne (local.get $rv) (i32.const 0)) (i32.ne (local.get $arg1) (i32.const 0)))
+    (if (i32.and (i32.ne (global.get $code16) (i32.const 0))
+          (i32.and (i32.ne (local.get $rv) (i32.const 0)) (i32.ne (local.get $arg1) (i32.const 0))))
       (then
         (drop (call $gdi_rgn_set_rect
           (local.get $arg1)
@@ -282,15 +283,30 @@
         (i32.store offset=0 (global.get $reg_base) (select (i32.const 1) (i32.const 0) (local.get $rv)))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
         (return)))
-    ;; Win32 returns a region type: SIMPLEREGION (2) for the one rectangle we
-    ;; track, NULLREGION (1) when nothing is pending. ERROR (0) is reserved for
-    ;; a bad window, and Storm treats anything else as pending content.
+    ;; Win32 returns canonical region complexity, including COMPLEXREGION.
     (if (i32.eqz (call $wnd_table_get (local.get $arg0)))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 0))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
         (return)))
-    (i32.store offset=0 (global.get $reg_base) (select (i32.const 2) (i32.const 1) (local.get $rv)))
+    ;; A clean Win32 window also replaces the destination with an empty region.
+    (local.set $kind (call $update_copy_rgn (local.get $arg0) (local.get $arg1)))
+    ;; Unlike BeginPaint this query does not validate damage. Erase only an
+    ;; outstanding marked request, using the snapshotted update/system clip.
+    ;; Copying hRgn above also keeps nested queries from replacing our output.
+    (if (i32.and (i32.gt_u (local.get $kind) (i32.const 1))
+          (i32.and (i32.ne (local.get $arg2) (i32.const 0))
+            (i32.ne (i32.and (call $nc_flags_test (local.get $arg0)) (i32.const 2)) (i32.const 0))))
+      (then
+        (local.set $hdc (call $host_alloc_window_dc (local.get $arg0) (i32.const 0)))
+        (if (local.get $hdc)
+          (then
+            (call $dc_apply_client_clip (local.get $hdc) (local.get $arg0))
+            (if (call $update_clip_dc (local.get $arg0) (local.get $hdc))
+              (then (drop (call $paint_send_erase (local.get $arg0) (local.get $hdc))))
+              (else (local.set $kind (i32.const 0))))
+            (drop (call $host_release_dc (local.get $hdc)))))))
+    (i32.store offset=0 (global.get $reg_base) (local.get $kind))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
   )
 
@@ -331,9 +347,23 @@
 
   ;; 350: GetShortPathNameW — STUB: unimplemented
   (func $handle_GetShortPathNameW (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $chars i32) (local $ch i32) (local $path_wa i32)
     ;; GetShortPathNameW(lpszLongPath, lpszShortPath, cchBuffer) — 3 args
+    ;; Match the host's MAX_PATH read bound, including NUL when present.
+    ;; Shared and discontiguous guest sources need a read-only gathered span.
+    (block $path_done (loop $path_scan
+      (br_if $path_done (i32.ge_u (local.get $chars) (i32.const 260)))
+      (local.set $ch (call $gl16 (i32.add (local.get $arg0)
+        (i32.mul (local.get $chars) (i32.const 2)))))
+      (local.set $chars (i32.add (local.get $chars) (i32.const 1)))
+      (br_if $path_done (i32.eqz (local.get $ch)))
+      (br $path_scan)))
+    (local.set $path_wa (call $guest_span_in (local.get $arg0)
+      (i32.mul (local.get $chars) (i32.const 2))))
     (i32.store offset=0 (global.get $reg_base) (call $host_fs_get_short_path_name
-      (call $g2w (local.get $arg0)) (local.get $arg1) (local.get $arg2) (i32.const 1)))
+      (local.get $path_wa) (local.get $arg1) (local.get $arg2) (i32.const 1)))
+    (call $guest_span_release (local.get $path_wa)
+      (i32.mul (local.get $chars) (i32.const 2)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
   )
 
@@ -704,43 +734,70 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
   ;; process work already created by its child layout changes.
   ;; RDW_FRAME/RDW_UPDATENOW/RDW_NOCHILDREN delivery nuances remain deferred.
   (func $handle_RedrawWindow (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $l i32) (local $t i32) (local $r i32) (local $b i32) (local $wa i32) (local $cs i32) (local $empty i32)
+    (local $wa i32) (local $empty i32)
+    (local $ok i32)
     (if (i32.eqz (local.get $arg0))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 1))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))) (return)))
-    ;; Derive rect: lprcUpdate if set, else hrgnUpdate bbox, else full client.
-    (if (local.get $arg1)
+    (if (i32.and (i32.eqz (i32.and (local.get $arg3) (i32.const 0x8)))
+          (i32.ne (i32.and (local.get $arg3) (i32.const 0x1)) (i32.const 0)))
       (then
-        (local.set $wa (call $g2w (local.get $arg1)))
-        (local.set $l (load.field Rect left (local.get $wa)))
-        (local.set $t (load.field.memarg Rect top (local.get $wa)))
-        (local.set $r (load.field.memarg Rect right (local.get $wa)))
-        (local.set $b (load.field.memarg Rect bottom (local.get $wa))))
-      (else
-        (local.set $cs (call $host_get_window_client_size (local.get $arg0)))
-        (local.set $l (i32.const 0)) (local.set $t (i32.const 0))
-        (local.set $r (i32.and (local.get $cs) (i32.const 0xFFFF)))
-        (local.set $b (i32.shr_u (local.get $cs) (i32.const 16)))))
+        ;; HRGN overrides RECT, including an empty HRGN. Copy the exact clipped
+        ;; bands through the published atomic union; NULL/NULL is full client.
+        (if (i32.or (i32.ne (local.get $arg2) (i32.const 0)) (i32.eqz (local.get $arg1)))
+          (then (local.set $ok (call $update_add_region (local.get $arg0) (local.get $arg2))))
+          (else
+            (local.set $wa (call $g2w (local.get $arg1)))
+            (local.set $ok (call $update_apply_rect (local.get $arg0)
+              (load.field Rect left (local.get $wa)) (load.field.memarg Rect top (local.get $wa))
+              (load.field.memarg Rect right (local.get $wa)) (load.field.memarg Rect bottom (local.get $wa))
+              (i32.const 2)))))
+        ;; Failed capacity checks publish no paint/host state. Empty damage
+        ;; must not create a paint request; delivery otherwise stays deferred.
+        (if (i32.and (i32.ne (local.get $ok) (i32.const 0))
+              (call $update_get_rect (local.get $arg0) (i32.const 0)))
+          (then
+            ;; RDW_ERASE belongs to the committed update, never a failed
+            ;; union. BeginPaint/query owns delivery; absent flags keep any
+            ;; earlier erase request intact, as with InvalidateRgn.
+            (if (i32.and (local.get $arg3) (i32.const 0x4))
+              (then (call $nc_flags_set (local.get $arg0) (i32.const 2))))
+            (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
+              (then (global.set $paint_pending (i32.const 1)))
+              (else (call $paint_flag_set (local.get $arg0))))
+            (call $host_invalidate (local.get $arg0))))
+        (if (local.get $ok)
+          (then (call $internalpaint_request (local.get $arg0) (local.get $arg3))))
+        (i32.store offset=0 (global.get $reg_base) (local.get $ok))
+        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
+        (return)))
     (if (i32.and (local.get $arg3) (i32.const 0x8))  ;; RDW_VALIDATE
       (then
-        (local.set $empty
-          (call $update_validate_rect (local.get $arg0)
-            (local.get $l) (local.get $t) (local.get $r) (local.get $b)))
+        ;; HRGN takes precedence even when empty; NULL/NULL selects the client.
+        ;; Both published subtractors return -1 without committing on overflow.
+        (if (i32.or (i32.ne (local.get $arg2) (i32.const 0)) (i32.eqz (local.get $arg1)))
+          (then (local.set $empty (call $update_subtract_region (local.get $arg0) (local.get $arg2))))
+          (else
+            (local.set $wa (call $g2w (local.get $arg1)))
+            (local.set $empty (call $update_try_validate_rect (local.get $arg0)
+              (load.field Rect left (local.get $wa)) (load.field.memarg Rect top (local.get $wa))
+              (load.field.memarg Rect right (local.get $wa)) (load.field.memarg Rect bottom (local.get $wa))))))
+        (if (i32.lt_s (local.get $empty) (i32.const 0))
+          (then
+            (i32.store offset=0 (global.get $reg_base) (i32.const 0))
+            (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
+            (return)))
         (if (local.get $empty)
           (then
             (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
               (then (global.set $paint_pending (i32.const 0)))
-              (else (call $paint_flag_clear_hwnd (local.get $arg0)))))))
-      (else
-        (if (i32.and (local.get $arg3) (i32.const 0x1)) ;; RDW_INVALIDATE
-          (then
-            (call $update_invalidate_rect (local.get $arg0)
-              (local.get $l) (local.get $t) (local.get $r) (local.get $b))
-            (if (i32.eq (local.get $arg0) (global.get $main_hwnd))
-              (then (global.set $paint_pending (i32.const 1)))
-              (else (call $paint_flag_set (local.get $arg0))))
-            (call $host_invalidate (local.get $arg0))))))
+              (else (call $paint_flag_clear_hwnd (local.get $arg0))))))))
+    ;; RDW_NOERASE cancels the pending erase, independently of damage. Do this
+    ;; after validation succeeds so capacity failure preserves the transaction.
+    (if (i32.and (local.get $arg3) (i32.const 0x20))
+      (then (call $nc_flags_clear (local.get $arg0) (i32.const 2))))
+    (call $internalpaint_request (local.get $arg0) (local.get $arg3))
     (i32.store offset=0 (global.get $reg_base) (i32.const 1))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))) (return)
   )
@@ -759,12 +816,17 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
         (local.set $t (load.field.memarg Rect top (local.get $wa)))
         (local.set $r (load.field.memarg Rect right (local.get $wa)))
         (local.set $b (load.field.memarg Rect bottom (local.get $wa)))
-        (local.set $empty (call $update_validate_rect (local.get $arg0) (local.get $l) (local.get $t) (local.get $r) (local.get $b))))
+        (local.set $empty (call $update_try_validate_rect (local.get $arg0) (local.get $l) (local.get $t) (local.get $r) (local.get $b))))
       (else
         ;; NULL validates the entire update region, independent of host
         ;; geometry (which may belong to another instance during callbacks).
         (call $update_clear_hwnd (local.get $arg0))
         (local.set $empty (i32.const 1))))
+    (if (i32.lt_s (local.get $empty) (i32.const 0))
+      (then
+        (i32.store offset=0 (global.get $reg_base) (i32.const 0))
+        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+        (return)))
     (if (local.get $empty)
       (then
         (call $paint_flag_clear_hwnd (local.get $arg0))
@@ -800,14 +862,9 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
 
   ;; 386: DrawTextW
   (func $handle_DrawTextW (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (i32.store offset=0 (global.get $reg_base) (call $gdi_native_draw_text
-      (local.get $arg0)
-      (call $g2w (local.get $arg1))
-      (local.get $arg2)
-      (call $g2w (local.get $arg3))
-      (local.get $arg4)
-      (i32.const 1) ;; isWide = 1
-    ))
+    (i32.store offset=0 (global.get $reg_base) (call $draw_text_ex
+      (local.get $arg0) (local.get $arg1) (local.get $arg2)
+      (local.get $arg3) (local.get $arg4) (i32.const 0) (i32.const 1)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))  ;; stdcall, 5 args
   )
 
@@ -1975,29 +2032,76 @@ SetColorAdjustment — validate and copy complete per-DC state.
   ;; CharUpperBuffA(lpsz, cchLength) — uppercase cchLength characters in
   ;; place and return how many were converted. Unlike CharUpperA this does not
   ;; stop at a NUL: the count is the whole contract.
-  (func $handle_CharUpperBuffA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $p i32) (local $i i32) (local $c i32)
-    (if (i32.eqz (local.get $arg0))
+  ;; CompareStringOrdinal(lpString1, cchCount1, lpString2, cchCount2,
+  ;; bIgnoreCase) -- 5 stdcall args. UTF-16 code units compared by value; a
+  ;; count of -1 means NUL-terminated. bIgnoreCase folds a-z, the same range
+  ;; CharUpperW folds. Returns CSTR_LESS_THAN 1 / CSTR_EQUAL 2 /
+  ;; CSTR_GREATER_THAN 3, or 0 with ERROR_INVALID_PARAMETER for a NULL string
+  ;; or a count below -1. Inno Setup 6 compares its switch names with it.
+  (func $handle_CompareStringOrdinal (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $ignore i32) (local $i i32) (local $a i32) (local $b i32) (local $r i32)
+    (local.set $ignore (local.get $arg4))
+    (if (i32.or (i32.or (i32.eqz (local.get $arg0)) (i32.eqz (local.get $arg2)))
+          (i32.or (i32.lt_s (local.get $arg1) (i32.const -1)) (i32.lt_s (local.get $arg3) (i32.const -1))))
       (then
+        (global.set $last_error (i32.const 87))
         (i32.store offset=0 (global.get $reg_base) (i32.const 0))
-        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
         (return)))
-    (local.set $p (call $g2w (local.get $arg0)))
+    (if (i32.eq (local.get $arg1) (i32.const -1))
+      (then (local.set $arg1 (call $guest_wcslen (local.get $arg0)))))
+    (if (i32.eq (local.get $arg3) (i32.const -1))
+      (then (local.set $arg3 (call $guest_wcslen (local.get $arg2)))))
+    (local.set $r (i32.const 2))
     (block $done (loop $lp
-      (br_if $done (i32.ge_u (local.get $i) (local.get $arg1)))
-      (local.set $c (i32.load8_u (i32.add (local.get $p) (local.get $i))))
-      (if (i32.and
-            (i32.ge_u (local.get $c) (i32.const 0x61))
-            (i32.le_u (local.get $c) (i32.const 0x7a)))
+      (if (i32.or (i32.ge_u (local.get $i) (local.get $arg1)) (i32.ge_u (local.get $i) (local.get $arg3)))
         (then
-          (i32.store8
-            (i32.add (local.get $p) (local.get $i))
-            (i32.sub (local.get $c) (i32.const 0x20)))))
+          (local.set $r (select (i32.const 1)
+            (select (i32.const 3) (i32.const 2) (i32.gt_u (local.get $arg1) (local.get $arg3)))
+            (i32.lt_u (local.get $arg1) (local.get $arg3))))
+          (br $done)))
+      (local.set $a (call $gl16 (i32.add (local.get $arg0) (i32.shl (local.get $i) (i32.const 1)))))
+      (local.set $b (call $gl16 (i32.add (local.get $arg2) (i32.shl (local.get $i) (i32.const 1)))))
+      (if (local.get $ignore)
+        (then
+          (if (i32.and (i32.ge_u (local.get $a) (i32.const 0x61)) (i32.le_u (local.get $a) (i32.const 0x7a)))
+            (then (local.set $a (i32.sub (local.get $a) (i32.const 0x20)))))
+          (if (i32.and (i32.ge_u (local.get $b) (i32.const 0x61)) (i32.le_u (local.get $b) (i32.const 0x7a)))
+            (then (local.set $b (i32.sub (local.get $b) (i32.const 0x20)))))))
+      (if (i32.ne (local.get $a) (local.get $b))
+        (then
+          (local.set $r (select (i32.const 1) (i32.const 3) (i32.lt_u (local.get $a) (local.get $b))))
+          (br $done)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $lp)))
-    (i32.store offset=0 (global.get $reg_base) (local.get $arg1))
-    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
-  )
+    (i32.store offset=0 (global.get $reg_base) (local.get $r))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
+
+  ;; CharUpperBuffW counts WCHARs and folds the same a-z as CharUpperW; Inno
+  ;; Setup 6 uppercases its command-line switches with it before any window.
+  (func $char_upper_buff (param $buf_g i32) (param $length i32) (param $wide i32) (result i32)
+    (local $i i32) (local $c i32) (local $at i32)
+    (if (i32.eqz (local.get $buf_g)) (then (return (i32.const 0))))
+    (block $done (loop $lp
+      (br_if $done (i32.ge_u (local.get $i) (local.get $length)))
+      (local.set $at (i32.add (local.get $buf_g) (i32.shl (local.get $i) (local.get $wide))))
+      (local.set $c (call $gl_char (local.get $at) (local.get $wide)))
+      (if (i32.and (i32.ge_u (local.get $c) (i32.const 0x61))
+                   (i32.le_u (local.get $c) (i32.const 0x7a)))
+        (then (call $store_char (local.get $at) (i32.sub (local.get $c) (i32.const 0x20)) (local.get $wide))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $lp)))
+    (local.get $length))
+
+  (func $handle_CharUpperBuffA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (i32.store offset=0 (global.get $reg_base) (call $char_upper_buff
+      (local.get $arg0) (local.get $arg1) (i32.const 0)))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
+
+  (func $handle_CharUpperBuffW (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (i32.store offset=0 (global.get $reg_base) (call $char_upper_buff
+      (local.get $arg0) (local.get $arg1) (i32.const 1)))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
   ;; Win98's en-US ANSI/OEM pair is CP1252 <-> CP437, not a byte copy.
   ;; Keep the complete single-byte maps in a free page immediately below the

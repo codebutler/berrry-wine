@@ -23,6 +23,8 @@
   ;; +20 misc1 (DDSurface: dib_ptr, DSound: DSSCL level, DDraw: focus HWND)
   ;; +24 misc2 (DDSurface: color key low / surface byte size)
   ;; +28 flags (surface type: 1=primary,2=backbuf,4=offscreen; 0x100=has_colorkey;
+  ;;            0x200=client storage,0x400=heap storage,0x800=implicit creation,
+  ;;            0x1000=may share storage after DuplicateSurface;
   ;;            DSound root: initialized speaker configuration plus one)
   ;; D3D9 surface arm: 0x40000000 = guest CPU ownership (not compositor binding).
   ;; 0x20000000 = acquire pending; 0x10000000 = release upload pending.
@@ -375,6 +377,15 @@
     (if (result i32) (local.get $v) (then (local.get $v)) (else (call $gdi_desktop_bpp))))
   (func $dx_display_mode_get (result i32)
     (i32.atomic.load offset=12 (global.get $DX_PROCESS_STATE)))
+  ;; Current geometry is distinct from the retained last explicit request.
+  ;; Exclusive cooperative level survives RestoreDisplayMode; it does not
+  ;; keep that request active. Read the host pair once to avoid mixed sizes
+  ;; if the desktop changes between separate width and height queries.
+  (func $dx_current_display_size (result i32)
+    (if (call $dx_display_mode_get)
+      (then (return (i32.or (call $dx_display_w_get)
+        (i32.shl (call $dx_display_h_get) (i32.const 16))))))
+    (call $host_get_screen_size))
   (func $dx_coop_hwnd_get (result i32)
     (i32.atomic.load offset=16 (global.get $DX_PROCESS_STATE)))
   (func $dx_exclusive_get (result i32)
@@ -1141,8 +1152,8 @@
 
   ;; Test one destination point against a prepared clipper. For an explicit
   ;; list, data_wa is the translated canonical RGNDATA copy. HWND-backed lists
-  ;; use the cached client RECT and never enter this loop on the ordinary Blt
-  ;; path: the compositor already clips that common path at window granularity.
+  ;; use the client RECT refreshed at the start of each Blt. Composition alone
+  ;; cannot preserve the destination surface's pixels outside that rectangle.
   (func $dx_clipper_contains (param $entry_wa i32) (param $data_wa i32)
       (param $x i32) (param $y i32) (result i32)
     (local $i i32) (local $count i32) (local $rect i32)
@@ -1315,13 +1326,30 @@
   ;; lpSurface. Advance only this CPU epoch: sprite Blts after a background
   ;; save are precisely the writes that the later restore is meant to undo.
   (func $dx_surf_note_cpu_write (param $entry_wa i32)
-    (local $state i32)
+    (local $state i32) (local $slot i32) (local $peer i32)
     (if (i32.eqz (local.get $entry_wa)) (then (return)))
     (call $dx_surf_note_write (local.get $entry_wa))
     (local.set $state (call $dx_surf_state_ptr (local.get $entry_wa)))
     (i32.store (local.get $state)
       (i32.add (i32.load (local.get $state)) (i32.const 1)))
-    (i32.store offset=4 (local.get $state) (i32.const 0)))
+    (i32.store offset=4 (local.get $state) (i32.const 0))
+    ;; Lock through any duplicate changes the same CPU pixels. Cursor-save
+    ;; provenance on its peers must see that write too. Ordinary surfaces
+    ;; retain the constant-time path.
+    (if (i32.and (load.field DxObject flags (local.get $entry_wa)) (i32.const 0x1000)) (then
+      (block $done (loop $scan
+        (br_if $done (i32.ge_u (local.get $slot) (global.get $DX_MAX)))
+        (local.set $peer (i32.add (global.get $DX_OBJECTS) (i32.shl (local.get $slot) (i32.const 5))))
+        (if (i32.and
+          (i32.and (i32.ne (local.get $peer) (local.get $entry_wa))
+            (i32.eq (load.field DxObject type (local.get $peer)) (i32.const 2)))
+          (i32.and (i32.gt_s (load.field DxObject refcount (local.get $peer)) (i32.const 0))
+            (i32.eq (load.field DxObject misc1 (local.get $peer)) (load.field DxObject misc1 (local.get $entry_wa))))) (then
+          (local.set $state (call $dx_surf_state_ptr (local.get $peer)))
+          (i32.store (local.get $state) (i32.add (i32.load (local.get $state)) (i32.const 1)))
+          (i32.store offset=4 (local.get $state) (i32.const 0))))
+        (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+        (br $scan))))))
 
   (func $dx_surf_clear_copy (param $entry_wa i32)
     (if (local.get $entry_wa)
@@ -2776,10 +2804,57 @@
       (else (call $dib_alloc (local.get $size)))))
 
   (func $dx_surface_storage_free (param $wa i32) (param $flags i32)
+    (if (i32.eqz (local.get $wa)) (then (return)))
+    ;; Every surface memory retirement (including allocation rollback) passes
+    ;; here. Live objects, rather than COM interface refcounts, own the bytes.
+    ;; Pointer rotations by Flip therefore need no separate ownership updates.
+    (if (call $dx_surface_storage_peer (local.get $wa) (i32.const 0)) (then (return)))
     (if (i32.and (local.get $flags) (i32.const 0x200)) (then (return)))
     (if (i32.and (local.get $flags) (i32.const 0x400))
       (then (call $heap_free (call $w2g (local.get $wa))))
       (else (call $dib_free_wasm (local.get $wa)))))
+
+  ;; Find another live surface referencing these bytes. Retired slots and
+  ;; non-surface DxObject union arms must never keep an allocation alive.
+  (func $dx_surface_storage_peer (param $wa i32) (param $exclude i32) (result i32)
+    (local $slot i32) (local $entry i32)
+    (if (i32.eqz (local.get $wa)) (then (return (i32.const 0))))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $slot) (global.get $DX_MAX)))
+      (local.set $entry (i32.add (global.get $DX_OBJECTS) (i32.shl (local.get $slot) (i32.const 5))))
+      (if (i32.and
+            (i32.and (i32.ne (local.get $entry) (local.get $exclude))
+              (i32.eq (load.field DxObject type (local.get $entry)) (i32.const 2)))
+            (i32.and (i32.gt_s (load.field DxObject refcount (local.get $entry)) (i32.const 0))
+              (i32.eq (load.field DxObject misc1 (local.get $entry)) (local.get $wa))))
+        (then (return (local.get $entry))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $scan)))
+    (i32.const 0))
+
+  ;; Detach this object's backing before freeing it. The one allocation bill
+  ;; follows a surviving object; only the last detach refunds it. Object-local
+  ;; colour keys, palette, clipper, DC and interface refs stay on their object.
+  (func $dx_surface_storage_detach (param $entry i32)
+    (local $wa i32) (local $peer i32) (local $bytes i32)
+    (local.set $wa (load.field DxObject misc1 (local.get $entry)))
+    (local.set $bytes (call $dx_surf_billed_get (local.get $entry)))
+    (local.set $peer (call $dx_surface_storage_peer (local.get $wa) (local.get $entry)))
+    (call $dx_surf_billed_set (local.get $entry) (i32.const 0))
+    (if (local.get $peer)
+      (then
+        (call $dx_surf_billed_set (local.get $peer)
+          (i32.add (call $dx_surf_billed_get (local.get $peer)) (local.get $bytes)))
+        ;; SetSurfaceDesc can install the same pointer on a formerly client-
+        ;; backed object. The allocator ownership must follow the bytes too,
+        ;; including zero-billed SYSTEMMEMORY and implicit mip allocations.
+        (if (i32.eqz (i32.and (load.field DxObject flags (local.get $entry)) (i32.const 0x200))) (then
+          (store.field DxObject flags (local.get $peer)
+            (i32.or (i32.and (load.field DxObject flags (local.get $peer)) (i32.const -1537))
+              (i32.and (load.field DxObject flags (local.get $entry)) (i32.const 0x400)))))))
+      (else (global.set $dx_vidmem_used (i32.sub (global.get $dx_vidmem_used) (local.get $bytes)))))
+    (store.field DxObject misc1 (local.get $entry) (i32.const 0))
+    (call $dx_surface_storage_free (local.get $wa) (load.field DxObject flags (local.get $entry))))
 
   (func $dx_create_mip_chain
       (param $parent_obj i32) (param $owner i32) (param $caps i32)
@@ -2857,7 +2932,7 @@
         ;; misc2 on a surface is its colour key, so a fresh level leaves it 0.
         (store.field DxObject misc2 (local.get $entry) (i32.const 0))
         (store.field DxObject flags (local.get $entry)
-          (i32.or (i32.const 4) (local.get $storage_flags))) ;; offscreen
+          (i32.or (i32.const 0x804) (local.get $storage_flags))) ;; offscreen, implicitly created
         (call $dx_surf_fmt_set (local.get $entry) (local.get $fmt))
         (if (i32.eqz (call $dx_surface_caps2_set (local.get $entry)
               (call $dx_surface_caps2_get (call $dx_from_this (local.get $parent_obj))))) (then
@@ -2876,7 +2951,7 @@
     (local $back_obj i32) (local $back_entry i32) (local $vidmem_bytes i32)
     (local $back_count i32) (local $back_index i32) (local $prev_entry i32)
     (local $back_flags i32) (local $back_bytes i32) (local $chain_hr i32) (local $caps2 i32)
-    (local $keys i32) (local $key_mask i32)
+    (local $keys i32) (local $key_mask i32) (local $display_size i32)
     ;; Native v4/v7 descriptors must not silently discard extended caps.
     ;; Cube/storage semantics are a subsequent implementation slice.
     (if (i32.eq (call $dx_native_desc_size (local.get $arg0)) (i32.const 124)) (then
@@ -2965,18 +3040,9 @@
     ;; Determine surface dimensions
     (if (i32.and (local.get $caps) (i32.const 0x200)) ;; PRIMARY
       (then
-        (local.set $w (call $dx_display_w_get))
-        (local.set $h (call $dx_display_h_get))
-        ;; A windowed (non-exclusive) primary with no display mode selected
-        ;; is the desktop itself, so it is as large as the screen metrics say.
-        ;; Sized 640x480 on a larger desktop, a windowed D3D app's Blt to its
-        ;; client rect in screen coordinates was cut at x=640/y=480 (Deus Ex
-        ;; D3DDrv: grey strips along the right and bottom of the viewport).
-        (if (i32.and (i32.eqz (call $dx_display_mode_get))
-                     (i32.eqz (call $dx_exclusive_get)))
-          (then
-            (local.set $w (call $screen_metric_w))
-            (local.set $h (call $screen_metric_h))))
+        (local.set $display_size (call $dx_current_display_size))
+        (local.set $w (i32.and (local.get $display_size) (i32.const 0xFFFF)))
+        (local.set $h (i32.shr_u (local.get $display_size) (i32.const 16)))
         (local.set $bpp (call $gdi_display_bpp))
         (local.set $flags (i32.const 1))) ;; flag=primary
       (else
@@ -3233,7 +3299,8 @@
       (global.set $dx_vidmem_used (i32.add (global.get $dx_vidmem_used) (local.get $back_bytes)))
       (call $dx_surf_billed_set (local.get $back_entry) (local.get $back_bytes))
       (store.field DxObject misc1 (local.get $back_entry) (local.get $dib_wa))
-      (store.field DxObject flags (local.get $back_entry) (local.get $back_flags))
+      ;; Creation identity survives release of the implicit chain's parent.
+      (store.field DxObject flags (local.get $back_entry) (i32.or (local.get $back_flags) (i32.const 0x800)))
       (call $dx_surf_fmt_set (local.get $back_entry) (local.get $fmt))
       (store.field DxObject misc0 (local.get $prev_entry) (local.get $back_obj))
       (local.set $prev_entry (local.get $back_entry))
@@ -3272,9 +3339,60 @@
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))) ;; 4 args (this+3)
 
-  ;; DuplicateSurface — stub
+  ;; DuplicateSurface creates an independent object sharing the existing bytes.
+  ;; MS: primary, 3-D and implicitly created surfaces cannot be duplicated.
   (func $handle_IDirectDraw_DuplicateSurface (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (call $crash_unimplemented (local.get $name_ptr)))
+    (local $src i32) (local $obj i32) (local $dst i32) (local $hr i32)
+    (local $state i32) (local $copy i32) (local $ref i32)
+    (local.set $src (call $ddraw_surface_entry_checked (local.get $arg1)))
+    (local.set $hr (i32.const 0x88760082)) ;; DDERR_INVALIDOBJECT
+    (block $done
+      (br_if $done (i32.eqz (call $ddraw_entry_checked (local.get $arg0))))
+      (br_if $done (i32.eqz (local.get $src)))
+      (local.set $hr (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS
+      (br_if $done (i32.eqz (local.get $arg2)))
+      (local.set $hr (i32.const 0x88760247)) ;; DDERR_CANTDUPLICATE = MAKE_DDHRESULT(583)
+      (br_if $done (i32.and (i32.load (call $dx_surf_meta_ptr (local.get $src))) (i32.const 0x2200))) ;; PRIMARY|3DDEVICE
+      (br_if $done (i32.and (load.field DxObject flags (local.get $src)) (i32.const 0x801)))
+      (call $d3dim_gpu_barrier)
+      (local.set $hr (i32.const 0x8007000e)) ;; DDERR_OUTOFMEMORY
+      (local.set $obj (call $dx_create_com_obj (i32.const 2) (call $dx_surface_vtbl_for_dd (local.get $arg0))))
+      (br_if $done (i32.eqz (local.get $obj)))
+      (local.set $dst (call $dx_from_this (local.get $obj)))
+      (call $zero_memory (call $dx_surf_meta_ptr (local.get $dst)) (i32.const 16))
+      ;; Copy value properties, never ownership of an attachment or auxiliary
+      ;; state record. No AddRef on src: each surface starts with one reference.
+      (memory.copy (i32.add (local.get $dst) (i32.const 12))
+        (i32.add (local.get $src) (i32.const 12)) (i32.const 20))
+      (store.field DxObject flags (local.get $src)
+        (i32.or (load.field DxObject flags (local.get $src)) (i32.const 0x1000)))
+      (store.field DxObject flags (local.get $dst)
+        (i32.or (load.field DxObject flags (local.get $dst)) (i32.const 0x1000)))
+      (i32.store (call $dx_surf_meta_ptr (local.get $dst)) (i32.load (call $dx_surf_meta_ptr (local.get $src))))
+      (i32.store (call $dx_surf_owner_ptr (local.get $dst)) (i32.load (call $dx_surf_owner_ptr (local.get $src))))
+      (i32.store (call $dx_surf_creator_ptr (local.get $dst)) (local.get $arg0))
+      (call $dx_surf_fmt_set (local.get $dst) (call $dx_surf_fmt_get (local.get $src)))
+      (local.set $state (call $vbdd_draw_state_ptr (local.get $src)))
+      (if (local.get $state) (then
+        (local.set $copy (call $vbdd_draw_state_ensure (local.get $dst)))
+        (if (i32.eqz (local.get $copy)) (then
+          (drop (call $dx_surface_release (local.get $obj)))
+          (br $done)))
+        (memory.copy (local.get $copy) (local.get $state) (i32.const 32))
+        ;; A cached VB pen is not a native surface value property.
+        (i32.store offset=4 (local.get $copy) (i32.const 0))))
+      (local.set $ref (call $dx_surf_pal_object (local.get $src)))
+      (if (local.get $ref) (then
+        (drop (call $dx_com_addref (local.get $ref)))
+        (call $dx_surf_pal_set (local.get $dst) (local.get $ref))))
+      (local.set $ref (call $dx_surface_clipper_get (local.get $src)))
+      (if (local.get $ref) (then
+        (drop (call $dx_com_addref (local.get $ref)))
+        (i32.store (call $dx_surface_clipper_ptr (local.get $dst)) (local.get $ref))))
+      (call $gs32 (local.get $arg2) (local.get $obj))
+      (local.set $hr (i32.const 0)))
+    (i32.store (global.get $reg_base) (local.get $hr))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
   ;; EnumDisplayModes(this, dwFlags, lpDDSD, lpContext, lpEnumModesCallback)
   ;; Uses continuation thunk CACA0008 to iterate through a table of modes.
@@ -4164,13 +4282,14 @@
   (func $handle_IDirectDraw_EnumSurfaces (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $entry i32) (local $ret i32) (local $frame i32) (local $frame_wa i32)
     (local $search i32) (local $match i32)
+    (local $size i32) (local $desc_wa i32)
     (local $create_result i32) (local $temp i32) (local $saved_primary i32)
     (local.set $ret (call $gl32 (i32.load offset=16 (global.get $reg_base))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
-    (local.set $entry (call $dx_from_this (local.get $arg0)))
+    (local.set $entry (call $ddraw_entry_checked (local.get $arg0)))
     (local.set $search (i32.and (local.get $arg1) (i32.const 0x18)))
     (local.set $match (i32.and (local.get $arg1) (i32.const 0x7)))
-    (if (i32.ne (load.field DxObject type (local.get $entry)) (i32.const 1))
+    (if (i32.eqz (local.get $entry))
       (then (i32.store offset=0 (global.get $reg_base) (i32.const 0x88760082)) (return))) ;; DDERR_INVALIDOBJECT
     (if (i32.eqz (local.get $arg4))
       (then (i32.store offset=0 (global.get $reg_base) (i32.const 0x80070057)) (return))) ;; DDERR_INVALIDPARAMS
@@ -4191,9 +4310,15 @@
     (if (i32.and (i32.ne (local.get $match) (i32.const 0x1))
                  (i32.eqz (local.get $arg2)))
       (then (i32.store offset=0 (global.get $reg_base) (i32.const 0x80070057)) (return)))
-    (if (i32.and (i32.ne (local.get $arg2) (i32.const 0))
-          (i32.lt_u (call $gl32 (local.get $arg2)) (call $dx_native_desc_size (local.get $arg0))))
-      (then (i32.store offset=0 (global.get $reg_base) (i32.const 0x80070057)) (return)))
+    (local.set $size (call $dx_native_desc_size (local.get $arg0)))
+    ;; ALL allows NULL. WAT's i32.and eagerly evaluates both operands, so
+    ;; guard optional input with control flow before any guest load. Validate
+    ;; the whole native descriptor, including sparse pages, before dwSize.
+    (if (local.get $arg2) (then
+      (if (i32.eqz (call $vbdd_guest_span_mapped (local.get $arg2) (local.get $size)))
+        (then (i32.store (global.get $reg_base) (i32.const 0x80070057)) (return)))
+      (if (i32.lt_u (call $gl32 (local.get $arg2)) (local.get $size))
+        (then (i32.store (global.get $reg_base) (i32.const 0x80070057)) (return)))))
     (local.set $frame (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 288)))
     (i32.store offset=16 (global.get $reg_base) (local.get $frame))
     (local.set $frame_wa (call $g2w (local.get $frame)))
@@ -4205,11 +4330,16 @@
     (i32.store offset=16 (local.get $frame_wa)
       (i32.add (call $dx_slot_of (local.get $entry)) (i32.const 1)))
     (i32.store offset=20 (local.get $frame_wa) (local.get $arg1))
-    (i32.store offset=28 (local.get $frame_wa) (call $dx_native_desc_size (local.get $arg0)))
+    (i32.store offset=28 (local.get $frame_wa) (local.get $size))
     (i32.store offset=284 (local.get $frame_wa) (call $dx_surface_vtbl_for_dd (local.get $arg0)))
     (if (local.get $arg2)
-      (then (call $memcpy (i32.add (local.get $frame_wa) (i32.const 32))
-        (call $g2w (local.get $arg2)) (call $dx_native_desc_size (local.get $arg0)))))
+      (then
+        ;; Snapshot the read-only filter into its invocation-owned frame and
+        ;; release the gather before creation or guest callbacks can nest.
+        (local.set $desc_wa (call $guest_span_in (local.get $arg2) (local.get $size)))
+        (call $memcpy (i32.add (local.get $frame_wa) (i32.const 32))
+          (local.get $desc_wa) (local.get $size))
+        (call $guest_span_release (local.get $desc_wa) (local.get $size))))
     (if (i32.eq (local.get $search) (i32.const 0x8))
       (then
         ;; Microsoft's contract describes a temporary creation attempt. Use
@@ -4300,8 +4430,12 @@
       ;; | DDCAPS2_CERTIFIED (0x1): a WHQL-certified display driver, as the
       ;; cards these games shipped for reported. Trespasser stops at a "Direct
       ;; Draw NOT certified -- OK to continue" box without it.
+      ;; | $dx_flip_caps: DDCAPS2_FLIPINTERVAL (0x200000) / DDCAPS2_FLIPNOVSYNC
+      ;; (0x400000), both off by default -- the Flip flags they announce are
+      ;; honoured exactly when they are reported (see $flip_frame_end).
       (if (i32.gt_u (local.get $sz) (i32.const 8))
-        (then (i32.store (i32.add (local.get $wa) (i32.const 8)) (i32.const 0xA0001))))
+        (then (i32.store (i32.add (local.get $wa) (i32.const 8))
+          (i32.or (i32.const 0xA0001) (global.get $dx_flip_caps)))))
       ;; DDSCAPS_ZBUFFER: real attached depth surfaces are implemented.
       ;; DX1-5 ddsCaps / DX6+ ddsOldCaps is at 132; DX6+ ddsCaps at 364.
       ;; SS2 reads the latter before attempting EnumZBufferFormats.
@@ -4350,7 +4484,7 @@
 
   ;; GetDisplayMode(this, lpDDSD) — return current display mode
   (func $handle_IDirectDraw_GetDisplayMode (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $wa i32) (local $w i32) (local $h i32)
+    (local $wa i32) (local $w i32) (local $h i32) (local $display_size i32)
     (if (i32.eqz (call $dx_surface_desc_valid (local.get $arg0) (local.get $arg1))) (then
       (i32.store (global.get $reg_base) (i32.const 0x80070057))
       (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
@@ -4358,8 +4492,9 @@
     ;; Like GDI screen metrics and a windowed primary, this query describes
     ;; the active display, not the remembered last SetDisplayMode request.
     ;; RestoreDisplayMode retains that request for repeated-mode suppression.
-    (local.set $w (call $screen_metric_w))
-    (local.set $h (call $screen_metric_h))
+    (local.set $display_size (call $dx_current_display_size))
+    (local.set $w (i32.and (local.get $display_size) (i32.const 0xFFFF)))
+    (local.set $h (i32.shr_u (local.get $display_size) (i32.const 16)))
     (local.set $wa (call $g2w (local.get $arg1)))
     (call $zero_memory (local.get $wa) (call $dx_native_desc_size (local.get $arg0)))
     (i32.store (local.get $wa) (call $dx_native_desc_size (local.get $arg0)))
@@ -4415,11 +4550,16 @@
 
   ;; The next 1/60 s boundary at or after `now`, as a guest millisecond.
   (func $vblank_next_boundary (param $now i32) (result i32)
+    (call $vblank_nth_boundary (local.get $now) (i32.const 1)))
+
+  ;; The n-th boundary strictly ahead of the current period (n >= 1): where a
+  ;; DDFLIP_INTERVALn flip issued at `now` takes effect.
+  (func $vblank_nth_boundary (param $now i32) (param $n i32) (result i32)
     (local $period i64)
     (local.set $period (i64.add
       (i64.div_u (i64.mul (i64.extend_i32_u (local.get $now)) (i64.const 60))
                  (i64.const 1000))
-      (i64.const 1)))
+      (i64.extend_i32_u (local.get $n))))
     (i32.wrap_i64 (i64.div_u
       (i64.add (i64.mul (local.get $period) (i64.const 1000)) (i64.const 59))
       (i64.const 60))))
@@ -4427,6 +4567,11 @@
   ;; A 525-line VGA-style frame: 480 visible, the rest is the blanking
   ;; interval. That is where GetScanLine's value and GetVerticalBlankStatus's
   ;; ~8% duty cycle both come from, so the two can never disagree.
+  ;;
+  ;; The blank is the last ~8% of each period, so a period boundary -- where
+  ;; WaitForVerticalBlank and a pending flip ($flip_pending_done) end -- is
+  ;; the END of the blanking interval: the first visible line of the frame
+  ;; the flip put on screen. Every ms just before a boundary is in the blank.
   (func $vblank_scanline (param $now i32) (result i32)
     (i32.div_u (i32.mul (call $vblank_phase_1k (local.get $now)) (i32.const 525))
                (i32.const 1000)))
@@ -4474,6 +4619,138 @@
               (i32.add (global.get $vblank_deadline_ms) (i32.const 50)))
             (i32.const 0))))))
     (i32.ge_s (i32.sub (local.get $now) (global.get $vblank_deadline_ms)) (i32.const 0)))
+
+  ;; ---- vsync'd Flip: the pending flip (see $dx_flip_vsync) ---------------
+  ;;
+  ;; Win98 DirectDraw, as the DDK sample display drivers implement it (DdFlip,
+  ;; DdLock, DdBlt -> updateFlipStatus): a Flip programs the new front address
+  ;; and the CRTC latches it at the next vertical blank. Until then the flip
+  ;; is pending, and the driver answers DDERR_WASSTILLDRAWING to
+  ;;   * any further Flip (one flip in flight at a time), and
+  ;;   * Lock/Blt whose surface memory is the one being flipped AWAY from --
+  ;;     it is still on screen. In a double-buffered chain that is the new
+  ;;     back buffer; in a triple-buffered one the new back buffer is free.
+  ;; The DirectDraw runtime retries for the caller when it passed the WAIT
+  ;; flag (DDFLIP_WAIT/DDLOCK_WAIT/DDBLT_WAIT/DDBLTFAST_WAIT); on Surface7
+  ;; that is the default unless the DONOTWAIT flag is passed. Here "retry"
+  ;; is a park on yield 13 until the boundary, never a host-side block.
+  ;;
+  ;; The flip itself (DIB rotation and present) happens at Flip time: what a
+  ;; guest can observe is only the pending state, and that ends on the
+  ;; vblank grid. The deadline comes from $host_get_ticks, the guest clock,
+  ;; so headless runs stay deterministic.
+
+  ;; Has the pending flip reached its vertical blank? Clears it when it has.
+  ;; Host-driven (the browser main instance), the display tick that ends the
+  ;; park also completes it: the counter only moves while something is parked,
+  ;; so the guest-clock boundary is still what retires a flip nobody waits on.
+  (func $flip_pending_done (result i32)
+    (if (i32.eqz (global.get $flip_pending)) (then (return (i32.const 1))))
+    (if (i32.or
+          (i32.ge_s (i32.sub (call $host_get_ticks) (global.get $flip_pending_due_ms)) (i32.const 0))
+          (i32.and (i32.ne (global.get $vblank_host_driven) (i32.const 0))
+                   (i32.ge_s (i32.sub (global.get $vblank_counter) (global.get $flip_pending_counter))
+                             (i32.const 0))))
+      (then
+        (global.set $flip_pending (i32.const 0))
+        (return (i32.const 1))))
+    (i32.const 0))
+
+  ;; The gate every flip-sensitive call runs first, before any side effect
+  ;; (a parked call re-runs from the top). $dib = 0 asks "is any flip
+  ;; pending" (Flip itself); otherwise only the memory being flipped away
+  ;; from is busy. $wait is the caller's resolved WAIT flag, $pop its stdcall
+  ;; frame in bytes, $kind 4/5/6 picks the park census (Flip/Lock/Blt).
+  ;; Returns 1 when the caller must return now: parked on yield 13, or
+  ;; answered DDERR_WASSTILLDRAWING with its frame popped.
+  (func $flip_gate (param $dib i32) (param $wait i32) (param $pop i32) (param $kind i32) (result i32)
+    (local $site i32)
+    (if (i32.eqz (global.get $flip_pending)) (then (return (i32.const 0))))
+    (if (i32.and (i32.ne (local.get $dib) (i32.const 0))
+                 (i32.ne (local.get $dib) (global.get $flip_pending_from)))
+      (then (return (i32.const 0))))
+    (if (call $flip_pending_done) (then (return (i32.const 0))))
+    ;; A caller that did not ask to wait and comes straight back from the
+    ;; SAME call site for the SAME pending flip is spinning on
+    ;; DDERR_WASSTILLDRAWING: Re-Volt retries its Flip in a tight loop
+    ;; (revolt.exe 0x424463), gta2 its COLORFILL Blt to the old front (return
+    ;; 0x00adfccb, 376k refusals in a 4000-batch menu run). Nothing it can do
+    ;; before the blank changes that answer, so the second refusal parks to
+    ;; the blank instead, as $clock_spin_step does for clock reads. The first
+    ;; refusal at each site is always answered, so a caller that polls one
+    ;; call while doing work through another still sees it.
+    (local.set $site (call $gl32 (i32.load offset=16 (global.get $reg_base))))
+    (if (i32.and (i32.eqz (local.get $wait))
+                 (i32.or (i32.ne (global.get $flip_refused_site) (local.get $site))
+                         (i32.ne (global.get $flip_refused_due) (global.get $flip_pending_due_ms))))
+      (then
+        (global.set $flip_refused_site (local.get $site))
+        (global.set $flip_refused_due (global.get $flip_pending_due_ms))
+        (global.set $flip_stat_stilldrawing (i32.add (global.get $flip_stat_stilldrawing) (i32.const 1)))
+        (i32.store offset=0 (global.get $reg_base) (i32.const 0x8876021C)) ;; DDERR_WASSTILLDRAWING
+        (i32.store offset=16 (global.get $reg_base)
+          (i32.add (i32.load offset=16 (global.get $reg_base)) (local.get $pop)))
+        (return (i32.const 1))))
+    (if (i32.eqz (local.get $wait))
+      (then (global.set $flip_stat_spin_parks (i32.add (global.get $flip_stat_spin_parks) (i32.const 1)))))
+    (global.set $flip_stat_parks (i32.add (global.get $flip_stat_parks) (i32.const 1)))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then (global.set $flip_stat_flip_parks (i32.add (global.get $flip_stat_flip_parks) (i32.const 1)))))
+    (if (i32.eq (local.get $kind) (i32.const 5))
+      (then (global.set $flip_stat_lock_parks (i32.add (global.get $flip_stat_lock_parks) (i32.const 1)))))
+    (if (i32.eq (local.get $kind) (i32.const 6))
+      (then (global.set $flip_stat_blt_parks (i32.add (global.get $flip_stat_blt_parks) (i32.const 1)))))
+    ;; The host reads the deadline of a yield-13 park from here (run.js
+    ;; charges guest time up to it; a Worker thread sleeps to it).
+    (global.set $vblank_deadline_ms (global.get $flip_pending_due_ms))
+    (call $vblank_block)
+    (i32.const 1))
+
+  ;; Queue the flip just performed: pending until the INTERVALn'th vertical
+  ;; blank. $from is the DIB that was the front before it.
+  (func $flip_queue (param $from i32) (param $flags i32)
+    (local $n i32)
+    (local.set $n (i32.and (i32.shr_u (local.get $flags) (i32.const 24)) (i32.const 0xF)))
+    (if (i32.eqz (local.get $n)) (then (local.set $n (i32.const 1))))
+    (global.set $flip_pending (i32.const 1))
+    (global.set $flip_pending_from (local.get $from))
+    (global.set $flip_pending_due_ms
+      (call $vblank_nth_boundary (call $host_get_ticks) (local.get $n)))
+    (global.set $flip_pending_counter
+      (i32.add (global.get $vblank_counter) (local.get $n)))
+    (global.set $flip_stat_queued (i32.add (global.get $flip_stat_queued) (i32.const 1))))
+
+  ;; A completed Flip's frame end, for the CPU and GPU paths alike: queue the
+  ;; vsync'd flip (nothing for DDFLIP_NOVSYNC), then report the frame end
+  ;; with $flip_vsync_frame raised so the present cap knows the display paced it.
+  ;;
+  ;; DDFLIP_NOVSYNC (0x8) and DDFLIP_INTERVALn (n << 24) are requests to the
+  ;; display driver, which acts on them only if it implements them -- and says
+  ;; so with DDCAPS2_FLIPNOVSYNC / DDCAPS2_FLIPINTERVAL. A driver without the
+  ;; cap (every pre-DX6 driver; ours by default, $dx_flip_caps) flips at the
+  ;; next vertical blank as usual. Re-Volt passes NOVSYNC unconditionally
+  ;; (revolt.exe 0x424451) and gets a vsync'd flip from such a driver.
+  (func $flip_frame_end (param $from i32) (param $flags i32)
+    (if (global.get $dx_flip_vsync)
+      (then
+        (if (i32.and (local.get $flags) (i32.const 0x00000008)) ;; DDFLIP_NOVSYNC
+          (then (global.set $flip_stat_novsync (i32.add (global.get $flip_stat_novsync) (i32.const 1)))))
+        (if (i32.and (i32.ne (i32.and (local.get $flags) (i32.const 0x00000008)) (i32.const 0))
+                     (i32.ne (i32.and (global.get $dx_flip_caps) (i32.const 0x00400000)) (i32.const 0)))
+          (then (global.set $flip_stat_novsync_honoured (i32.add (global.get $flip_stat_novsync_honoured) (i32.const 1))))
+          (else
+            (call $flip_queue (local.get $from)
+              (select (local.get $flags) (i32.const 0)
+                (i32.ne (i32.and (global.get $dx_flip_caps) (i32.const 0x00200000)) (i32.const 0))))
+            (global.set $flip_vsync_frame (i32.const 1))))))
+    (call $present_frame_end)
+    (global.set $flip_vsync_frame (i32.const 0)))
+
+  ;; Surface7 waits by default; earlier interfaces only when asked.
+  (func $dx_surface_wait_flag (param $this i32) (param $wait_bit i32) (param $donotwait_bit i32) (result i32)
+    (if (i32.eq (call $gl32 (local.get $this)) (global.get $DX_VTBL_DDSURF7))
+      (then (return (i32.eqz (local.get $donotwait_bit)))))
+    (i32.ne (local.get $wait_bit) (i32.const 0)))
 
   ;; GetScanLine(this, lpdwScanLine) — sweeps 0..524 across each period.
   ;; Real DirectDraw answers DDERR_VERTICALBLANKINPROGRESS while the beam is
@@ -4708,6 +4985,16 @@
 
   (func $present_frame_end
     (global.set $present_frame_ends (i32.add (global.get $present_frame_ends) (i32.const 1)))
+    ;; A vsync'd Flip is already held to the refresh rate by the display
+    ;; ($flip_gate). A cap at or above that rate would only add its own
+    ;; sleep on top -- and a sleep that pushes the next Flip past a boundary
+    ;; costs a whole refresh -- so the display alone paces it. A cap below
+    ;; the refresh rate still applies.
+    (if (i32.and (i32.ne (global.get $flip_vsync_frame) (i32.const 0))
+                 (i32.ge_s (global.get $present_cap) (i32.const 60)))
+      (then
+        (global.set $flip_stat_uncapped (i32.add (global.get $flip_stat_uncapped) (i32.const 1)))
+        (return)))
     (global.set $present_frame_pending (i32.const 1))
     (if (global.get $present_pump_bounded) (then (return)))
     (if (call $logical_frame_owns) (then (return)))
@@ -5395,9 +5682,10 @@
   ;; owning a handler stack frame, so device teardown can release its implicit
   ;; render-target reference directly.
   (func $dx_surface_release (param $this i32) (result i32)
-    (local $entry i32) (local $rc i32) (local $surf_bytes i32) (local $dib_wa i32)
+    (local $entry i32) (local $rc i32)
     (local $clipper i32) (local $attached i32) (local $owner i32) (local $child i32)
-    (local.set $entry (call $dx_from_this (local.get $this)))
+    (local.set $entry (call $ddraw_surface_entry_checked (local.get $this)))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
     ;; A nonfinal reference drop touches no pixels or resource lifetime.
     ;; Final teardown retains its fence.
     (if (i32.le_s (load.field DxObject refcount (local.get $entry)) (i32.const 1))
@@ -5414,14 +5702,8 @@
     (store.field DxObject refcount (local.get $entry) (local.get $rc))
     (if (i32.le_s (local.get $rc) (i32.const 0))
       (then
-        ;; The billed figure, not misc2: SetColorKey rewrites misc2 on a live
-        ;; surface, so a keyed surface would otherwise refund its colour key.
-        (local.set $surf_bytes (call $dx_surf_billed_get (local.get $entry)))
-        (call $dx_surf_billed_set (local.get $entry) (i32.const 0))
-        (local.set $dib_wa (load.field DxObject misc1 (local.get $entry)))
         ;; Already fenced above: drop the GPU stream resources behind it.
         (call $d3dim_gps_forget (local.get $entry))
-        (global.set $dx_vidmem_used (i32.sub (global.get $dx_vidmem_used) (local.get $surf_bytes)))
         (call $dx_surf_pal_detach (local.get $entry))
         (if (i32.eq (local.get $entry) (global.get $dx_primary_wa))
           (then (global.set $dx_primary_wa (i32.const 0))))
@@ -5434,8 +5716,7 @@
             (i32.store (call $dx_surface_clipper_ptr (local.get $entry)) (i32.const 0))
             (drop (call $dx_com_release_basic (local.get $clipper)))))
         (call $dx_cursor_reset (local.get $entry))
-        (call $dx_surface_storage_free (local.get $dib_wa)
-          (load.field DxObject flags (local.get $entry)))
+        (call $dx_surface_storage_detach (local.get $entry))
         ;; misc0 is the implicit attachment CreateSurface made: a flip
         ;; chain's back buffer or the next mip level. The complex surface
         ;; owns that object's initial reference, and destroying the front
@@ -5684,8 +5965,36 @@
     (local $ckey i32) (local $col i32)
     (local $drblt_flags i32) (local $src_keyed i32)
     (local $clipper i32) (local $clip_entry i32) (local $clip_data i32)
-    (local $scroll_viewport i32) (local $gps_fill i32)
+    (local $scroll_viewport i32) (local $gps_fill i32) (local $gps_blt i32)
     (local.set $dst_entry (call $dx_from_this (local.get $arg0)))
+    ;; A destination still on screen behind a pending flip ($flip_gate):
+    ;; DDBLT_WAIT (0x01000000, the Surface7 default unless DDBLT_DONOTWAIT,
+    ;; bit 27) parks, otherwise DDERR_WASSTILLDRAWING. Internal callers
+    ;; (name_ptr 0) are not guest calls and cannot park.
+    (if (i32.and (i32.ne (global.get $flip_pending) (i32.const 0))
+                 (i32.ne (local.get $name_ptr) (i32.const 0)))
+      (then
+        (if (call $flip_gate (load.field DxObject misc1 (local.get $dst_entry))
+              (call $dx_surface_wait_flag (local.get $arg0)
+                (i32.and (local.get $arg4) (i32.const 0x01000000))
+                ;; DDBLT_DONOTWAIT is bit 27; a shift, because the census
+                ;; reads that literal as a region base.
+                (i32.and (i32.shr_u (local.get $arg4) (i32.const 27)) (i32.const 1)))
+              (i32.const 28) (i32.const 6))
+          (then (return)))))
+    ;; Lock excludes reads from the locked source region (Microsoft Lock
+    ;; contract). Keep the flip gate's priority, but reject before presenting,
+    ;; fencing or recording any write. Fills do not read a source.
+    (if (i32.and (i32.ne (local.get $name_ptr) (i32.const 0))
+          (i32.and (i32.ne (local.get $arg2) (i32.const 0))
+            (i32.eqz (i32.and (local.get $arg4) (i32.const 0x02000400)))))
+      (then
+        (if (call $dx_surface_source_locked (call $dx_from_this (local.get $arg2)) (local.get $arg3))
+          (then
+            (i32.store (global.get $reg_base) (i32.const 0x887601AE)) ;; DDERR_SURFACEBUSY
+            (i32.store offset=16 (global.get $reg_base)
+              (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28)))
+            (return)))))
     (call $host_dx_trace (i32.const 12) (call $dx_slot_of (local.get $dst_entry))
       (if (result i32) (local.get $arg2)
         (then (call $dx_slot_of (call $dx_from_this (local.get $arg2))))
@@ -5713,10 +6022,13 @@
     (if (i32.and (i32.eqz (local.get $arg2))
           (i32.eq (i32.and (local.get $arg4) (i32.const 0x02000400)) (i32.const 0x400)))
       (then (local.set $gps_fill (call $d3dim_gps_fill_begin (local.get $dst_entry)))))
-    (if (i32.eqz (local.get $gps_fill))
-      (then (call $d3dim_site_fence (local.get $dst_entry) (i32.const 3))))
-    (if (local.get $arg2) (then
-      (call $d3dim_site_fence (call $dx_from_this (local.get $arg2)) (i32.const 2))))
+    ;; A copy into a GPU target the stream can replay leaves the target on
+    ;; the GPU ($gps_blt: $d3dim_gps_blt_end after the CPU copy below).
+    (if (local.get $arg2)
+      (then (local.set $gps_blt (call $d3dim_blt_fence (local.get $dst_entry)
+        (call $dx_from_this (local.get $arg2)) (local.get $arg1) (local.get $arg3) (local.get $arg4))))
+      (else (if (i32.eqz (local.get $gps_fill))
+        (then (call $d3dim_site_fence (local.get $dst_entry) (i32.const 3))))))
     (local.set $dst_dib (load.field DxObject misc1 (local.get $dst_entry)))
     (local.set $dst_w (load.field DxObject width (local.get $dst_entry)))
     (local.set $dst_h (load.field DxObject height (local.get $dst_entry)))
@@ -5725,22 +6037,23 @@
     (call $dx_surf_note_write (local.get $dst_entry))
     (local.set $bps (i32.div_u (local.get $bpp) (i32.const 8)))
     (local.set $drblt_flags (local.get $arg4))
-    ;; HWND-backed clipping is enforced by the window compositor and stays on
-    ;; the bulk-copy path. Only an attached explicit RGNDATA list needs
-    ;; per-pixel membership checks inside the private surface framebuffer.
+    ;; Clip the surface writes themselves, including HWND-backed clippers.
+    ;; Refresh before each Blt: movement, resizing or retirement must take
+    ;; effect even when the caller never asks GetClipList for a new snapshot.
     (local.set $clipper (call $dx_surface_clipper_get (local.get $dst_entry)))
     (if (local.get $clipper)
       (then
         (local.set $clip_entry (call $dx_from_this (local.get $clipper)))
-        (if (i32.or
-              (i32.ne (load.field DxObject type (local.get $clip_entry)) (i32.const 10))
-              (i32.ne (load.field DxObject misc0 (local.get $clip_entry)) (i32.const 0)))
+        (if (i32.ne (load.field DxObject type (local.get $clip_entry)) (i32.const 10))
           (then (local.set $clip_entry (i32.const 0)))
           (else
-            (if (load.field DxObject misc1 (local.get $clip_entry))
-              (then (local.set $clip_data
-                (call $g2w (load.field DxObject misc1 (local.get $clip_entry)))))
-              (else (local.set $clip_entry (i32.const 0))))))))
+            (if (load.field DxObject misc0 (local.get $clip_entry))
+              (then (call $dx_clipper_refresh_hwnd (local.get $clip_entry)))
+              (else
+                (if (load.field DxObject misc1 (local.get $clip_entry))
+                  (then (local.set $clip_data
+                    (call $g2w (load.field DxObject misc1 (local.get $clip_entry)))))
+                  (else (local.set $clip_entry (i32.const 0))))))))))
     ;; Parse dest rect
     (if (local.get $arg1)
       (then
@@ -5757,6 +6070,32 @@
     ;; DDBLT_DEPTHFILL before each frame.
     (if (i32.and (local.get $drblt_flags) (i32.const 0x02000400))
       (then
+        ;; Fill has no source rectangle to trim, but must still intersect the
+        ;; surface bounds. Clamp endpoints before subtraction so signed RECT
+        ;; coordinates cannot wrap or write into pitch padding/adjacent rows.
+        ;; Retain the existing full-clear fast path only for an original full
+        ;; rectangle: clipping a fill must not newly clear its row padding.
+        (local.set $reverse
+          (i32.and
+            (i32.and (i32.eqz (local.get $dx)) (i32.eqz (local.get $dy)))
+            (i32.and (i32.eq (local.get $dw) (local.get $dst_w))
+                     (i32.eq (local.get $dh) (local.get $dst_h)))))
+        (local.set $clip (local.get $dst_w))
+        (local.set $col (local.get $dst_h))
+        (if (local.get $arg1)
+          (then
+            (local.set $clip (call $gl32 (i32.add (local.get $arg1) (i32.const 8))))
+            (local.set $col (call $gl32 (i32.add (local.get $arg1) (i32.const 12))))))
+        (if (i32.lt_s (local.get $dx) (i32.const 0)) (then (local.set $dx (i32.const 0))))
+        (if (i32.lt_s (local.get $dy) (i32.const 0)) (then (local.set $dy (i32.const 0))))
+        (if (i32.gt_s (local.get $dx) (local.get $dst_w)) (then (local.set $dx (local.get $dst_w))))
+        (if (i32.gt_s (local.get $dy) (local.get $dst_h)) (then (local.set $dy (local.get $dst_h))))
+        (if (i32.gt_s (local.get $clip) (local.get $dst_w)) (then (local.set $clip (local.get $dst_w))))
+        (if (i32.gt_s (local.get $col) (local.get $dst_h)) (then (local.set $col (local.get $dst_h))))
+        (if (i32.lt_s (local.get $clip) (local.get $dx)) (then (local.set $clip (local.get $dx))))
+        (if (i32.lt_s (local.get $col) (local.get $dy)) (then (local.set $col (local.get $dy))))
+        (local.set $dw (i32.sub (local.get $clip) (local.get $dx)))
+        (local.set $dh (i32.sub (local.get $col) (local.get $dy)))
         (call $dx_surf_clear_copy (local.get $dst_entry))
         (local.set $row (call $gl32 (i32.add
           (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))) ;; lpDDBltFx arg6
@@ -5769,7 +6108,7 @@
         (if (i32.and
               (i32.and
                 (i32.ne (local.get $dst_dib) (i32.const 0))
-                (i32.eqz (local.get $clip_entry)))
+                (i32.and (i32.eqz (local.get $clip_entry)) (local.get $reverse)))
               (i32.and
                 (i32.and (i32.eqz (local.get $row)) (i32.eqz (local.get $dx)))
                 (i32.and
@@ -5985,7 +6324,12 @@
                      (i32.eq (local.get $sh) (i32.const 32)))))
       (then (call $dx_cursor_save_background
         (local.get $dst_entry) (local.get $dx) (local.get $dy))))
-    (if (call $dx_blt_extended_keys (local.get $dst_entry) (local.get $src_entry) (local.get $drblt_flags))
+    ;; Stretch copies need the bounded coordinate sampler too: clipping must
+    ;; preserve the original source/destination ratio and skip surface padding.
+    (if (i32.or
+          (i32.or (i32.ne (local.get $dw) (local.get $sw))
+                  (i32.ne (local.get $dh) (local.get $sh)))
+          (call $dx_blt_extended_keys (local.get $dst_entry) (local.get $src_entry) (local.get $drblt_flags)))
       (then
         (local.set $col (call $dx_blt_range_copy
           (local.get $dst_entry) (local.get $src_entry) (local.get $src_dib) (local.get $src_pitch)
@@ -6159,6 +6503,10 @@
                 (br $ckblit_col)))
               (local.set $row (i32.add (local.get $row) (i32.const 1)))
               (br $ckblit_row)))
+            (if (local.get $gps_blt)
+              (then (call $d3dim_gps_blt_end (local.get $dst_entry) (local.get $src_entry)
+                (local.get $dx) (local.get $dy) (local.get $sx) (local.get $sy)
+                (local.get $dw) (local.get $dh) (i32.const 1))))
             ;; A primary copy may still contain a map-only intermediate frame.
             (if (i32.and (load.field DxObject flags (local.get $dst_entry)) (i32.const 1))
               (then
@@ -6327,6 +6675,11 @@
                 (br $str_col)))
               (local.set $row (i32.add (local.get $row) (i32.const 1)))
               (br $str_row)))))))
+    ;; Only an equal-size copy is accepted, so $sw/$sh never differ here.
+    (if (local.get $gps_blt)
+      (then (call $d3dim_gps_blt_end (local.get $dst_entry) (local.get $src_entry)
+        (local.get $dx) (local.get $dy) (local.get $sx) (local.get $sy)
+        (local.get $dw) (local.get $dh) (local.get $src_keyed))))
     (call $dx_surf_note_copy
       (local.get $dst_entry) (local.get $src_entry)
       (local.get $dx) (local.get $dy) (local.get $sx) (local.get $sy)
@@ -6537,7 +6890,38 @@
     (local $sx i32) (local $sy i32) (local $sw i32) (local $sh i32)
     (local $bps i32) (local $row i32) (local $trans i32)
     (local $reverse i32) (local $copy_row i32) (local $gpu i32)
+    ;; Reject unknown transfer bits before flip waits, GPU synchronization or
+    ;; write tracking can change either surface. BltFast has only key/wait bits.
+    (local.set $trans (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
+    (if (i32.and (local.get $trans) (i32.const 0xffffffcc))
+      (then
+        (i32.store (global.get $reg_base) (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS
+        (i32.store offset=16 (global.get $reg_base)
+          (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28)))
+        (return)))
     (local.set $dst_entry (call $dx_from_this (local.get $arg0)))
+    ;; As Blt: DDBLTFAST_WAIT (0x10, the Surface7 default unless
+    ;; DDBLTFAST_DONOTWAIT 0x20) on a destination behind a pending flip.
+    (if (i32.and (i32.ne (global.get $flip_pending) (i32.const 0))
+                 (i32.ne (local.get $name_ptr) (i32.const 0)))
+      (then
+        (if (call $flip_gate (load.field DxObject misc1 (local.get $dst_entry))
+              (call $dx_surface_wait_flag (local.get $arg0)
+                (i32.and (local.get $trans) (i32.const 0x10))
+                (i32.and (local.get $trans) (i32.const 0x20)))
+              (i32.const 28) (i32.const 6))
+          (then (return)))))
+    ;; As Blt, preserve flag/flip priorities and internal calls, but exclude
+    ;; locked source reads before GPU unpark, fences or destination writes.
+    (if (i32.and (i32.ne (local.get $name_ptr) (i32.const 0))
+                 (i32.ne (local.get $arg3) (i32.const 0)))
+      (then
+        (if (call $dx_surface_source_locked (call $dx_from_this (local.get $arg3)) (local.get $arg4))
+          (then
+            (i32.store (global.get $reg_base) (i32.const 0x887601AE)) ;; DDERR_SURFACEBUSY
+            (i32.store offset=16 (global.get $reg_base)
+              (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28)))
+            (return)))))
     ;; Either side may be a primary whose DIB holds a parked GPU frame.
     (call $d3dim_gpu_unpark (local.get $dst_entry))
     (if (local.get $arg3) (then (call $d3dim_gpu_unpark (call $dx_from_this (local.get $arg3)))))
@@ -6570,7 +6954,6 @@
     (local.set $src_full_w (load.field DxObject width (local.get $src_entry)))
     (local.set $src_full_h (load.field DxObject height (local.get $src_entry)))
     (local.set $src_pitch (load.field DxObject pitch (local.get $src_entry)))
-    (local.set $trans (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))) ;; dwTrans (6th arg)
     (call $host_dx_trace (i32.const 14) (call $dx_slot_of (local.get $dst_entry))
       (call $dx_slot_of (local.get $src_entry))
       (local.get $arg1) (local.get $arg2))
@@ -6854,7 +7237,7 @@
     (local $entry i32) (local $back_guest i32) (local $back_entry i32)
     (local $tmp_dib i32) (local $cursor i32) (local $next i32)
     (local $count i32) (local $steps i32) (local $target i32) (local $found i32)
-    (local $hr i32) (local $source_observed i32)
+    (local $hr i32) (local $source_observed i32) (local $flip_from i32) (local $locked i32)
     (local.set $entry (call $ddraw_surface_entry_checked (local.get $arg0)))
     (block $validated
       (if (i32.eqz (local.get $entry))
@@ -6871,6 +7254,8 @@
       ;; Validate the entire chain and target before changing any association.
       (local.set $cursor (local.get $entry))
       (block $chain_done (loop $chain
+        (if (call $dx_surface_locks (local.get $cursor))
+          (then (local.set $locked (i32.const 1))))
         (if (i32.eq (local.get $cursor) (local.get $target))
           (then (local.set $found (i32.const 1)) (local.set $steps (local.get $count))))
         (local.set $count (i32.add (local.get $count) (i32.const 1)))
@@ -6890,45 +7275,40 @@
       (if (i32.lt_u (local.get $count) (i32.const 2))
         (then (local.set $hr (i32.const 0x88760246)) (br $validated)))
       (if (i32.and (i32.ne (local.get $arg1) (i32.const 0)) (i32.eqz (local.get $found)))
-        (then (local.set $hr (i32.const 0x80070057)))))
+        (then (local.set $hr (i32.const 0x80070057)) (br $validated)))
+      ;; Every member's backing moves, including with a TargetOverride.
+      ;; Refuse before the vblank gate, fences, GPU queue or presentation.
+      ;; WAIT retries WASSTILLDRAWING, not a held application Lock.
+      (if (local.get $locked)
+        (then (local.set $hr (i32.const 0x887601AE))))) ;; DDERR_SURFACEBUSY
     (if (local.get $hr)
       (then
         (i32.store offset=0 (global.get $reg_base) (local.get $hr))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
         (return)))
-    ;; Real hardware Flip blocks until the retrace unless DDFLIP_NOVSYNC
-    ;; (0x00000008) is set. Ours does not, by default: making every Flip wait
-    ;; changes the pacing of every Flip-presenting game in the corpus at once,
-    ;; and the acceptance case for vsync (DX-Ball) does not need it -- it takes
-    ;; its Flip path off the WaitForVerticalBlank calibration alone. So this is
-    ;; opt-in ($dx_flip_vsync, --flip-vsync) until each of those games has been
-    ;; measured with it on. The park has to happen BEFORE any of the work
-    ;; below, because the handler re-runs from the top on resume.
-    (if (i32.and (i32.ne (global.get $dx_flip_vsync) (i32.const 0))
-                 (i32.eqz (i32.and (local.get $arg2) (i32.const 0x00000008))))
+    ;; Vertical sync ($dx_flip_vsync, see $flip_gate). A flip still pending
+    ;; from the previous call holds this one off: park (DDFLIP_WAIT 0x1, or a
+    ;; Surface7 without DDFLIP_DONOTWAIT 0x20) or DDERR_WASSTILLDRAWING. This
+    ;; holds for DDFLIP_NOVSYNC (0x8) too -- the driver checks the flip in
+    ;; flight before it looks at the new flip's flags -- but a NOVSYNC flip
+    ;; takes effect at once and leaves nothing pending. The gate runs BEFORE
+    ;; any of the work below, because a parked handler re-runs from the top.
+    (if (global.get $dx_flip_vsync)
       (then
-        (if (i32.eqz (call $vblank_wait_elapsed))
-          (then
-            ;; DDFLIP_DONOTWAIT (0x00000020): the caller explicitly asked not
-            ;; to be blocked, so tell it the flip is still outstanding instead
-            ;; of parking. Its retry loop comes back and eventually finds the
-            ;; boundary passed.
-            (if (i32.and (local.get $arg2) (i32.const 0x00000020))
-              (then
-                (i32.store offset=0 (global.get $reg_base) (i32.const 0x8876021C)) ;; DDERR_WASSTILLDRAWING
-                (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
-                (return)))
-            (call $vblank_block)
-            (return)))
-        (global.set $vblank_wait_active (i32.const 0))))
+        (if (call $flip_gate (i32.const 0)
+              (call $dx_surface_wait_flag (local.get $arg0)
+                (i32.and (local.get $arg2) (i32.const 0x00000001))
+                (i32.and (local.get $arg2) (i32.const 0x00000020)))
+              (i32.const 16) (i32.const 4))
+          (then (return)))))
     (local.set $entry (call $dx_from_this (local.get $arg0)))
     (local.set $back_guest (load.field DxObject misc0 (local.get $entry)))
-    ;; With a render Worker still drawing this frame, queue the swap behind
-    ;; those draws and return: the guest simulates the next frame while this
-    ;; one rasterizes. The present waits for the next fence, and a second
-    ;; Flip fences first, so at most one frame is ever in flight.
-    (if (i32.and (i32.eq (local.get $count) (i32.const 2))
-                 (i32.eq (local.get $steps) (i32.const 1)))
+    ;; The memory leaving the screen, recorded before either path rotates it.
+    (local.set $flip_from (load.field DxObject misc1 (local.get $entry)))
+    ;; With GPU draws outstanding, the GPU stream rotates the chain and
+    ;; presents the new front from GPU memory (any chain length; a
+    ;; TargetOverride that skips members keeps the CPU path).
+    (if (i32.eq (local.get $steps) (i32.const 1))
       (then
         (local.set $back_entry (call $dx_from_this (local.get $back_guest)))
         (if (call $d3dim_worker_try_flip (local.get $entry) (local.get $back_entry))
@@ -6937,7 +7317,7 @@
               (call $dx_slot_of (local.get $back_entry))
               (load.field DxObject misc1 (local.get $back_entry))
               (load.field DxObject misc1 (local.get $entry)))
-            (call $present_frame_end)
+            (call $flip_frame_end (local.get $flip_from) (local.get $arg2))
             (i32.store offset=0 (global.get $reg_base) (i32.const 0))
             (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
             (return)))))
@@ -6951,9 +7331,9 @@
         (local.set $source_observed (call $host_gpu_gl_call (i32.const 0x20008)
           (local.get $entry) (local.get $back_entry)))
         ;; A Flip rotates memory associations, not COM identities or role caps.
-        ;; TargetOverride rotates by its distance from the front. Two members
-        ;; still swap exactly as before; larger chains fence the two-surface
-        ;; worker fast path and rotate every member here.
+        ;; TargetOverride rotates by its distance from the front. $d3g_flip
+        ;; rotates the same way for one step; this is the path for everything
+        ;; it declines (no GPU draws pending, a skipping TargetOverride, ...).
         (block $rotated (loop $rotate
           (br_if $rotated (i32.eqz (local.get $steps)))
           (local.set $tmp_dib (load.field DxObject misc1 (local.get $entry)))
@@ -6978,13 +7358,38 @@
         (if (local.get $source_observed)
           (then (call $d3dim_synchronous_flip_present (local.get $entry) (local.get $back_entry)))
           (else (call $dx_present (local.get $entry))))
-        (call $present_frame_end)))
+        (call $flip_frame_end (local.get $flip_from) (local.get $arg2))))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16))))
 
   ;; GetAttachedSurface(this, lpDDSCaps, lplpDDAttachedSurface)
   ;; Resolve only wrappers this runtime actually owns, without dx_from_this's
   ;; invalid-slot clamp (which can alias an unrelated live object in slot 0).
+  ;; Same registered-wrapper validation for the DuplicateSurface receiver.
+  (func $ddraw_entry_checked (param $this i32) (result i32)
+    (local $offset i32) (local $wa i32) (local $slot i32) (local $entry i32)
+    (local.set $offset (i32.sub (local.get $this) (call $w2g (global.get $COM_WRAPPERS))))
+    (if (i32.lt_u (local.get $offset) (global.get $COM_WRAPPERS_SIZE))
+      (then (local.set $wa (i32.add (global.get $COM_WRAPPERS) (local.get $offset))))
+      (else
+        (local.set $offset (i32.sub (local.get $this) (call $w2g (global.get $COM_WRAPPERS_AUX))))
+        (if (i32.ge_u (local.get $offset) (global.get $COM_WRAPPERS_AUX_SIZE))
+          (then (return (i32.const 0))))
+        (if (i32.ge_u (i32.shr_u (local.get $offset) (i32.const 3))
+              (i32.load (global.get $COM_AUX_NEXT_SHARED)))
+          (then (return (i32.const 0))))
+        (local.set $wa (i32.add (global.get $COM_WRAPPERS_AUX) (local.get $offset)))))
+    (if (i32.and (local.get $offset) (i32.const 7)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.load (local.get $wa))) (then (return (i32.const 0))))
+    (local.set $slot (i32.load offset=4 (local.get $wa)))
+    (if (i32.ge_u (local.get $slot) (global.get $DX_MAX)) (then (return (i32.const 0))))
+    (local.set $entry (i32.add (global.get $DX_OBJECTS) (i32.shl (local.get $slot) (i32.const 5))))
+    (if (i32.ne (load.field DxObject type (local.get $entry)) (i32.const 1))
+      (then (return (i32.const 0))))
+    (if (i32.le_s (load.field DxObject refcount (local.get $entry)) (i32.const 0))
+      (then (return (i32.const 0))))
+    (local.get $entry))
+
   (func $ddraw_surface_entry_checked (param $this i32) (result i32)
     (local $offset i32) (local $wa i32) (local $slot i32) (local $entry i32)
     (local.set $offset (i32.sub (local.get $this) (call $w2g (global.get $COM_WRAPPERS))))
@@ -7215,13 +7620,19 @@
   ;; reference to the surface's current clipper.
   (func $handle_IDirectDrawSurface_GetClipper (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $entry i32) (local $clipper i32)
-    (local.set $entry (call $dx_from_this (local.get $arg0)))
-    (if (i32.ne (load.field DxObject type (local.get $entry)) (i32.const 2))
+    (local.set $entry (call $ddraw_surface_entry_checked (local.get $arg0)))
+    (if (i32.eqz (local.get $entry))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 0x88760082)) ;; DDERR_INVALIDOBJECT
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
         (return)))
-    (if (i32.eqz (local.get $arg1))
+    ;; Validate all four output bytes before clearing the pointer or retaining
+    ;; the clipper. Mapped split pages remain supported by gs32. Malformed
+    ;; guest spans fail atomically without raising an unmapped access fault.
+    (if (i32.or
+          (i32.or (i32.eqz (local.get $arg1)) (i32.gt_u (local.get $arg1) (i32.const -4)))
+          (i32.or (i32.eqz (call $guest_addr_mapped (local.get $arg1)))
+            (i32.eqz (call $guest_addr_mapped (i32.add (local.get $arg1) (i32.const 3))))))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
@@ -7241,7 +7652,20 @@
   ;; GetColorKey(this, dwFlags, lpDDColorKey)
   (func $handle_IDirectDrawSurface_GetColorKey (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $entry i32) (local $keys i32) (local $found i32) (local $low i32) (local $high i32)
-    (local.set $entry (call $dx_from_this (local.get $arg0)))
+    (local.set $entry (call $ddraw_surface_entry_checked (local.get $arg0)))
+    (if (i32.eqz (local.get $entry)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x88760082)) ;; DDERR_INVALIDOBJECT
+      (i32.store offset=16 (global.get $reg_base)
+        (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
+      (return)))
+    ;; Emulator safety policy: validate the entire DDCOLORKEY before either
+    ;; store, even when no key is set. gs32 handles noncontiguous mapped pages;
+    ;; partial, unmapped and wrapping outputs must not write or raise a fault.
+    (if (i32.eqz (call $vbdd_guest_span_mapped (local.get $arg2) (i32.const 8))) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS
+      (i32.store offset=16 (global.get $reg_base)
+        (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
+      (return)))
     (if (i32.or (i32.eqz (local.get $arg2))
           (i32.and (i32.ne (local.get $arg1) (i32.const 8)) (i32.ne (local.get $arg1) (i32.const 2))))
       (then
@@ -7278,9 +7702,35 @@
   ;; GetDC(this, lphDC) — return a synthetic HDC for GDI operations on the surface
   ;; HDC = 0x200000 + slot_index (unique range, doesn't conflict with hwnd-based DCs)
   (func $handle_IDirectDrawSurface_GetDC (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $entry i32) (local $slot i32) (local $hdc i32)
+    (local $entry i32) (local $slot i32) (local $hdc i32) (local $state i32) (local $record i32)
+    (local.set $entry (call $ddraw_surface_entry_checked (local.get $arg0)))
+    (if (i32.eqz (local.get $entry)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x88760082)) ;; DDERR_INVALIDOBJECT
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    ;; Validate the complete HDC output before allocating a lock or changing
+    ;; GPU/GDI ownership. gs32 supports mapped split pages, but a missing page
+    ;; must fail without a guest access fault or a partially written handle.
+    (if (i32.or
+          (i32.or (i32.eqz (local.get $arg1)) (i32.gt_u (local.get $arg1) (i32.const -4)))
+          (i32.or (i32.eqz (call $guest_addr_mapped (local.get $arg1)))
+            (i32.eqz (call $guest_addr_mapped (i32.add (local.get $arg1) (i32.const 3)))))) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
     ;; GDI reads and writes the surface bits directly.
-    (local.set $entry (call $dx_from_this (local.get $arg0)))
+    ;; GetDC's internal whole-surface lock is shared by every COM view.
+    ;; Refuse repeated acquisition before touching GPU/GDI ownership.
+    (if (call $dx_surface_dc_record (local.get $entry)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x8876026C)) ;; DCALREADYCREATED
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    (local.set $state (call $vbdd_draw_state_ensure (local.get $entry)))
+    (if (local.get $state) (then (local.set $record (call $heap_alloc (i32.const 28)))))
+    (if (i32.eqz (local.get $record)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x88760096)) ;; GENERIC
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
     ;; A GPU target is opened deferred when it can be: GDI's own accesses
     ;; then decide whether its GPU-only pixels are read back at all.
     (if (i32.eqz (call $d3dim_gps_getdc_defer (local.get $entry)))
@@ -7292,14 +7742,31 @@
     (local.set $hdc (i32.add (i32.const 0x200000) (local.get $slot)))
     (if (call $gdi_dx_dc_bind (local.get $hdc))
       (then
+        (call $gs32 (local.get $record) (i32.load offset=32 (local.get $state)))
+        (call $gs32 (i32.add (local.get $record) (i32.const 4)) (local.get $hdc))
+        (call $gs32 (i32.add (local.get $record) (i32.const 8)) (i32.const 2)) ;; DC whole lock
+        (i32.store offset=32 (local.get $state) (local.get $record))
         (call $gs32 (local.get $arg1) (local.get $hdc))
         (i32.store offset=0 (global.get $reg_base) (i32.const 0))) ;; DD_OK
-      (else (i32.store offset=0 (global.get $reg_base) (i32.const 0x88760096)))) ;; DDERR_GENERIC
+      (else
+        (call $heap_free (local.get $record))
+        (i32.store offset=0 (global.get $reg_base) (i32.const 0x88760096)))) ;; DDERR_GENERIC
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
-  ;; GetFlipStatus — always DD_OK
+  ;; GetFlipStatus(this, dwFlags): DDGFS_CANFLIP (1) "could a Flip be issued
+  ;; now", DDGFS_ISFLIPDONE (2) "has the last Flip completed". Both are the
+  ;; same question of the pending flip ($flip_gate): DD_OK, or
+  ;; DDERR_WASSTILLDRAWING while it waits for its vertical blank. Never parks.
   (func $handle_IDirectDrawSurface_GetFlipStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (i32.store offset=0 (global.get $reg_base) (i32.const 0))
+    (i32.store offset=0 (global.get $reg_base)
+      (if (result i32) (i32.or (i32.eqz (local.get $arg1))
+                               (i32.ne (i32.and (local.get $arg1) (i32.const -4)) (i32.const 0)))
+        (then (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS: exactly one flag is required
+        (else
+          (if (result i32) (i32.eq (local.get $arg1) (i32.const 3))
+            (then (i32.const 0x80070057))
+            (else
+              (select (i32.const 0) (i32.const 0x8876021C) (call $flip_pending_done)))))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
   (func $handle_IDirectDrawSurface_GetOverlayPosition (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
@@ -7313,6 +7780,16 @@
     ;; An attached palette is an owned COM object, not a fresh wrapper.
     (if (i32.eqz (call $ddraw_surface_entry_checked (local.get $arg0))) (then
       (i32.store (global.get $reg_base) (i32.const 0x80070057))
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    ;; GetPalette documents DDERR_INVALIDPARAMS. Validate all four output
+    ;; bytes before AddRef or fallback allocation; gs32 handles mapped split
+    ;; pages without requiring contiguous physical backing.
+    (if (i32.or
+          (i32.or (i32.eqz (local.get $arg1)) (i32.gt_u (local.get $arg1) (i32.const -4)))
+          (i32.or (i32.eqz (call $guest_addr_mapped (local.get $arg1)))
+            (i32.eqz (call $guest_addr_mapped (i32.add (local.get $arg1) (i32.const 3)))))) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS
       (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
       (return)))
     (local.set $obj_guest (call $dx_surf_pal_object (call $dx_from_this (local.get $arg0))))
@@ -7432,28 +7909,69 @@
 
   ;; GetPixelFormat(this, lpDDPixelFormat)
   (func $handle_IDirectDrawSurface_GetPixelFormat (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $entry i32) (local $bpp i32)
-    (local.set $entry (call $dx_from_this (local.get $arg0)))
-    (local.set $bpp (call $dx_display_bpp_get))
-    (if (local.get $entry)
-      (then (local.set $bpp (i32.and (i32.load (i32.add (local.get $entry) (i32.const 16))) (i32.const 0xFFFF)))))
-    (if (i32.eqz (local.get $bpp)) (then (local.set $bpp (i32.const 16))))
-    (if (local.get $entry)
-      (then (call $dx_fill_surface_pixel_format (call $g2w (local.get $arg1)) (local.get $entry)))
-      (else (call $dx_fill_pixel_format (call $g2w (local.get $arg1)) (local.get $bpp))))
+    (local $entry i32) (local $wa i32) (local $fmt i32)
+    (local.set $entry (call $ddraw_surface_entry_checked (local.get $arg0)))
+    (if (i32.eqz (local.get $entry)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x88760082)) ;; DDERR_INVALIDOBJECT
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    ;; DDPIXELFORMAT.dwSize is caller-initialized to sizeof(DDPIXELFORMAT).
+    ;; Validate every byte before even reading it: short, unmapped and wrapping
+    ;; buffers must fail without a partial write or a strict translation fault.
+    ;; Shared heap storage is checked by the authority during guest-span reads,
+    ;; not represented in the process-local page map.
+    (if (i32.eqz (i32.or (call $shared_heap_address (local.get $arg1))
+          (call $vbdd_guest_span_mapped (local.get $arg1) (i32.const 32)))) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057)) ;; DDERR_INVALIDPARAMS
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    (if (i32.ne (call $gl32 (local.get $arg1)) (i32.const 32)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057))
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    ;; Adjacent guest pages need not have adjacent physical backing. Gather a
+    ;; split struct and scatter it back through guest stores, balancing scratch.
+    (local.set $wa (call $guest_span_in (local.get $arg1) (i32.const 32)))
+    (call $dx_fill_surface_pixel_format (local.get $wa) (local.get $entry))
+    ;; Match the FOURCC representation already used by GetSurfaceDesc/Lock.
+    (local.set $fmt (call $dx_surf_fmt_get (local.get $entry)))
+    (if (call $dx_fmt_is_dxt (local.get $fmt)) (then
+      (call $zero_memory (i32.add (local.get $wa) (i32.const 4)) (i32.const 28))
+      (i32.store offset=4 (local.get $wa) (i32.const 4)) ;; DDPF_FOURCC
+      (i32.store offset=8 (local.get $wa)
+        (i32.add (i32.const 0x31545844)
+          (i32.shl (i32.sub (local.get $fmt) (i32.const 7)) (i32.const 24))))))
+    (call $guest_span_writeback (local.get $arg1) (local.get $wa) (i32.const 32))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
   ;; GetSurfaceDesc(this, lpDDSD)
   (func $handle_IDirectDrawSurface_GetSurfaceDesc (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $entry i32) (local $wa i32)
-    (if (i32.eqz (call $dx_surface_desc_valid (local.get $arg0) (local.get $arg1))) (then
+    (local $entry i32) (local $wa i32) (local $size i32)
+    ;; Resolve only registered live surface wrappers before reading this or
+    ;; selecting its native ABI (Surface1/2/3: 108; Surface4/7: 124).
+    (local.set $entry (call $ddraw_surface_entry_checked (local.get $arg0)))
+    (if (i32.eqz (local.get $entry)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x88760082)) ;; DDERR_INVALIDOBJECT
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    (local.set $size (call $dx_native_desc_size (local.get $arg0)))
+    ;; Validate the entire output before reading dwSize or writing any byte.
+    ;; The span check rejects NULL, partial mappings and address wrap without
+    ;; invoking a faulting guest load, even with strict translation enabled.
+    (if (i32.eqz (call $vbdd_guest_span_mapped (local.get $arg1) (local.get $size))) (then
       (i32.store (global.get $reg_base) (i32.const 0x80070057))
       (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
       (return)))
-    (local.set $entry (call $dx_from_this (local.get $arg0)))
-    (local.set $wa (call $g2w (local.get $arg1)))
-    (call $dx_fill_surface_desc_native (local.get $wa) (local.get $entry) (call $dx_native_desc_size (local.get $arg0)))
+    (if (i32.ne (call $gl32 (local.get $arg1)) (local.get $size)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057))
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    ;; Adjacent guest pages can have separate physical backing. Gather/scatter
+    ;; through the same balanced scratch path used by GetPixelFormat.
+    (local.set $wa (call $guest_span_in (local.get $arg1) (local.get $size)))
+    (call $dx_fill_surface_desc_native (local.get $wa) (local.get $entry) (local.get $size))
+    (call $guest_span_writeback (local.get $arg1) (local.get $wa) (local.get $size))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
@@ -7481,7 +7999,7 @@
   (func $handle_IDirectDrawSurface_Lock (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $entry i32) (local $wa i32) (local $dib_wa i32) (local $dib_guest i32)
     (local $left i32) (local $top i32) (local $bpp i32)
-    (local $right i32) (local $bottom i32)
+    (local $right i32) (local $bottom i32) (local $record i32) (local $state i32)
     (if (i32.eqz (call $dx_surface_desc_valid (local.get $arg0) (local.get $arg2))) (then
       (i32.store (global.get $reg_base) (i32.const 0x80070057))
       (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
@@ -7508,6 +8026,27 @@
           (i32.store (global.get $reg_base) (i32.const 0x80070057))
           (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
           (return)))))))
+    ;; The old front buffer of a pending flip is still being scanned out
+    ;; ($flip_gate): DDLOCK_WAIT (0x1, the Surface7 default unless
+    ;; DDLOCK_DONOTWAIT 0x4000) parks, otherwise DDERR_WASSTILLDRAWING.
+    ;; Internal callers (name_ptr 0) are not guest calls and cannot park.
+    (if (i32.and (i32.ne (global.get $flip_pending) (i32.const 0))
+                 (i32.ne (local.get $name_ptr) (i32.const 0)))
+      (then
+        (if (call $flip_gate (load.field DxObject misc1 (local.get $entry))
+              (call $dx_surface_wait_flag (local.get $arg0)
+                (i32.and (local.get $arg3) (i32.const 0x00000001))
+                (i32.and (local.get $arg3) (i32.const 0x00004000)))
+              (i32.const 24) (i32.const 5))
+          (then (return)))))
+    ;; Allocate the pairing record before any fence or descriptor write.
+    ;; Multiple successful rectangle locks remain independently held.
+    (local.set $state (call $vbdd_draw_state_ensure (local.get $entry)))
+    (if (local.get $state) (then (local.set $record (call $heap_alloc (i32.const 28)))))
+    (if (i32.eqz (local.get $record)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x8007000E))
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
+      (return)))
     (call $host_dx_trace (i32.const 1) (call $dx_slot_of (local.get $entry))
       (load.field DxObject flags (local.get $entry))
       (load.field DxObject misc1 (local.get $entry))
@@ -7516,13 +8055,10 @@
     (call $d3dim_lock_fence (local.get $entry))
     (global.set $d3dim_fence_site (i32.const 0))
     (local.set $wa (call $g2w (local.get $arg2)))
-    ;; Fill DDSURFACEDESC
-    (call $zero_memory (local.get $wa) (call $dx_native_desc_size (local.get $arg0)))
-    (i32.store (local.get $wa) (call $dx_native_desc_size (local.get $arg0)))
-    (i32.store (i32.add (local.get $wa) (i32.const 4)) (i32.const 0x100F))
-    (i32.store (i32.add (local.get $wa) (i32.const 8)) (load.field DxObject height (local.get $entry)))
-    (i32.store (i32.add (local.get $wa) (i32.const 12)) (load.field DxObject width (local.get $entry)))
-    (i32.store (i32.add (local.get $wa) (i32.const 16)) (load.field DxObject pitch (local.get $entry)))
+    ;; Describe the same surface as GetSurfaceDesc, including the front's
+    ;; back-buffer count. Only the locked pixel pointer is Lock-specific.
+    (call $dx_fill_surface_desc_native (local.get $wa) (local.get $entry)
+      (call $dx_native_desc_size (local.get $arg0)))
     ;; lpSurface points at the upper-left pixel of lpDestRect, while lPitch
     ;; remains the full surface stride. Callers can therefore treat (0,0) as
     ;; the requested rectangle's origin without losing the parent pitch.
@@ -7542,9 +8078,15 @@
               (i32.div_u (i32.mul (local.get $left) (local.get $bpp))
                          (i32.const 8)))))))
     (i32.store (i32.add (local.get $wa) (i32.const 36)) (local.get $dib_guest))
-    (call $dx_fill_surface_pixel_format (i32.add (local.get $wa) (i32.const 72)) (local.get $entry))
-    (i32.store offset=104 (local.get $wa) (i32.load (call $dx_surf_meta_ptr (local.get $entry))))
-    (call $dx_dxt_fix_desc (local.get $wa) (local.get $entry))
+    (call $gs32 (local.get $record) (i32.load offset=32 (local.get $state)))
+    (call $gs32 (i32.add (local.get $record) (i32.const 4)) (local.get $dib_guest))
+    (call $gs32 (i32.add (local.get $record) (i32.const 8)) (i32.eqz (local.get $arg1)))
+    (if (local.get $arg1) (then
+      (call $gs32 (i32.add (local.get $record) (i32.const 12)) (call $gl32 (local.get $arg1)))
+      (call $gs32 (i32.add (local.get $record) (i32.const 16)) (call $gl32 (i32.add (local.get $arg1) (i32.const 4))))
+      (call $gs32 (i32.add (local.get $record) (i32.const 20)) (call $gl32 (i32.add (local.get $arg1) (i32.const 8))))
+      (call $gs32 (i32.add (local.get $record) (i32.const 24)) (call $gl32 (i32.add (local.get $arg1) (i32.const 12))))))
+    (i32.store offset=32 (local.get $state) (local.get $record))
     (global.set $present_lock_whole
       (select (local.get $entry) (i32.const 0)
         (i32.and (i32.eqz (local.get $arg1))
@@ -7556,15 +8098,26 @@
   ;; WAT has already written
   ;; GDI output directly into the surface's native DIB.
   (func $handle_IDirectDrawSurface_ReleaseDC (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $entry i32) (local $slot i32)
-    (call $d3dim_gpu_barrier)
+    (local $entry i32) (local $slot i32) (local $record i32)
     (local.set $entry (call $dx_from_this (local.get $arg0)))
+    (local.set $record (call $dx_surface_dc_record (local.get $entry)))
+    ;; A foreign HDC must not release another surface's GDI state or lock.
+    (if (i32.eqz (local.get $record)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057))
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    (if (i32.ne (call $gl32 (i32.add (local.get $record) (i32.const 4))) (local.get $arg1)) (then
+      (i32.store (global.get $reg_base) (i32.const 0x80070057))
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
+    (call $d3dim_gpu_barrier)
     (local.set $slot (call $dx_slot_of (local.get $entry)))
     ;; A deferred DC uploads what GDI wrote; the frame stays GPU-owned, so a
     ;; following Flip can still be a GPU Flip.
     (if (call $d3dim_gps_releasedc (local.get $entry))
       (then (global.set $d3dim_worker_pending (i32.const 1))))
     (call $gdi_dx_dc_release (local.get $arg1))
+    (drop (call $dx_surface_unlock_pair (local.get $entry) (local.get $arg0) (local.get $arg1) (i32.const 1)))
     ;; If primary, present on ReleaseDC (mirrors Unlock). Apps like ddex2
     ;; draw via GetDC/StretchBlt/ReleaseDC without ever calling Lock/Unlock,
     ;; so without this the DIB update never reaches the screen.
@@ -7746,11 +8299,11 @@
       (if (i32.and (load.field DxObject flags (local.get $surf_entry)) (i32.const 1)) (then
         (call $dx_primary_pal_set (local.get $pal_wa))
         (if (local.get $pal_entry) (then
-          (call $dx_sync_indexed_desktop_palette (local.get $pal_entry))
-          ;; Rebinding changes displayed colors even when the indexed DIB is
-          ;; unchanged. Refresh the host's retained canvas just as SetEntries
-          ;; does; offscreen attachments and same-object binds stay idle.
-          (call $dx_present (local.get $surf_entry))))))
+          (call $dx_sync_indexed_desktop_palette (local.get $pal_entry))))
+        ;; Rebinding or detaching changes displayed colors even when the
+        ;; indexed DIB is unchanged. Refresh the retained canvas before the
+        ;; old attachment is released; offscreen and same-object binds stay idle.
+        (call $dx_present (local.get $surf_entry))))
       (if (local.get $old) (then
         (drop (call $dx_palette_release_ref (call $dx_from_this (local.get $old))))))))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
@@ -7758,8 +8311,13 @@
 
   ;; Unlock(this, lpRect)
   (func $handle_IDirectDrawSurface_Unlock (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $entry i32)
+    (local $entry i32) (local $hr i32)
     (local.set $entry (call $dx_from_this (local.get $arg0)))
+    (local.set $hr (call $dx_surface_unlock_pair (local.get $entry) (local.get $arg0) (local.get $arg1) (i32.const 0)))
+    (if (local.get $hr) (then
+      (i32.store (global.get $reg_base) (local.get $hr))
+      (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+      (return)))
     (call $host_dx_trace (i32.const 2) (call $dx_slot_of (local.get $entry))
       (load.field DxObject flags (local.get $entry))
       (load.field DxObject misc1 (local.get $entry))
@@ -7866,6 +8424,15 @@
         (if (i32.and (local.get $flags) (i32.const 0x00000800))
           (then
             (local.set $pixels (i32.load offset=36 (local.get $desc)))
+            (if (i32.ne (local.get $pixels)
+                  (select (call $w2g (load.field DxObject misc1 (local.get $entry))) (i32.const 0)
+                    (load.field DxObject misc1 (local.get $entry)))) (then
+              ;; SetSurfaceDesc installs caller-owned memory. Retire the old
+              ;; allocation through the same shared lifetime path as Release.
+              (call $dx_surface_storage_detach (local.get $entry))
+              (store.field DxObject flags (local.get $entry)
+                (i32.or (i32.and (load.field DxObject flags (local.get $entry)) (i32.const -1025))
+                  (i32.const 0x200)))))
             (store.field.memarg DxObject misc1 (local.get $entry) (if (result i32) (local.get $pixels)
                 (then (call $g2w (local.get $pixels)))
                 (else (i32.const 0))))))))
@@ -9133,12 +9700,14 @@
         (return)))
     (local.set $out_wa
       (call $g2w_affine_span (local.get $arg1) (i32.const 4)))
-    (if (i32.eq (local.get $out_wa) (global.get $NULL_SENTINEL))
+    ;; Shared DWORDs belong to the heap authority, not a linear span.
+    (if (i32.and (i32.eqz (call $shared_heap_address (local.get $arg1)))
+          (i32.eq (local.get $out_wa) (global.get $NULL_SENTINEL)))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 0x80070057)) ;; DSERR_INVALIDPARAM
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
         (return)))
-    (i32.store (local.get $out_wa) (i32.sub (local.get $state) (i32.const 1)))
+    (call $gs32 (local.get $arg1) (i32.sub (local.get $state) (i32.const 1)))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
@@ -9603,7 +10172,7 @@
   ;; that format and derives its DMA interval from nAvgBytesPerSec; returning
   ;; the old zero-filled stub made MSS32 divide by zero during startup.
   (func $handle_IDirectSoundBuffer_GetFormat (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $entry i32) (local $wa i32) (local $channels i32)
+    (local $entry i32) (local $channels i32)
     (local $bits i32) (local $rate i32) (local $align i32)
     (local.set $entry (call $dx_from_this (local.get $arg0)))
     (if (local.get $arg3) (then (call $gs32 (local.get $arg3) (i32.const 18))))
@@ -9627,16 +10196,15 @@
     (local.set $rate (load.field DxObject misc2 (local.get $entry)))
     (local.set $align
       (i32.div_u (i32.mul (local.get $channels) (local.get $bits)) (i32.const 8)))
-    (local.set $wa (call $g2w (local.get $arg1)))
-    (call $zero_memory (local.get $wa) (i32.const 18))
-    (i32.store16 (local.get $wa) (i32.const 1)) ;; WAVE_FORMAT_PCM
-    (i32.store16 (i32.add (local.get $wa) (i32.const 2)) (local.get $channels))
-    (i32.store (i32.add (local.get $wa) (i32.const 4)) (local.get $rate))
-    (i32.store (i32.add (local.get $wa) (i32.const 8))
+    ;; Caller output may belong to a HEAP_SHARED allocation, not linear memory.
+    (call $gs16 (local.get $arg1) (i32.const 1)) ;; WAVE_FORMAT_PCM
+    (call $gs16 (i32.add (local.get $arg1) (i32.const 2)) (local.get $channels))
+    (call $gs32 (i32.add (local.get $arg1) (i32.const 4)) (local.get $rate))
+    (call $gs32 (i32.add (local.get $arg1) (i32.const 8))
       (i32.mul (local.get $rate) (local.get $align))) ;; nAvgBytesPerSec
-    (i32.store16 (i32.add (local.get $wa) (i32.const 12)) (local.get $align))
-    (i32.store16 (i32.add (local.get $wa) (i32.const 14)) (local.get $bits))
-    ;; cbSize remains zero for PCM.
+    (call $gs16 (i32.add (local.get $arg1) (i32.const 12)) (local.get $align))
+    (call $gs16 (i32.add (local.get $arg1) (i32.const 14)) (local.get $bits))
+    (call $gs16 (i32.add (local.get $arg1) (i32.const 16)) (i32.const 0)) ;; PCM cbSize
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))))
 
@@ -9734,6 +10302,10 @@
           (then
             (if (i32.eqz (call $host_voice_is_playing (local.get $handle)))
               (then
+                ;; Freeze the completed cursor before clearing PLAYING: the
+                ;; shared cursor otherwise falls back to the snapshot origin.
+                (i32.store offset=12 (call $dx_surf_state_ptr (local.get $entry))
+                  (call $dsbuf_cursor (local.get $entry) (i32.const 0)))
                 ;; DSBSTATUS_PLAYING=0x1, DSBSTATUS_LOOPING=0x4.
                 (local.set $flags (i32.and (local.get $flags) (i32.const 0xFFFFFFFA)))
                 (store.field DxObject flags (local.get $entry) (local.get $flags))))))))
@@ -9820,6 +10392,14 @@
   (func $handle_IDirectSoundBuffer_Play (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $entry i32) (local $handle i32) (local $dib_wa i32) (local $buf_size i32)
     (local $state i32) (local $loop i32) (local $start i32)
+    ;; Reject undefined DSBPLAY bits before opening a voice or changing live
+    ;; playback. Keep all six defined bits, including Buffer8 voice management.
+    (if (i32.ne (i32.and (local.get $arg3) (i32.const 0xFFFFFFC0)) (i32.const 0))
+      (then
+        (i32.store offset=0 (global.get $reg_base) (i32.const 0x80070057)) ;; DSERR_INVALIDPARAM
+        (i32.store offset=16 (global.get $reg_base)
+          (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
+        (return)))
     (local.set $entry (call $dx_from_this (local.get $arg0)))
     (local.set $state (call $dx_surf_state_ptr (local.get $entry)))
     (local.set $dib_wa (load.field DxObject misc1 (local.get $entry)))
@@ -10068,6 +10648,7 @@
   ;; play cursor. Host loop mode 2 is internal and distinct from DSBPLAY_LOOPING.
   (func $handle_IDirectSoundBuffer_Unlock (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $entry i32) (local $handle i32) (local $dib_wa i32) (local $buf_size i32)
+    (local $offset i32)
     (local.set $entry (call $dx_from_this (local.get $arg0)))
     (local.set $handle (load.field DxObject misc0 (local.get $entry)))
     (local.set $dib_wa (load.field DxObject misc1 (local.get $entry)))
@@ -10079,9 +10660,29 @@
             (i32.and (i32.ne (local.get $dib_wa) (i32.const 0))
               (i32.ne (local.get $buf_size) (i32.const 0)))))
       (then
-        (drop (call $host_voice_play_ring
-          (local.get $handle) (local.get $dib_wa) (local.get $buf_size)
-          (i32.const 0) (i32.const 2)))))
+        (local.set $offset
+          (i32.sub (call $g2w (local.get $arg1)) (local.get $dib_wa)))
+        ;; Unlock may commit fewer bytes than Lock returned in EACH part.
+        ;; If the first written prefix stops before the ring end, the second
+        ;; prefix is separate: summing lengths would publish the unwritten gap
+        ;; and omit bytes written at the head. Keep contiguous wraps batched.
+        (if (i32.and (i32.ne (local.get $arg4) (i32.const 0))
+              (i32.ne (i32.add (local.get $offset) (local.get $arg2))
+                (local.get $buf_size)))
+          (then
+            (if (local.get $arg2) (then
+              (drop (call $host_voice_refresh_ring
+                (local.get $handle) (local.get $dib_wa) (local.get $buf_size)
+                (local.get $offset) (local.get $arg2)))))
+            (drop (call $host_voice_refresh_ring
+              (local.get $handle) (local.get $dib_wa) (local.get $buf_size)
+              (i32.sub (call $g2w (local.get $arg3)) (local.get $dib_wa))
+              (local.get $arg4))))
+          (else
+            (drop (call $host_voice_refresh_ring
+              (local.get $handle) (local.get $dib_wa) (local.get $buf_size)
+              (local.get $offset)
+              (i32.add (local.get $arg2) (local.get $arg4))))))))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))))
 
@@ -11444,7 +12045,7 @@
     (local $objects_guest i32) (local $object i32) (local $map i32)
     (local $i i32) (local $n i32) (local $limit i32) (local $want i32) (local $guid i32)
     (local $ofs i32) (local $type_bits i32) (local $inst i32) (local $found i32)
-    (local $obj_type i32) (local $width i32)
+    (local $obj_type i32) (local $width i32) (local $other_ofs i32) (local $other_width i32)
     (if (i32.eqz (local.get $format_guest)) (then (return (i32.const -1))))
     (local.set $format (call $g2w_affine_span (local.get $format_guest) (i32.const 24)))
     (if (i32.eq (local.get $format) (global.get $NULL_SENTINEL))
@@ -11526,6 +12127,24 @@
                 (i32.and (i32.eq (local.get $width) (i32.const 4))
                          (i32.ne (i32.and (local.get $ofs) (i32.const 3)) (i32.const 0))))
             (then (call $heap_free (local.get $map)) (return (i32.const -1))))
+          ;; Distinct device objects must occupy disjoint packet bytes. Check
+          ;; the staged map before installation so a late overlap leaves the
+          ;; working format intact, just like an out-of-range descriptor.
+          (local.set $n (i32.const 0))
+          (block $disjoint (loop $occupied
+            (br_if $disjoint (i32.ge_u (local.get $n) (local.get $limit)))
+            (local.set $other_ofs (call $di_format_map_get (local.get $map) (local.get $n)))
+            (if (i32.ne (local.get $other_ofs) (i32.const -1))
+              (then
+                (local.set $other_width (select (i32.const 4) (i32.const 1)
+                  (i32.ne (i32.and (call $di_object_type (local.get $kind) (local.get $n))
+                                   (i32.const 3)) (i32.const 0))))
+                (if (i32.and
+                      (i32.lt_u (local.get $ofs) (i32.add (local.get $other_ofs) (local.get $other_width)))
+                      (i32.lt_u (local.get $other_ofs) (i32.add (local.get $ofs) (local.get $width))))
+                  (then (call $heap_free (local.get $map)) (return (i32.const -1))))))
+            (local.set $n (i32.add (local.get $n) (i32.const 1)))
+            (br $occupied)))
           (call $di_format_map_set (local.get $map) (local.get $found) (local.get $ofs))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $objects)))
@@ -11599,6 +12218,22 @@
                 (else (i32.const 0x8007000E)))) ;; DIERR_OUTOFMEMORY
             (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)))
             (return)))))
+    (if (i32.eq (load.field DxObject misc0 (local.get $entry)) (i32.const 2))
+      (then
+        ;; A fresh acquisition must not replay motion queued before or during
+        ;; Unacquire. Keep the producer's monotonic tail: later input belongs
+        ;; to this acquisition. Immediate and buffered feeds are independent.
+        (i32.atomic.store offset=8 (global.get $DI_MOUSE_INPUT_STATE)
+          (i32.atomic.load offset=12 (global.get $DI_MOUSE_INPUT_STATE)))
+        (drop (call $di_mouse_delta_take_x))
+        (drop (call $di_mouse_delta_take_y))
+        (drop (call $di_mouse_wheel_take))
+        (drop (i32.atomic.rmw.xchg offset=272 (global.get $DI_MOUSE_INPUT_STATE) (i32.const 0)))
+        (drop (i32.atomic.rmw.xchg offset=276 (global.get $DI_MOUSE_INPUT_STATE) (i32.const 0)))
+        (drop (i32.atomic.rmw.xchg offset=280 (global.get $DI_MOUSE_INPUT_STATE) (i32.const 0)))
+        ;; The next read samples held buttons without inventing an edge from
+        ;; the preceding acquisition's button history.
+        (global.set $di_mouse_data_initialized (i32.const 0))))
     (store.field DxObject flags (local.get $entry)
       (i32.or (local.get $flags) (global.get $DIDEV_ACQUIRED)))
     (drop (call $host_di_mouse_receipt (local.get $entry)
@@ -12024,9 +12659,12 @@
                                      (global.get $DIDEV_AXIS_ABSOLUTE)) (i32.const 0)))
     (local.set $ax (global.get $di_mouse_data_abs_x))
     (local.set $ay (global.get $di_mouse_data_abs_y))
+    ;; Reject unknown flags before collecting input: treating them as a read
+    ;; would remove records and acknowledge keyboard overflow on a failed call.
     (if (i32.or
-          (i32.eqz (local.get $arg3))
-          (i32.lt_u (local.get $arg1) (i32.const 16)))
+          (i32.ne (i32.and (local.get $arg4) (i32.const -2)) (i32.const 0))
+          (i32.or (i32.eqz (local.get $arg3))
+                  (i32.lt_u (local.get $arg1) (i32.const 16))))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 0x80070057)) ;; DIERR_INVALIDPARAM
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
@@ -12061,15 +12699,6 @@
             (global.set $di_mouse_data_last_buttons (local.get $buttons))))
         (local.set $queued (call $di_mouse_event_count))
         (local.set $diff (i32.xor (local.get $buttons) (global.get $di_mouse_data_last_buttons)))
-        (local.set $available
-          (i32.add
-            (local.get $queued)
-            (if (result i32) (i32.eqz (local.get $queued))
-              (then
-                (i32.add (i32.add (i32.ne (i32.and (local.get $diff) (i32.const 1)) (i32.const 0))
-                                  (i32.ne (i32.and (local.get $diff) (i32.const 2)) (i32.const 0)))
-                         (i32.ne (i32.and (local.get $diff) (i32.const 0x10)) (i32.const 0))))
-              (else (i32.const 0)))))
         (local.set $requested
           (if (result i32) (local.get $arg3)
             (then (call $gl32 (local.get $arg3)))
@@ -12078,19 +12707,20 @@
         ;; through DIPROP_BUFFERSIZE. MCM trusts that count when sizing the
         ;; following read; exposing the entire browser FIFO overwrites its
         ;; fixed 16-record stack buffer with DIDEVICEOBJECTDATA entries.
-        (if (i32.and (i32.ne (local.get $capacity) (i32.const 0))
-                     (i32.gt_u (local.get $requested) (local.get $capacity)))
+        ;; NULL + INFINITE without PEEK flushes every pending record, not
+        ;; merely one capacity-sized prefix. Keep the ordinary read/PEEK cap;
+        ;; walking the normal removal path also discards omitted objects and
+        ;; commits button state, sequence and receipt bookkeeping.
+        (if (i32.and
+              (i32.and (i32.ne (local.get $capacity) (i32.const 0))
+                       (i32.gt_u (local.get $requested) (local.get $capacity)))
+              (i32.eqz (i32.and
+                (i32.and (i32.eqz (local.get $arg2))
+                         (i32.eq (local.get $requested) (i32.const -1)))
+                (i32.eqz (i32.and (local.get $arg4) (i32.const 1))))))
           (then (local.set $requested (local.get $capacity))))
-        (if (i32.and (i32.eqz (local.get $arg2))
-                     (i32.ne (i32.and (local.get $arg4) (i32.const 1)) (i32.const 0)))
-          (then
-            (if (local.get $arg3)
-              (then (call $gs32 (local.get $arg3)
-                (select (local.get $available) (local.get $requested)
-                  (i32.lt_u (local.get $available) (local.get $requested))))))
-            (i32.store offset=0 (global.get $reg_base) (i32.const 0))
-            (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
-            (return)))
+        ;; NULL PEEK must walk the same selected objects as an output PEEK.
+        ;; Counting raw FIFO words includes objects omitted by a custom format.
         (local.set $commit (i32.eqz (i32.and (local.get $arg4) (i32.const 1))))
         (local.set $delivered (i32.const 0))
         (local.set $peek_sequence (global.get $di_mouse_data_sequence))
@@ -12188,7 +12818,8 @@
                 (call $di_mouse_event_stamp (local.get $event) (local.get $event_type)))
               ;; PEEK advances only its local sequence. Returning multiple
               ;; records must preserve the sequence a later removal returns.
-              (if (i32.eqz (local.get $commit)) (then
+              (if (i32.and (i32.eqz (local.get $commit))
+                           (i32.ne (local.get $arg2) (i32.const 0))) (then
                 (call $gs32 (i32.add (local.get $arg2)
                   (i32.add (i32.mul (local.get $delivered) (local.get $arg1)) (i32.const 12)))
                   (local.get $peek_sequence))))
@@ -12361,6 +12992,13 @@
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
         (return)))
     (local.set $entry (call $dx_from_this (local.get $arg0)))
+    ;; Keep a live acquisition's native settings and host binding together.
+    ;; Synchronize sticky focus loss before deciding whether it is still live.
+    (if (call $di_device_is_acquired (local.get $entry))
+      (then
+        (i32.store (global.get $reg_base) (i32.const 0x800700AA)) ;; DIERR_ACQUIRED
+        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))
+        (return)))
     (local.set $flags (load.field DxObject flags (local.get $entry)))
     (store.field DxObject misc2 (local.get $entry) (local.get $arg1))
     (store.field DxObject flags (local.get $entry)
@@ -12424,7 +13062,7 @@
   ;; GetDeviceInfo(this, DIDEVICEINSTANCEA*) accepts the full structure and
   ;; the explicit DirectX 3 compatibility shape selected by the caller.
   (func $handle_IDirectInputDevice_GetDeviceInfo (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $entry i32) (local $size i32) (local $version i32) (local $kind i32)
+    (local $entry i32) (local $size i32) (local $version i32) (local $kind i32) (local $wa i32)
     (if (i32.eqz (local.get $arg1))
       (then
         (i32.store offset=0 (global.get $reg_base) (i32.const 0x80004003)) ;; E_POINTER
@@ -12441,8 +13079,12 @@
     (local.set $kind (load.field.memarg DxObject misc0 (local.get $entry)))
     (local.set $version (i32.load offset=16 (local.get $entry)))
     (if (i32.eqz (local.get $version)) (then (local.set $version (i32.const 0x0700))))
-    (call $di_fill_device_instance (local.get $arg1) (local.get $kind)
+    ;; The formatter takes guest addresses but uses contiguous linear stores.
+    ;; Gather shared/noncontiguous output, then scatter and release the span.
+    (local.set $wa (call $guest_span_in (local.get $arg1) (local.get $size)))
+    (call $di_fill_device_instance (call $w2g (local.get $wa)) (local.get $kind)
       (local.get $version) (local.get $size))
+    (call $guest_span_writeback (local.get $arg1) (local.get $wa) (local.get $size))
     (i32.store offset=0 (global.get $reg_base) (i32.const 0))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12))))
 
@@ -17077,8 +17719,10 @@
 ;; defaults PS_SOLID=0, width=1, foreground=0. Style/width setters remain
 ;; E_NOTIMPL; no unsupported state can silently alter these defaults.
 ;; The previously unused +12 word in declared16-byte DX_SURF_META owns an
-;; 32-byte heap state: {raw COLORREF,pen,texture caps2,priority}, then
-;; {source key high,destination key low/high,key presence}. No global layout grows.
+;; 36-byte heap state: {raw COLORREF,pen,texture caps2,priority}, then
+;; {source key high,destination key low/high,key presence,Lock list head}.
+;; No global layout grows. Lock records are independently allocated, so legal
+;; multiple rectangle locks are not limited by a fixed per-surface array.
 ;; Native creation already zeros all16bytes before publication. State is
 ;; shared by every interface view and freed on final surface retirement.
 (func $vbdd_draw_state_ptr (param $entry i32) (result i32)
@@ -17089,10 +17733,10 @@
  (local $state i32) (local $guest i32)
  (local.set $state (call $vbdd_draw_state_ptr (local.get $entry)))
  (if (local.get $state) (then (return (local.get $state))))
- (local.set $guest (call $heap_alloc (i32.const 32)))
+ (local.set $guest (call $heap_alloc (i32.const 36)))
  (if (i32.eqz (local.get $guest)) (then (return (i32.const 0))))
  (local.set $state (call $g2w (local.get $guest)))
- (call $zero_memory (local.get $state) (i32.const 32))
+ (call $zero_memory (local.get $state) (i32.const 36))
  (i32.store offset=12 (call $dx_surf_meta_ptr (local.get $entry)) (local.get $guest))
  (local.get $state))
 (func $dx_surface_caps2_get (param $entry i32) (result i32)
@@ -17107,14 +17751,122 @@
  (i32.store offset=8 (local.get $state) (local.get $caps))
  (i32.const 1))
 (func $vbdd_draw_state_reset (param $entry i32)
- (local $state i32) (local $pen i32) (local $guest i32)
+ (local $state i32) (local $pen i32) (local $guest i32) (local $record i32) (local $next i32)
+ (if (i32.eq (global.get $present_lock_whole) (local.get $entry))
+   (then (global.set $present_lock_whole (i32.const 0))))
  (local.set $guest (i32.load offset=12 (call $dx_surf_meta_ptr (local.get $entry))))
  (if (i32.eqz (local.get $guest)) (then (return)))
  (i32.store offset=12 (call $dx_surf_meta_ptr (local.get $entry)) (i32.const 0))
  (local.set $state (call $g2w (local.get $guest)))
+ (local.set $record (i32.load offset=32 (local.get $state)))
+ (block $done (loop $locks
+   (br_if $done (i32.eqz (local.get $record)))
+   (local.set $next (call $gl32 (local.get $record)))
+   (call $heap_free (local.get $record))
+   (local.set $record (local.get $next))
+   (br $locks)))
  (local.set $pen (i32.load offset=4 (local.get $state)))
  (if (local.get $pen) (then (drop (call $gdi_object_delete_full (local.get $pen)))))
  (call $heap_free (local.get $guest)))
+
+;; Lock list: guest {next,pixel pointer or HDC,kind,left,top,right,bottom}.
+;; kind 0 = public rectangle, 1 = public whole, 2 = GetDC whole.
+;; The list belongs to the surface object, shared by all its interface views.
+(func $dx_surface_locks (param $entry i32) (result i32)
+ (local $state i32)
+ (local.set $state (call $vbdd_draw_state_ptr (local.get $entry)))
+ (if (result i32) (local.get $state)
+   (then (i32.load offset=32 (local.get $state))) (else (i32.const 0))))
+
+(func $dx_surface_dc_record (param $entry i32) (result i32)
+ (local $record i32)
+ (local.set $record (call $dx_surface_locks (local.get $entry)))
+ (block $done (loop $scan
+   (br_if $done (i32.eqz (local.get $record)))
+   (if (i32.eq (call $gl32 (i32.add (local.get $record) (i32.const 8))) (i32.const 2))
+     (then (return (local.get $record))))
+   (local.set $record (call $gl32 (local.get $record)))
+   (br $scan)))
+ (i32.const 0))
+
+;; Microsoft Lock: blitting FROM a locked region returns SURFACEBUSY or
+;; LOCKEDSURFACES. Locks belong to the object, across all COM views. RECT
+;; endpoints are exclusive: disjoint and edge-touching reads remain usable.
+;; Compare endpoints directly (no overflowing coordinate subtraction).
+(func $dx_surface_source_locked (param $entry i32) (param $rect i32) (result i32)
+ (local $record i32) (local $wa i32)
+ (local $left i32) (local $top i32) (local $right i32) (local $bottom i32)
+ (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+ (local.set $record (call $dx_surface_locks (local.get $entry)))
+ (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+ (local.set $right (load.field DxObject width (local.get $entry)))
+ (local.set $bottom (load.field DxObject height (local.get $entry)))
+ (if (local.get $rect) (then
+   (local.set $left (call $gl32 (local.get $rect)))
+   (local.set $top (call $gl32 (i32.add (local.get $rect) (i32.const 4))))
+   (local.set $right (call $gl32 (i32.add (local.get $rect) (i32.const 8))))
+   (local.set $bottom (call $gl32 (i32.add (local.get $rect) (i32.const 12))))))
+ (if (i32.or (i32.ge_s (local.get $left) (local.get $right))
+             (i32.ge_s (local.get $top) (local.get $bottom)))
+   (then (return (i32.const 0))))
+ (block $done (loop $scan
+   (br_if $done (i32.eqz (local.get $record)))
+   (local.set $wa (call $g2w (local.get $record)))
+   (if (i32.load offset=8 (local.get $wa)) (then (return (i32.const 1))))
+   (if (i32.and
+         ;; A successful empty rectangle Lock protects no source pixels.
+         (i32.and (i32.lt_s (i32.load offset=12 (local.get $wa)) (i32.load offset=20 (local.get $wa)))
+                  (i32.lt_s (i32.load offset=16 (local.get $wa)) (i32.load offset=24 (local.get $wa))))
+         (i32.and
+           (i32.and (i32.lt_s (local.get $left) (i32.load offset=20 (local.get $wa)))
+                    (i32.gt_s (local.get $right) (i32.load offset=12 (local.get $wa))))
+           (i32.and (i32.lt_s (local.get $top) (i32.load offset=24 (local.get $wa)))
+                    (i32.gt_s (local.get $bottom) (i32.load offset=16 (local.get $wa))))))
+     (then (return (i32.const 1))))
+   (local.set $record (i32.load (local.get $wa)))
+   (br $scan)))
+ (i32.const 0))
+
+(func $dx_surface_unlock_pair (param $entry i32) (param $this i32) (param $arg i32) (param $dc i32) (result i32)
+ (local $record i32) (local $prev i32) (local $match i32) (local $wa i32)
+ (local.set $record (call $dx_surface_locks (local.get $entry)))
+ (if (i32.eqz (local.get $record)) (then (return (i32.const 0x88760248)))) ;; NOTLOCKED
+ (block $missing (loop $scan
+   (br_if $missing (i32.eqz (local.get $record)))
+   (local.set $wa (call $g2w (local.get $record)))
+   (local.set $match (i32.const 0))
+   (block $tested
+    (if (local.get $dc) (then
+     (local.set $match (i32.and
+      (i32.eq (i32.load offset=8 (local.get $wa)) (i32.const 2))
+      (i32.eq (i32.load offset=4 (local.get $wa)) (local.get $arg))))
+     (br $tested)))
+    (br_if $tested (i32.eq (i32.load offset=8 (local.get $wa)) (i32.const 2)))
+   (local.set $match (i32.and (i32.eqz (local.get $arg)) (i32.ne (i32.load offset=8 (local.get $wa)) (i32.const 0))))
+   (if (local.get $arg) (then
+     ;; Surface1/2/3 Unlock takes the returned pixel pointer. Surface4/7
+     ;; takes the locked RECT (compare values, not the caller's address).
+     (if (i32.eq (call $dx_native_desc_size (local.get $this)) (i32.const 108))
+       (then (local.set $match (i32.eq (local.get $arg) (i32.load offset=4 (local.get $wa)))))
+       (else
+         (if (i32.eqz (i32.load offset=8 (local.get $wa))) (then
+           (local.set $match (i32.and
+             (i32.and
+               (i32.eq (i32.load offset=12 (local.get $wa)) (call $gl32 (local.get $arg)))
+               (i32.eq (i32.load offset=16 (local.get $wa)) (call $gl32 (i32.add (local.get $arg) (i32.const 4)))))
+             (i32.and
+               (i32.eq (i32.load offset=20 (local.get $wa)) (call $gl32 (i32.add (local.get $arg) (i32.const 8))))
+               (i32.eq (i32.load offset=24 (local.get $wa)) (call $gl32 (i32.add (local.get $arg) (i32.const 12))))))))))))))
+   (if (local.get $match) (then
+     (if (local.get $prev)
+       (then (call $gs32 (local.get $prev) (i32.load (local.get $wa))))
+       (else (i32.store offset=32 (call $vbdd_draw_state_ptr (local.get $entry)) (i32.load (local.get $wa)))))
+     (call $heap_free (local.get $record))
+     (return (i32.const 0))))
+   (local.set $prev (local.get $record))
+   (local.set $record (i32.load (local.get $wa)))
+   (br $scan)))
+ (i32.const 0x80070057)) ;; unmatched argument leaves every lock held
 (func $vbdd_set_fore_color (param $obj i32) (param $color i32) (result i32)
  (local $entry i32) (local $state i32) (local $old i32) (local $pen i32)
  (local.set $entry (call $vbdd_surface_entry (local.get $obj)))

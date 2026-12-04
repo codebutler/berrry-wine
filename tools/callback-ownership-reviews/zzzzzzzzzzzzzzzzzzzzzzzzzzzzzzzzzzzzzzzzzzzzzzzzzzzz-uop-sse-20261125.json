@@ -18,9 +18,9 @@
     {
       "file": "src/07d-uop-engine.wat",
       "name": "$uop_fast",
-      "baseSHA256": "d8e4dc0887a904e41a21487cf67958f0c58efbfc8b3b23892ac1d50b455c704c",
-      "sha256": "dac6da8926895f070199ba0596bfe90ef3177f56693b6b753829c4413e18f1bd",
-      "reason": "Review 20261125 --uop-sse (opt-in, off by default): the uop tier gains SSE ops 108-110 that call the 06c SSE handler with $steps at 0 (its dispatch-next returns), and the host plumbs set_uop_sse like set_aggressive_stack. No EIP write, callback frame, guest stack, HWND lifetime, hook or message delivery changed; callback ownership remains pending."
+      "baseSHA256": "542f68e23467077e66b863fcc805d4807e5ae738ee0019cdfb69a65efee0bdec",
+      "sha256": "b8958487f09d76a28f1e44200a0969696c470be44d702c10c2bb1cad9bf0b85a",
+      "reason": "Review 20261125 --uop-sse (opt-in, off by default): the uop tier gains SSE ops 108-110 that call the 06c SSE handler with $steps at 0 (its dispatch-next returns), and the host plumbs set_uop_sse like set_aggressive_stack. No EIP write, callback frame, guest stack, HWND lifetime, hook or message delivery changed; callback ownership remains pending. Merge review 20261127 follows MMX physical alias repair: native x8791..107 still leave through existing central service, SSE108..110 retain dedicated calls, MMX completion uses111. Default MMX lowering remains disabled. Existing EIP targets and callback/ownership shape unchanged; general ownership pending."
     }
   ]
 }

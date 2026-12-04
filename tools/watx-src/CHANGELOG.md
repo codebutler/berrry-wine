@@ -1,3 +1,31 @@
+## 2026-12-04 — merge upstream main over the region `(bitmap (count N))` clause
+
+The upstream merge brings the complete opt-in declaration identity maps
+(2026-12-02) together with this tree's region `(bitmap (count N))` clause and
+law-as-extent regions (2026-11-25). The two touch disjoint parts of
+`compiler-codegen.js`; the merged file is both changes, with no edit of its
+own.
+
+Manifest-sha256: b4aa01534f07daab876046684e9714df930bad082cb0e55d91b317ec3fd66bbe
+
+## 2026-12-02 — complete opt-in declaration identity maps
+
+`nameSection` now emits global-name subsection 7 alongside function subsection
+1, directly from the resolved `globalIndexMap` and `funcIndexMap` used by code
+and export emission. Imports, optional runtime builtins/globals and generated
+anonymous declaration identities retain their actual indices. Both maps must
+be complete, contiguous, nonempty per identity and unique; overwritten function
+names fail this opt-in path rather than silently publishing partial identities.
+No names are reconstructed from historical modules. Default emission is untouched.
+
+`test/watx-compiler-identities.test.js` checks interleaved imports, builtin
+offsets, imported/runtime/anonymous globals, engine-visible reads, deterministic
+emission, default equality and named general-body structural qualification.
+Runtime builtin bodies' pre-existing fixed global operands with imported
+globals are outside this naming change; that test does not execute builtins.
+
+Manifest-sha256: 62d10d4602d647939b1dd762c4962321a08f2df9d6cb35231c112f6172a19ab0
+
 ## 2026-11-25 — merge upstream main over the region `(bitmap (count N))` clause
 
 The upstream merge brings the opt-in pass-1 facts (2026-11-21) together with

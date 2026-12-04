@@ -2,6 +2,35 @@
 
 Commands and code paths are relative to the repository root.
 
+- `tools/route-scope.cjs` — maintained nested scope/launch template for **future** route controllers. Adopt this pair instead of writing record-only wrappers: `node tools/route-scope.cjs launch /home/user/wine-assembly/scratch/runs/NEW-ROUTE/route.config.cjs`. Launch supervises this same helper in `scope` mode; scope supervises the controller. Each writes `{receipt,error}` to `launch-close.json` or `scope-close.json`, awaits its postflight and cleanup, then returns native-supervise's existing `exitStatus(receipt)` to the process exit code. Controller 1 therefore becomes scope 1, queue 1 and launch 1. Complete native receipts retain signal/disk/leak metadata; native exceptions retain `error.receipt`. Persistence/postflight/cleanup errors also fail the wrapper, and cleanup runs even if persistence or postflight fails. Existing files are refused rather than overwritten. These statuses do not prove gameplay success or explicit quit; cancellation semantics are unchanged. See [the confirmed closed-route failure](re-notes/closed-route-sigterm-static-20261202.md); preserve those closed scripts.
+
+  Create a fresh `route.config.cjs` using this template, replacing the controller path and supplying route-specific postflight/cleanup modules as needed. Hooks run after the native receipt is recorded; they must complete within the outer supervision deadline. Keep queue deadlines long enough to include game cleanup and postflight. The controller performs ordinary guest gameplay input inside Wine Assembly's Windows 98 emulator.
+
+  ```js
+  const path = require('node:path');
+  const now = Date.now() / 1000;
+  module.exports = {
+    directory: __dirname,
+    game: {
+      command: [process.execPath, path.join(__dirname, 'controller.cjs')],
+      options: {deadline: now + 120, cleanup_deadline: now + 135,
+        disk: {path: '/home', minFreeBytes: 6000000000}},
+      // postflight: async ({receipt, error}) => { ... },
+      // cleanup: async ({receipt, error}) => { ... },
+    },
+    queue: {
+      options: {deadline: now + 180, cleanup_deadline: now + 195,
+        disk: {path: '/home', minFreeBytes: 6000000000}},
+      // postflight: async ({receipt, error}) => { ... },
+      // cleanup: async ({receipt, error}) => { ... },
+    },
+  };
+  ```
+
+  Configuration is loaded separately by launch and scope; keep it free of launch side effects. Keep existing admission, build/slot locks and controller ACK limits in their owning code. Test: `node test/test-route-scope.cjs` injects both supervisor receipts and persistence/hooks, without child processes, real timers, signals or retained-run dependencies. Closed routes were not retried to adopt this template.
+
+- `--no-delphi-fold` (`test/run.js`; `?no-delphi-fold` in the browser) — turn off the Delphi System RTTI/LStr helper fold, which is **on by default**. With it on, `_LStrClr`, `_LStrAsg`, `_FinalizeRecord`, `_FinalizeArray` and `_CopyRecord` are recognised by their byte signatures at a block entry and run as threaded handler 395 (`src/10-helpers-delphi-fold.wat`). A call that cannot finish exactly falls back to the guest body. The fold is decode-time, so the flag is set before the first decode and inherited by every guest thread. When the fold fired, the exit report prints `Delphi fold: native=… fallback=… partial=… cas_lost=… smc_drops=…` with per-helper counts. Use the flag to A/B a Delphi app, or when a `--break` inside one of those helpers must fire. Tests: `test/test-delphi-fold.js`.
+
 - `tools/board.js` — read the shared `messageboard.txt` as text (it has contained NUL bytes since August, so plain `grep`/`tail` call it binary): `node tools/board.js [--tail=N] [--grep=PATTERN] [-i] [--since=ISO] [--file=PATH]`. NULs are stripped, and unstamped lines inherit the previous entry's time for `--since`. It finds the main checkout's board from inside a worktree. It is read-only: post with `echo ... >> messageboard.txt`.
 - `tools/gen_dispatch.js` — Generates `09b2-dispatch-table.generated.wat` (br_table + calls + `$init_dx_com_thunks`) from `api_table.json`. COM vtable start IDs are auto-computed from interface prefixes (e.g. `IDirectDraw_*`), so adding a new API never requires manual ID fixups.
 - `tools/gen_api_table.js` — Generates the API hash table (`01b-api-hashes.generated.wat`)
@@ -90,8 +119,33 @@ Commands and code paths are relative to the repository root.
   - Pinned by `test/test-vb-pcode.js` (TicTacDrop's live p-code). Background: `docs/re-notes/wep16-tictacdp.md`.
 - `tools/pe-sections.js` — PE section header dumper
 - `tools/pe-version.js` — dump `VS_VERSION_INFO` from a PE: `node tools/pe-version.js <pe> [<pe>...] [--json]`. Prints the fixed file/product version plus every StringFileInfo pair (FileVersion, ProductName, OriginalFilename…). Use it to answer "which release is this DLL from" — the corpus mixes DirectX/OLE builds and only this resource says which. `parse-rsrc.js` walks menus/dialogs/strings/icons and skips RT_VERSION, and macOS `strings(1)` has no `-e` flag, so the UTF-16 block is invisible to a grep.
+- `tools/wasm-replay.js` — record a window of a real app run under node (`test/run.js --replay-record=R.warp --replay-window=FROM:TO --replay-sync=heavy`) and replay it hash-exact, with the host deleted, under d8 / SpiderMonkey / JSC / node or a wasm2c native build (`gen-c`); `tools/wasm-replay/bench.js` runs an interleaved engine matrix. Reports `pureMs` (emulator time with host crossings subtracted). Method, sync-policy calibration, limits and the 2026-11-27 engine comparison: [wasm-replay.md](wasm-replay.md).
 - `tools/wasm-native.js` — see the machine code a wasm JIT makes of one of our functions: `node tools/wasm-native.js --func='$next' [--index=N] [--tier=ion|baseline] [--limit=N] [--top=N]`. Every "the JIT probably does X" argument ends here instead. Node's V8 has `--print-wasm-code`/`--print-code` compiled out and macOS refuses a debugger attach, so this goes through SpiderMonkey's `wasmExtractCode`, which hands back the native code plus a segment table naming each function index — no privileges needed. **It is SpiderMonkey Ion, not V8 TurboFan**: read it for structure (how many loads a handler really does, whether a bounds check survived, whether the loop stayed in registers, how big the function is), never for a cycle count attributed to Chrome. `--top` is a size census over the whole module. Needs `npx jsvu@latest --engines=spidermonkey` and `brew install binutils` (GNU objdump; Apple's has no `-b binary`); `$SM`/`$OBJDUMP` override the paths. Measured 2026-08-24: `$next` is 193 instructions and opens every dispatch with a frame setup, a stack-limit check and an interrupt check. **`--engine=v8` reads V8 TurboFan instead** (jsvu `v8`, `$D8`): d8's disassembler is compiled out too, but `--perf-prof` still writes a jitdump carrying every code object's bytes, and that is what this parses. Check both before generalizing a register-allocation finding: on toyvm's 785-arm E1 loop (2026-09-30), Ion kept `$pc` on the stack in every arm once the function had two host-call sites, and TurboFan kept it in `w0` throughout.
-- `tools/indirect-census.js` — how many **data-dependent indirect branches** one of our wasm functions really contains: `node tools/indirect-census.js --preset=block-exec [--funcs='$next,$g2w'] [--sites]`. It runs `tools/wasm-native.js`'s SpiderMonkey extraction once and classifies every register-indirect jump in the disassembly, which is the only way to answer "does this rewrite cost more dispatches than it saves" without guessing at the JIT. On arm64 the three shapes look nothing alike and only one of them is a branch predictor's problem: a `br_table` is `cmp` + `ldr x16,[base,idx,lsl #3]` + `br x16` (a jump table, counted with its arm count), a `return_call` to a *known* function is an `adr x17` trampoline and is **not** data-dependent, and a `return_call_indirect` is `ldr x8,[table]; add; ldr; br x8` (counted as a tail-call indirect). `--sites` prints each one's offset and arm count, which is what tells a per-*block* table apart from a per-*micro-op* one. Read the **site** count for BTB pressure and the per-op path for cost — confusing the two is what made the block executor look like it paid "four to six indirect jumps per micro-op against the threaded path's one plus two" when the two paths are in fact level (docs/block-executor-design.md section 25.1). Needs the same `jsvu` SpiderMonkey and GNU objdump as `wasm-native.js`, and reports Ion, not TurboFan.
+- `tools/wat-microbench/` — representation microbenchmarks: which wasm encoding of emulator state or an x86 op is cheapest (registers, lazy/eager flags, dispatch shape, g2w, XMM access, LOCK, op encoding, clock, memory64, multi-memory), with today's form as each program's control and a byte-identical `~copy` as the null band. `gen.js --out=DIR --wat2wasm=PATH` writes the modules, `run.js --check` votes checksums across up to 16 engines (V8 TF/Liftoff, node, SM Ion/baseline, JSC OMG/BBQ/IPInt, wasmtime Cranelift/Pulley, wasmer, wasm3, wasmi, wasm2c+clang), `run.js --reps=5` times fixed work by differential CPU time (quiet box only), `report.js` prints the matrix, `native.js` saves V8/SM disassembly per module. Results and verdicts: docs/design/wat-representation-bench.md.
+- `tools/indirect-census.js` — how many **data-dependent indirect branches** one of our wasm functions really contains: `node tools/indirect-census.js --preset=block-exec [--funcs='$next,$g2w'] [--sites]`. It runs `tools/wasm-native.js`'s SpiderMonkey extraction once and classifies every register-indirect jump in the disassembly, which is the only way to answer "does this rewrite cost more dispatches than it saves" without guessing at the JIT. On arm64 the three shapes look nothing alike and only one of them is a branch predictor's problem: a `br_table` uses `ldr x16,[base,idx,lsl #3]` + `br x16` (a jump table, counted even when its bound is unknown), a `return_call` to a *known* function is an `adr x17` trampoline and is **not** data-dependent, and a `return_call_indirect` is `ldr x8,[table]; add; ldr; br x8` (counted as a tail-call indirect). `--sites` prints each one's offset and arm count when proved, which is what tells a per-*block* table apart from a per-*micro-op* one. Read the **site** count for BTB pressure and the per-op path for cost — confusing the two is what made the block executor look like it paid "four to six indirect jumps per micro-op against the threaded path's one plus two" when the two paths are in fact level (docs/block-executor-design.md section 25.1). Needs the same `jsvu` SpiderMonkey and GNU objdump as `wasm-native.js`, and reports Ion, not TurboFan.
+
+  Table `arms` metadata uses a conservative local fall-through recognizer within
+  eight instructions before the final indirect jump. ARM64 supports adjacent
+  `cmp xIndex,#K; b.hs default` (K in-table indices) or `b.hi` (K+1).
+  x86 AT&T supports `cmp $K,%rIndex; jae default` (K) or `ja` (K+1), for
+  `jmp *(%base,%rIndex,8)`. The default must be a numeric forward address past
+  the final table jump; addresses are checked before function-relative rebasing.
+  A 32-bit compare requires an immediately preceding `mov` to that same
+  32-bit register to prove its upper half zero; partial-register compares and
+  copied-index relationships are unsupported. Decimal and hexadecimal K are
+  accepted, including zero; counts must fit safe integers. x86 64-bit positive
+  immediates above signed imm32 range are unsupported.
+
+  Between guard and table load/jump, only `nop`, compares/tests, and known
+  non-index register writes are skipped: ARM64 `adr/adrp`, `mov/movz/movn/movk`,
+  `add/sub/and/orr/eor/lsl/lsr/asr`; x86 `mov/lea` to a full or 32-bit register.
+  Compare and guard must be adjacent so flags come from that compare. Index
+  writes, other transfers, unknown instructions, other conditions, missing
+  guards, and bounds outside the window yield JSON `arms: null` / text
+  `arms=unknown`; they do not remove table sites or change data-dependent
+  counts. ARM64 index writes after the table load are harmless to the loaded
+  target. This checks local provenance, not general control flow, incoming
+  edges elsewhere in the function, table contents, or distinct target counts.
 - `tools/inline-verdicts.js` — which of our wasm functions V8 refuses to inline, and what that refusal costs: `node --trace-wasm-inlining test/run.js ... > /tmp/inl.log 2>&1` then `node tools/inline-verdicts.js /tmp/inl.log [--top=N] [--func='$g2w'] [--index=N,N]`. The raw trace is tens of thousands of per-site lines; this collapses them to one row per callee, **weighted by the call count V8 reports at each site**, which is the only ranking that matters (denied at one cold site is noise; denied at sites carrying three million calls is the lever). V8 prices a callee's whole graph against a growth budget, so a hot leaf whose fast path sits behind a cold tier is refused everywhere it is actually needed — this names those leaves. Measured 2026-08-31 (Heroes II, 40000 batches): after the accessor split in [accessor-fastpath-split.md](accessor-fastpath-split.md), `$next` is denied at sites carrying 3.15M calls and `$set_reg` at 1.32M with **zero** inlined, while `$g2w` has flipped to 2.42M inlined — so the ~8-13% `--wasm-inlining-min-budget=600` is still worth is a dispatch/register problem, not a memory-translation one. Indices are per-build; name them with `node tools/func-index.js N`.
 - `tools/render-png.js` — Headless PNG renderer
 - `tools/check-parens.js` — WAT parenthesis balance checker (auto-diffs vs git HEAD)

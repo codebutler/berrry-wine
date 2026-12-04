@@ -396,6 +396,9 @@ function jsCopyTargets() {
                       .sort((a, b) => a.name.localeCompare(b.name))) {
       if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
       const child = `${rel}/${e.name}`;
+      // test/fixtures holds pinned historical copies (sha256 manifests) that
+      // are read, never executed: an address in one addresses nothing.
+      if (child === 'test/fixtures') continue;
       if (e.isDirectory()) walk(child);
       else if (e.name.endsWith('.js')) targets.push(child);
     }

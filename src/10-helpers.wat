@@ -351,54 +351,82 @@
       (i32.and (i32.eq (i32.load16_u offset=36 (local.get $wa)) (i32.const 0xc9f8))
                (i32.eq (i32.load8_u offset=38 (local.get $wa)) (i32.const 0xc3)))))
 
+  ;; The scan is billed exactly as the unfolded loop is. Its three blocks are
+  ;; A (the head: mov/cmp/jl), B (+0x06: cmp/jbe) and C (+0x21: add/add/
+  ;; cmp/jb), and every block entry after the first costs one unit of
+  ;; $block_budget, which is what the threaded terminator making that transfer
+  ;; would have charged. $run has already billed A. A transfer the budget cannot
+  ;; pay for stops the scan at that block's entry, in the state the threaded
+  ;; code leaves there: EAX holds the last descriptor loaded and the lazy flags
+  ;; are the last compare. So the next batch resumes at an ordinary block entry,
+  ;; and --no-uop and the micro-op program stop at the same place for the same
+  ;; budget. The two exits (allocate at +0x0B, loop done at +0x2E) leave the
+  ;; same way, and $run bills the entry there.
+  ;;
+  ;; Before 2026-12-01 the scan billed nothing. Under --branch-clock, a batch
+  ;; that reached it walked however many descriptors the heap held for free and
+  ;; stopped somewhere other than where the micro-op program stopped at the same
+  ;; budget (AoE, batch 820 of the exactness route;
+  ;; test/test-sbh-scan-branch-clock.js). The loop-done exit also left EAX
+  ;; stale, where x86 leaves the last descriptor in it.
   (func $fast_msvc_sbh_scan (result i32)
-    (local $wa i32) (local $scan i32) (local $scan_wa i32) (local $page i32)
-    (local $first i32) (local $mode i32) (local $match i32)
-    (local.set $wa (call $g2w (global.get $eip)))
-    (local.set $mode (call $sbh_match_mode (local.get $wa)))
+    (local $head i32) (local $mode i32) (local $scan i32) (local $page i32)
+    (local $scan_wa i32) (local $first i32) (local $ebx i32) (local $ebp i32)
+    (local $ca i32) (local $cb i32) (local $at i32)
+    (local.set $head (global.get $eip))
+    (local.set $mode (call $sbh_match_mode (call $g2w (local.get $head))))
+    (if (i32.eqz (local.get $mode)) (then (return (i32.const 0))))
     (if (i32.eq (local.get $mode) (i32.const 1))
       (then
         (local.set $scan (i32.load offset=24 (global.get $reg_base)))
-        (local.set $page (i32.load offset=28 (global.get $reg_base)))))
-    (if (i32.eq (local.get $mode) (i32.const 2))
-      (then
+        (local.set $page (i32.load offset=28 (global.get $reg_base))))
+      (else
         (local.set $scan (i32.load offset=28 (global.get $reg_base)))
         (local.set $page (i32.load offset=24 (global.get $reg_base)))))
-
-    (if (i32.eqz (local.get $mode)) (then (return (i32.const 0))))
-
-    (block $done (loop $scan_loop
-      (if (i32.ge_u (local.get $scan) (i32.load offset=20 (global.get $reg_base)))
+    (local.set $ebx (i32.load offset=12 (global.get $reg_base)))
+    (local.set $ebp (i32.load offset=20 (global.get $reg_base)))
+    (block $out (loop $a
+      ;; A: mov eax,[scan] / cmp eax,ebx / jl C
+      (local.set $scan_wa (call $g2w (local.get $scan)))
+      (local.set $first (i32.load (local.get $scan_wa)))
+      (local.set $ca (local.get $first))
+      (local.set $cb (local.get $ebx))
+      (if (i32.ge_s (local.get $first) (local.get $ebx))
         (then
-          (if (i32.eq (local.get $mode) (i32.const 1))
-            (then
-              (i32.store offset=24 (global.get $reg_base) (local.get $scan))
-              (i32.store offset=28 (global.get $reg_base) (local.get $page)))
-            (else
-              (i32.store offset=28 (global.get $reg_base) (local.get $scan))
-              (i32.store offset=24 (global.get $reg_base) (local.get $page))))
-          (global.set $eip (i32.add (global.get $eip) (i32.const 0x2E)))
-          (return (i32.const 1))))
-
-      (local.set $scan_wa (call $g2w (local.get $scan))) (local.set $first (i32.load (local.get $scan_wa)))
-      (if (i32.and
-            (i32.ge_s (local.get $first) (i32.load offset=12 (global.get $reg_base)))
-            (i32.gt_u (i32.load offset=4 (local.get $scan_wa)) (i32.load offset=12 (global.get $reg_base))))
-        (then
-          (i32.store offset=0 (global.get $reg_base) (local.get $first))
-          (if (i32.eq (local.get $mode) (i32.const 1))
-            (then
-              (i32.store offset=24 (global.get $reg_base) (local.get $scan))
-              (i32.store offset=28 (global.get $reg_base) (local.get $page)))
-            (else
-              (i32.store offset=28 (global.get $reg_base) (local.get $scan))
-              (i32.store offset=24 (global.get $reg_base) (local.get $page))))
-          (global.set $eip (i32.add (global.get $eip) (i32.const 0x0B)))
-          (return (i32.const 1))))
-
+          ;; jl not taken: enter B
+          (if (i32.le_s (global.get $block_budget) (i32.const 0))
+            (then (local.set $at (i32.const 0x06)) (br $out)))
+          (global.set $block_budget (i32.sub (global.get $block_budget) (i32.const 1)))
+          ;; B: cmp [scan+4],ebx / jbe C; falling through allocates
+          (local.set $ca (i32.load offset=4 (local.get $scan_wa)))
+          (if (i32.gt_u (local.get $ca) (local.get $ebx))
+            (then (local.set $at (i32.const 0x0B)) (br $out)))))
+      ;; jl or jbe taken: enter C
+      (if (i32.le_s (global.get $block_budget) (i32.const 0))
+        (then (local.set $at (i32.const 0x21)) (br $out)))
+      (global.set $block_budget (i32.sub (global.get $block_budget) (i32.const 1)))
+      ;; C: add scan,8 / add page,0x1000 / cmp scan,ebp / jb A
       (local.set $scan (i32.add (local.get $scan) (i32.const 8)))
       (local.set $page (i32.add (local.get $page) (i32.const 0x1000)))
-      (br $scan_loop)))
+      (local.set $ca (local.get $scan))
+      (local.set $cb (local.get $ebp))
+      (if (i32.ge_u (local.get $scan) (local.get $ebp))
+        (then (local.set $at (i32.const 0x2E)) (br $out)))
+      ;; jb taken: enter A
+      (if (i32.le_s (global.get $block_budget) (i32.const 0))
+        (then (local.set $at (i32.const 0)) (br $out)))
+      (global.set $block_budget (i32.sub (global.get $block_budget) (i32.const 1)))
+      (br $a)))
+    (i32.store offset=0 (global.get $reg_base) (local.get $first))
+    (if (i32.eq (local.get $mode) (i32.const 1))
+      (then
+        (i32.store offset=24 (global.get $reg_base) (local.get $scan))
+        (i32.store offset=28 (global.get $reg_base) (local.get $page)))
+      (else
+        (i32.store offset=28 (global.get $reg_base) (local.get $scan))
+        (i32.store offset=24 (global.get $reg_base) (local.get $page))))
+    (drop (call $do_alu32 (i32.const 7) (local.get $ca) (local.get $cb)))
+    (global.set $eip (i32.add (local.get $head) (local.get $at)))
     (i32.const 1))
 
   ;; ---- Cross-instance mutex -------------------------------------------------
@@ -677,8 +705,42 @@
   ;; allocation contract even before any page in the reservation is committed.
   (func $virtual_reserve_record
       (param $guest i32) (param $size i32) (param $protect i32)
-    (local $count i32) (local $floor i32) (local $i i32) (local $ent i32)
     (call $lock_acquire (global.get $LOCK_VIRTUAL_MAP))
+    (call $virtual_reserve_record_locked
+      (local.get $guest) (local.get $size) (local.get $protect))
+    (call $lock_release (global.get $LOCK_VIRTUAL_MAP)))
+
+  ;; VirtualAlloc(lpAddress != NULL, MEM_RESERVE): Windows reserves exactly
+  ;; there or fails with ERROR_INVALID_ADDRESS when any page of the range
+  ;; already belongs to another allocation. Check and publish under one lock.
+  ;; Windows also rounds the base down to the 64KB granule and refuses a
+  ;; granule another allocation started in; that half is not enforced here,
+  ;; because fixed page-adjacent sparse reservations are how the fault and
+  ;; MMX fixtures (test-fault-null-raise, test-mmx-pinsrw) lay out backing. Returns 1 when the
+  ;; range is now this caller's reservation, 0 when something owns part of it.
+  ;; Delphi's memory manager grows a full 1MB region by reserving the address
+  ;; right after it and merging on success; that address can hold the 4KB
+  ;; MakeObjectInstance block (window-procedure thunks). Accepting the reserve
+  ;; handed the thunk page to the allocator, sprite data was copied over it,
+  ;; and the next message to a form jumped into pixels (Game Maker 7 runners).
+  (func $virtual_reserve_at
+      (param $guest i32) (param $size i32) (param $protect i32) (result i32)
+    (local $lo i32)
+    (local.set $lo (i32.and (local.get $guest) (i32.const 0xFFFFF000)))
+    (call $lock_acquire (global.get $LOCK_VIRTUAL_MAP))
+    (if (call $virtual_range_blocker_locked (local.get $lo)
+          (i32.sub (i32.add (local.get $guest) (local.get $size)) (local.get $lo)))
+      (then
+        (call $lock_release (global.get $LOCK_VIRTUAL_MAP))
+        (return (i32.const 0))))
+    (call $virtual_reserve_record_locked
+      (local.get $guest) (local.get $size) (local.get $protect))
+    (call $lock_release (global.get $LOCK_VIRTUAL_MAP))
+    (i32.const 1))
+
+  (func $virtual_reserve_record_locked
+      (param $guest i32) (param $size i32) (param $protect i32)
+    (local $count i32) (local $floor i32) (local $i i32) (local $ent i32)
     (local.set $count (i32.load offset=16 (global.get $VIRTUAL_MAP_STATE)))
     ;; Placement publishes ownership before unlocking. Older callers still
     ;; supply the final protection afterward; update that entry, never append
@@ -692,7 +754,6 @@
         (then
           (i32.store (local.get $ent) (i32.or (local.get $guest)
             (i32.and (local.get $protect) (global.get $GUEST_PTE_PROTECT_MASK))))
-          (call $lock_release (global.get $LOCK_VIRTUAL_MAP))
           (return)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $scan)))
@@ -713,8 +774,7 @@
             (i32.shl (local.get $count) (i32.const 3)))
           (local.get $size))
         (i32.store offset=16 (global.get $VIRTUAL_MAP_STATE)
-          (i32.add (local.get $count) (i32.const 1)))))
-    (call $lock_release (global.get $LOCK_VIRTUAL_MAP)))
+          (i32.add (local.get $count) (i32.const 1))))))
 
   ;; MEM_RELEASE names the reservation base. Drop the entry by swapping the last
   ;; one down, the same compaction the map table uses.
@@ -4975,7 +5035,8 @@
     (i32.const 0))
 
   (func $update_rect_addr_for_slot (param $slot i32) (result i32)
-    (i32.add (global.get $UPDATE_RECT) (i32.mul (local.get $slot) (i32.const 16))))
+    (i32.add (global.get $UPDATE_RECT)
+      (i32.mul (local.get $slot) (i32.add (i32.const 16) (global.get $GDI_REGION_RECT_STRIDE)))))
 
   (func $update_flag_addr_for_slot (param $slot i32) (result i32)
     (i32.add (global.get $UPDATE_FLAGS) (local.get $slot)))
@@ -4996,32 +5057,144 @@
     (i64.store offset=8 (local.get $p) (i64.const 0))
     (i32.store8 (call $update_flag_addr_for_slot (local.get $slot)) (i32.const 0)))
 
-  (func $update_invalidate_rect (param $hwnd i32) (param $l i32) (param $t i32) (param $r i32) (param $b i32)
-    (local $slot i32) (local $p i32)
-    (if (i32.or
-          (i32.eqz (local.get $hwnd))
-          (i32.or (i32.le_s (local.get $r) (local.get $l))
-                  (i32.le_s (local.get $b) (local.get $t))))
-      (then (return)))
+  ;; Reuse GDI's canonical Boolean sweep without allocating public handles.
+  ;; Publish only a complete result: overflow leaves bands, bbox and count
+  ;; unchanged. The public APIs report failure; void internal callers fail
+  ;; explicitly rather than silently losing damage or widening it to a bbox.
+  (func $update_apply_rect (param $hwnd i32) (param $l i32) (param $t i32)
+        (param $r i32) (param $b i32) (param $mode i32) (result i32)
+    (local $rect i32)
+    (if (i32.or (i32.le_s (local.get $r) (local.get $l))
+                (i32.le_s (local.get $b) (local.get $t)))
+      (then (return (i32.const 1))))
+    (local.set $rect (call $paint_scratch_take))
+    (store.field PaintRect left (local.get $rect) (local.get $l))
+    (store.field.memarg PaintRect top (local.get $rect) (local.get $t))
+    (store.field.memarg PaintRect right (local.get $rect) (local.get $r))
+    (store.field.memarg PaintRect bottom (local.get $rect) (local.get $b))
+    (call $update_apply_bands (local.get $hwnd) (local.get $rect) (i32.const 1) (local.get $mode)))
+
+  ;; One publication point for rectangle and HRGN callers. The sweep writes
+  ;; scratch only; failed unions/subtractions leave the complete store intact.
+  (func $update_apply_bands (param $hwnd i32) (param $bands i32)
+        (param $bands_count i32) (param $mode i32) (result i32)
+    (local $slot i32) (local $p i32) (local $count i32) (local $i i32) (local $q i32)
     (local.set $slot (call $wnd_table_find (local.get $hwnd)))
-    (if (i32.eq (local.get $slot) (i32.const -1)) (then (return)))
+    (if (i32.eq (local.get $slot) (i32.const -1)) (then (return (i32.const 1))))
     (local.set $p (call $update_rect_addr_for_slot (local.get $slot)))
-    (if (i32.eqz (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot))))
+    (local.set $count (call $gdi_rgn_boolean_sweep
+      (i32.add (local.get $p) (i32.const 16))
+      (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot)))
+      (local.get $bands) (local.get $bands_count) (local.get $mode)))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (memory.copy (i32.add (local.get $p) (i32.const 16)) (global.get $GDI_REGION_WORK)
+      (i32.shl (local.get $count) (i32.const 4)))
+    (i64.store (local.get $p) (i64.const 0))
+    (i64.store offset=8 (local.get $p) (i64.const 0))
+    (if (local.get $count)
       (then
-        (i32.store (local.get $p) (local.get $l))
-        (i32.store offset=4 (local.get $p) (local.get $t))
-        (i32.store offset=8 (local.get $p) (local.get $r))
-        (i32.store offset=12 (local.get $p) (local.get $b)))
+        (memory.copy (local.get $p) (global.get $GDI_REGION_WORK) (i32.const 16))
+        (local.set $i (i32.const 1))
+        (block $done (loop $bbox
+          (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+          (local.set $q (i32.add (global.get $GDI_REGION_WORK) (i32.shl (local.get $i) (i32.const 4))))
+          (if (i32.lt_s (i32.load (local.get $q)) (i32.load (local.get $p)))
+            (then (i32.store (local.get $p) (i32.load (local.get $q)))))
+          (if (i32.lt_s (i32.load offset=4 (local.get $q)) (i32.load offset=4 (local.get $p)))
+            (then (i32.store offset=4 (local.get $p) (i32.load offset=4 (local.get $q)))))
+          (if (i32.gt_s (i32.load offset=8 (local.get $q)) (i32.load offset=8 (local.get $p)))
+            (then (i32.store offset=8 (local.get $p) (i32.load offset=8 (local.get $q)))))
+          (if (i32.gt_s (i32.load offset=12 (local.get $q)) (i32.load offset=12 (local.get $p)))
+            (then (i32.store offset=12 (local.get $p) (i32.load offset=12 (local.get $q)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $bbox)))))
+    (i32.store8 (call $update_flag_addr_for_slot (local.get $slot)) (local.get $count))
+    (i32.const 1))
+
+  ;; Copy and clip input bands into the third existing work buffer. The
+  ;; Boolean sweep uses only buffers zero/one, and no callback can run here.
+  ;; No public HRGN is allocated, retained, mutated or consumed. NULL is the
+  ;; full client rectangle; an empty region contributes no rectangles.
+  (func $update_add_region (param $hwnd i32) (param $hrgn i32) (result i32)
+    (local $record i32) (local $src i32) (local $dst i32) (local $count i32)
+    (local $i i32) (local $n i32) (local $cs i32) (local $w i32) (local $h i32)
+    (local $l i32) (local $t i32) (local $r i32) (local $b i32) (local $p i32)
+    (if (local.get $hrgn)
+      (then
+        (local.set $record (call $gdi_rgn_record (local.get $hrgn)))
+        ;; Preserve the historical no-op for invalid handles. The documented
+        ;; contract requires a region created by a region function.
+        (if (i32.eqz (local.get $record)) (then (return (i32.const 1))))
+        (local.set $src (call $gdi_rgn_bands (local.get $record)))
+        (local.set $count (i32.load offset=28 (local.get $record)))))
+    (local.set $cs (call $wnd_get_client_size_packed (local.get $hwnd)))
+    (local.set $w (i32.and (local.get $cs) (i32.const 0xFFFF)))
+    (local.set $h (i32.shr_u (local.get $cs) (i32.const 16)))
+    (local.set $dst (i32.add (global.get $GDI_REGION_WORK)
+      (i32.mul (global.get $GDI_REGION_RECT_STRIDE) (i32.const 2))))
+    (if (i32.eqz (local.get $hrgn))
+      (then
+        (i64.store (local.get $dst) (i64.const 0))
+        (i32.store offset=8 (local.get $dst) (local.get $w))
+        (i32.store offset=12 (local.get $dst) (local.get $h))
+        (local.set $n (i32.and (i32.gt_u (local.get $w) (i32.const 0))
+          (i32.gt_u (local.get $h) (i32.const 0)))))
       (else
-        (if (i32.lt_s (local.get $l) (i32.load (local.get $p)))
-          (then (i32.store (local.get $p) (local.get $l))))
-        (if (i32.lt_s (local.get $t) (i32.load offset=4 (local.get $p)))
-          (then (i32.store offset=4 (local.get $p) (local.get $t))))
-        (if (i32.gt_s (local.get $r) (i32.load offset=8 (local.get $p)))
-          (then (i32.store offset=8 (local.get $p) (local.get $r))))
-        (if (i32.gt_s (local.get $b) (i32.load offset=12 (local.get $p)))
-          (then (i32.store offset=12 (local.get $p) (local.get $b))))))
-    (i32.store8 (call $update_flag_addr_for_slot (local.get $slot)) (i32.const 1)))
+        (block $done (loop $clip
+          (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+          (local.set $p (i32.add (local.get $src) (i32.shl (local.get $i) (i32.const 4))))
+          (local.set $l (i32.load (local.get $p)))
+          (local.set $t (i32.load offset=4 (local.get $p)))
+          (local.set $r (i32.load offset=8 (local.get $p)))
+          (local.set $b (i32.load offset=12 (local.get $p)))
+          (if (i32.lt_s (local.get $l) (i32.const 0)) (then (local.set $l (i32.const 0))))
+          (if (i32.lt_s (local.get $t) (i32.const 0)) (then (local.set $t (i32.const 0))))
+          (if (i32.gt_s (local.get $r) (local.get $w)) (then (local.set $r (local.get $w))))
+          (if (i32.gt_s (local.get $b) (local.get $h)) (then (local.set $b (local.get $h))))
+          (if (i32.and (i32.lt_s (local.get $l) (local.get $r)) (i32.lt_s (local.get $t) (local.get $b)))
+            (then
+              (local.set $p (i32.add (local.get $dst) (i32.shl (local.get $n) (i32.const 4))))
+              (i32.store (local.get $p) (local.get $l))
+              (i32.store offset=4 (local.get $p) (local.get $t))
+              (i32.store offset=8 (local.get $p) (local.get $r))
+              (i32.store offset=12 (local.get $p) (local.get $b))
+              (local.set $n (i32.add (local.get $n) (i32.const 1)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $clip)))))
+    (call $update_apply_bands (local.get $hwnd) (local.get $dst) (local.get $n) (i32.const 2)))
+
+  (func $update_invalidate_rect (param $hwnd i32) (param $l i32) (param $t i32) (param $r i32) (param $b i32)
+    (if (i32.eqz (call $update_apply_rect (local.get $hwnd) (local.get $l) (local.get $t)
+          (local.get $r) (local.get $b) (i32.const 2)))
+      (then (unreachable))))
+
+  ;; Copy exact pending damage into an existing HRGN. No callbacks or handles
+  ;; are retained; the caller's output remains a snapshot after later changes.
+  (func $update_copy_rgn (param $hwnd i32) (param $hrgn i32) (result i32)
+    (local $slot i32) (local $record i32)
+    (local.set $slot (call $wnd_table_find (local.get $hwnd)))
+    (local.set $record (call $gdi_rgn_record (local.get $hrgn)))
+    (if (i32.or (i32.lt_s (local.get $slot) (i32.const 0)) (i32.eqz (local.get $record)))
+      (then (return (i32.const 0))))
+    (call $gdi_rgn_set_buffer (local.get $record)
+      (i32.add (call $update_rect_addr_for_slot (local.get $slot)) (i32.const 16))
+      (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot)))))
+
+  ;; Intersect the already prepared USER clip with this window's exact bands.
+  ;; set_buffer copies the sweep result, so clearing pending damage cannot
+  ;; affect an in-flight DC, including across nested erase/paint callbacks.
+  (func $update_clip_dc (param $hwnd i32) (param $hdc i32) (result i32)
+    (local $slot i32) (local $record i32) (local $count i32)
+    (local.set $slot (call $wnd_table_find (local.get $hwnd)))
+    (local.set $record (call $gdi_rgn_record (call $gdi_dc_system_clip_handle (local.get $hdc))))
+    (if (i32.or (i32.lt_s (local.get $slot) (i32.const 0)) (i32.eqz (local.get $record)))
+      (then (return (i32.const 0))))
+    (local.set $count (call $gdi_rgn_boolean_sweep
+      (call $gdi_rgn_bands (local.get $record)) (i32.load offset=28 (local.get $record))
+      (i32.add (call $update_rect_addr_for_slot (local.get $slot)) (i32.const 16))
+      (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot))) (i32.const 1)))
+    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
+    (call $gdi_rgn_set_buffer (local.get $record) (global.get $GDI_REGION_WORK) (local.get $count)))
 
   ;; Client size for the paint paths: the recorded client rect when there is
   ;; one, and only then the host. Same reasoning as $client_rect_wh_packed —
@@ -5104,37 +5277,46 @@
         (i32.store offset=12 (local.get $dst) (i32.load offset=12 (local.get $p)))))
     (i32.const 1))
 
-  ;; Bounding-rect approximation of ValidateRect. Full validation clears the
-  ;; WAT update state; partial validation only shrinks simple edge strips.
+  ;; Existing internal callers interpret only 0/1. They must not mistake a
+  ;; capacity failure for an empty region and discard its paint notification.
   (func $update_validate_rect (param $hwnd i32) (param $l i32) (param $t i32) (param $r i32) (param $b i32) (result i32)
-    (local $slot i32) (local $p i32) (local $ul i32) (local $ut i32) (local $ur i32) (local $ub i32)
+    (local $empty i32)
+    (local.set $empty (call $update_try_validate_rect (local.get $hwnd) (local.get $l) (local.get $t)
+      (local.get $r) (local.get $b)))
+    (if (i32.lt_s (local.get $empty) (i32.const 0)) (then (unreachable)))
+    (local.get $empty))
+
+  ;; Exact subtraction; 1 means empty, 0 still pending, -1 capacity failure.
+  (func $update_try_validate_rect (param $hwnd i32) (param $l i32) (param $t i32) (param $r i32) (param $b i32) (result i32)
+    (local $slot i32)
     (local.set $slot (call $wnd_table_find (local.get $hwnd)))
     (if (i32.eq (local.get $slot) (i32.const -1)) (then (return (i32.const 1))))
-    (if (i32.eqz (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot))))
-      (then (return (i32.const 1))))
-    (local.set $p (call $update_rect_addr_for_slot (local.get $slot)))
-    (local.set $ul (i32.load (local.get $p)))
-    (local.set $ut (i32.load offset=4 (local.get $p)))
-    (local.set $ur (i32.load offset=8 (local.get $p)))
-    (local.set $ub (i32.load offset=12 (local.get $p)))
-    (if (i32.and
-          (i32.and (i32.le_s (local.get $l) (local.get $ul))
-                   (i32.le_s (local.get $t) (local.get $ut)))
-          (i32.and (i32.ge_s (local.get $r) (local.get $ur))
-                   (i32.ge_s (local.get $b) (local.get $ub))))
+    (if (i32.eqz (call $update_apply_rect (local.get $hwnd) (local.get $l) (local.get $t)
+          (local.get $r) (local.get $b) (i32.const 4)))
+      (then (return (i32.const -1))))
+    (i32.eqz (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot)))))
+
+  ;; Exact HRGN subtraction, with the same 1 empty / 0 pending / -1 failure
+  ;; convention as update_try_validate_rect. Borrow the source bands only for
+  ;; the synchronous sweep; neither the store nor any DC retains its handle.
+  (func $update_subtract_region (param $hwnd i32) (param $hrgn i32) (result i32)
+    (local $slot i32) (local $record i32) (local $cs i32)
+    (local.set $slot (call $wnd_table_find (local.get $hwnd)))
+    (if (i32.eq (local.get $slot) (i32.const -1)) (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $hrgn))
       (then
-        (call $update_clear_hwnd (local.get $hwnd))
-        (return (i32.const 1))))
-    (if (i32.and (i32.le_s (local.get $l) (local.get $ul))
-                 (i32.and (i32.ge_s (local.get $r) (local.get $ur))
-                          (i32.le_s (local.get $t) (local.get $ut))))
+        (local.set $cs (call $host_get_window_client_size (local.get $hwnd)))
+        (return (call $update_try_validate_rect (local.get $hwnd) (i32.const 0) (i32.const 0)
+          (i32.and (local.get $cs) (i32.const 0xFFFF)) (i32.shr_u (local.get $cs) (i32.const 16))))))
+    (local.set $record (call $gdi_rgn_record (local.get $hrgn)))
+    ;; The public contract requires a created region. Preserve the historical
+    ;; invalid-handle no-op rather than inventing a new compatibility result.
+    (if (local.get $record)
       (then
-        (if (i32.gt_s (local.get $b) (local.get $ut))
-          (then (i32.store offset=4 (local.get $p) (local.get $b))))))
-    (if (call $update_rect_is_empty_slot (local.get $slot))
-      (then (call $update_clear_hwnd (local.get $hwnd))))
-    (select (i32.const 0) (i32.const 1)
-      (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot)))))
+        (if (i32.eqz (call $update_apply_bands (local.get $hwnd)
+              (call $gdi_rgn_bands (local.get $record)) (i32.load offset=28 (local.get $record)) (i32.const 4)))
+          (then (return (i32.const -1))))))
+    (i32.eqz (i32.load8_u (call $update_flag_addr_for_slot (local.get $slot)))))
 
   ;; $invalidate_hwnd(hwnd): mark $hwnd dirty so a WM_PAINT gets delivered on
   ;; the next GetMessageA cycle. For the main top-level, GetMessageA reads
@@ -5471,12 +5653,62 @@
       (br $scan)))
     (i32.const 0))
 
+  ;; Internal WM_PAINT is independent of update damage. NC_FLAGS bits 4/5
+  ;; (values 16/32) are private pending/returned-empty state, separate from
+  ;; the existing low four NC bits. The existing slot reset owns their
+  ;; destruction/reuse lifetime. Neither bit implies damage or erase.
+  (func $internalpaint_pending_slot (param $slot i32) (result i32)
+    (i32.ne (i32.and (i32.load
+      (i32.add (global.get $NC_FLAGS) (i32.shl (local.get $slot) (i32.const 2))))
+      (i32.const 16)) (i32.const 0)))
+
+  (func $internalpaint_pending (param $hwnd i32) (result i32)
+    (i32.ne (i32.and (call $nc_flags_test (local.get $hwnd)) (i32.const 16)) (i32.const 0)))
+
+  (func $internalpaint_request (param $hwnd i32) (param $flags i32)
+    (if (i32.and (local.get $flags) (i32.const 2))
+      (then (call $nc_flags_set (local.get $hwnd) (i32.const 16))))
+    (if (i32.and (local.get $flags) (i32.const 16))
+      (then (call $nc_flags_clear (local.get $hwnd) (i32.const 16)))))
+
+  ;; Consume before entering any guest callback. A new request made inside
+  ;; that callback belongs to the next cycle and is never cleared on return.
+  (func $internalpaint_consume (param $hwnd i32)
+    (if (call $internalpaint_pending (local.get $hwnd))
+      (then
+        (if (i32.eqz (call $update_get_rect (local.get $hwnd) (i32.const 0)))
+          (then (call $nc_flags_set (local.get $hwnd) (i32.const 32))))
+        (call $nc_flags_clear (local.get $hwnd) (i32.const 16)))))
+
+  (func $internalpaint_empty (param $hwnd i32) (result i32)
+    (i32.and
+      (i32.ne (i32.and (call $nc_flags_test (local.get $hwnd)) (i32.const 48)) (i32.const 0))
+      (i32.eqz (call $update_get_rect (local.get $hwnd) (i32.const 0)))))
+
+  ;; A pump scopes these fields to one fetch and saves/restores the outer
+  ;; values in WAT locals, including on redirects/yields. Nested pumps cannot
+  ;; replace their caller's filters. No guest continuation retains them.
+  (global $internalpaint_filter (mut i32) (i32.const 0))
+  (global $internalpaint_min (mut i32) (i32.const 0))
+  (global $internalpaint_max (mut i32) (i32.const 0))
+  (global $internalpaint_remove (mut i32) (i32.const 1))
+
+  ;; Consume only at a removing selection, before any guest callback. The
+  ;; existing pumps still own PAINT_FLAGS, damage, child seeding and MSG.
+  (func $paint_select_next_dirty (result i32)
+    (local $hwnd i32)
+    (local.set $hwnd (call $paint_select_next_dirty_filtered
+      (global.get $internalpaint_filter) (global.get $internalpaint_min) (global.get $internalpaint_max)))
+    (if (global.get $internalpaint_remove)
+      (then (call $internalpaint_consume (local.get $hwnd))))
+    (local.get $hwnd))
+
   ;; $paint_select_next_dirty(): WAT-owned WM_PAINT selection.
   ;; A window is paintable when WAT marked its paint bit and its WAT-owned
   ;; update rect is non-empty.
-  (func $paint_select_next_dirty (result i32)
+  (func $paint_select_next_dirty_filtered (param $filter i32) (param $min i32) (param $max i32) (result i32)
     (local $i i32) (local $hwnd i32) (local $style i32) (local $cs i32) (local $ctrl_wh i32)
-    (local $status_fallback i32)
+    (local $status_fallback i32) (local $internal i32)
     ;; Main-window invalidation historically used $paint_pending while child
     ;; windows used PAINT_FLAGS. The region-driven selector is the single
     ;; paint source now, so mirror main pending into the same flag table.
@@ -5484,12 +5716,19 @@
           (i32.ne (global.get $paint_pending) (i32.const 0))
           (i32.ne (global.get $main_hwnd) (i32.const 0)))
       (then (call $paint_flag_set (global.get $main_hwnd))))
-    ;; Nothing dirty on any thread: the walk below cannot select or clear
-    ;; anything. This is the common answer for a game polling PeekMessage.
-    (if (i32.eqz (call $paint_dirty_count)) (then (return (i32.const 0))))
+    ;; Internal requests need no PAINT_FLAGS/update entry. Scan their shared
+    ;; slot state too, respecting the same owner and public message filters.
     (block $done (loop $scan
       (br_if $done (i32.ge_u (local.get $i) (call $wnd_slot_end)))
-      (if (call $paint_flag_mine (local.get $i))
+      (local.set $hwnd (i32.load (call $wnd_record_addr (local.get $i))))
+      (local.set $internal (call $internalpaint_pending_slot (local.get $i)))
+      (if (i32.and
+            (i32.or (call $paint_flag_mine (local.get $i))
+              (i32.and (local.get $internal)
+                (i32.or (i32.eqz (i32.load (call $wnd_thread_addr (local.get $i))))
+                  (i32.eq (i32.load (call $wnd_thread_addr (local.get $i))) (global.get $current_thread_id)))))
+            (call $shared_post_queue_matches (local.get $hwnd) (i32.const 15)
+              (local.get $filter) (local.get $min) (local.get $max)))
         (then
           (local.set $hwnd (i32.load (call $wnd_record_addr (local.get $i))))
           (local.set $style (call $wnd_get_style (local.get $hwnd)))
@@ -5517,7 +5756,8 @@
                   (if (i32.eq (local.get $hwnd) (global.get $main_hwnd))
                     (then (global.set $paint_pending (i32.const 0)))))
                 (else
-                  (if (call $update_get_rect (local.get $hwnd) (call $paint_scratch_take))
+                  (if (i32.or (local.get $internal)
+                        (call $update_get_rect (local.get $hwnd) (call $paint_scratch_take)))
                     (then
                       ;; Native status bars paint after their guest-owned
                       ;; siblings so late non-client work cannot cover them.
@@ -5715,6 +5955,7 @@
                     (br $found)))
                 (if (call $update_get_rect (local.get $hwnd) (call $paint_scratch_take))
                   (then
+                    (call $internalpaint_consume (local.get $hwnd))
                     (if (local.get $native_status)
                       (then
                         ;; Status bars bypass the ordinary control dispatcher.
@@ -7277,20 +7518,29 @@
       (br $scan)))
     (i32.const 0))
 
+  ;; The one writer of the process-wide format counter: returns the value
+  ;; before adding $n. Registered ids are 0xC000 + the counter after the add.
+  ;; Guest threads share it (S12 policy rmw: one atomic add).
+  (func $clipboard_fmt_counter_fetch_add (param $n i32) (result i32)
+    (i32.atomic.rmw.add (global.get $CLIPBOARD_STATE) (local.get $n)))
+
+  (func $clipfmt_next_id (result i32)
+    (i32.add (i32.const 0xC001) (call $clipboard_fmt_counter_fetch_add (i32.const 1))))
+
   (func $clipboard_get_rtf_format_id (result i32)
-    (if (i32.eqz (global.get $clipboard_rtf_format_id))
+    (if (i32.eqz (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)))
       (then
-        (global.set $clipboard_fmt_counter
-          (i32.add (global.get $clipboard_fmt_counter) (i32.const 1)))
-        (global.set $clipboard_rtf_format_id
-          (i32.add (i32.const 0xC000) (global.get $clipboard_fmt_counter)))))
-    (global.get $clipboard_rtf_format_id))
+        ;; Two threads may race here; the first id published wins (the
+        ;; loser's id is simply never handed out).
+        (drop (i32.atomic.rmw.cmpxchg offset=4 (global.get $CLIPBOARD_STATE)
+          (i32.const 0) (call $clipfmt_next_id)))))
+    (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)))
 
   ;; Intern one ANSI format name. Names are compared case-insensitively, as
   ;; RegisterClipboardFormat documents, and the id is stable for the life of the
   ;; process — registering is idempotent, there is no unregister.
   (func $clipfmt_intern (param $name_g i32) (result i32)
-    (local $i i32) (local $e i32) (local $copy i32)
+    (local $i i32) (local $e i32) (local $copy i32) (local $id i32)
     (if (i32.eqz (local.get $name_g)) (then (return (i32.const 0))))
     (if (i32.eqz (call $gl8 (local.get $name_g))) (then (return (i32.const 0))))
     (block $done (loop $scan
@@ -7306,18 +7556,13 @@
     ;; call. It cannot be shared with a later registration of the same name, but
     ;; a zero return means "invalid format" and would be worse.
     (if (i32.ge_u (local.get $i) (global.get $CLIPFORMAT_SLOTS))
-      (then
-        (global.set $clipboard_fmt_counter
-          (i32.add (global.get $clipboard_fmt_counter) (i32.const 1)))
-        (return (i32.add (i32.const 0xC000) (global.get $clipboard_fmt_counter)))))
+      (then (return (call $clipfmt_next_id))))
     (local.set $copy (call $guest_strdup (local.get $name_g)))
     (if (i32.eqz (local.get $copy)) (then (return (i32.const 0))))
-    (global.set $clipboard_fmt_counter
-      (i32.add (global.get $clipboard_fmt_counter) (i32.const 1)))
+    (local.set $id (call $clipfmt_next_id))
     (i32.store (local.get $e) (local.get $copy))
-    (i32.store offset=4 (local.get $e)
-      (i32.add (i32.const 0xC000) (global.get $clipboard_fmt_counter)))
-    (i32.load offset=4 (local.get $e)))
+    (i32.store offset=4 (local.get $e) (local.get $id))
+    (local.get $id))
 
   ;; The name of a registered format, or 0. GetClipboardFormatName reads this.
   (func $clipfmt_name_of (param $id i32) (result i32)
@@ -7346,7 +7591,7 @@
     ;; global pointing at the interned value so both agree.
     (if (i32.and (i32.ne (local.get $id) (i32.const 0))
                  (call $guest_str_is_rich_text_format_a (local.get $ansi_g)))
-      (then (global.set $clipboard_rtf_format_id (local.get $id))))
+      (then (i32.atomic.store offset=4 (global.get $CLIPBOARD_STATE) (local.get $id))))
     (if (local.get $wide) (then (call $heap_free (local.get $ansi_g))))
     (local.get $id))
 
@@ -7569,9 +7814,9 @@
           (i32.ne (global.get $clipboard_binary_ptr) (i32.const 0)))
       (then (return (i32.const 1))))
     (if (i32.and
-          (i32.ne (global.get $clipboard_rtf_format_id) (i32.const 0))
+          (i32.ne (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)) (i32.const 0))
           (i32.and
-            (i32.eq (local.get $fmt) (global.get $clipboard_rtf_format_id))
+            (i32.eq (local.get $fmt) (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)))
             (i32.ne (global.get $clipboard_rtf_present) (i32.const 0))))
       (then (return (i32.const 1))))
     (i32.const 0))
@@ -7589,9 +7834,9 @@
         (call $heap_global_mark (global.get $clipboard_ptr))
         (return (global.get $clipboard_ptr))))
     (if (i32.and
-          (i32.ne (global.get $clipboard_rtf_format_id) (i32.const 0))
+          (i32.ne (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)) (i32.const 0))
           (i32.and
-            (i32.eq (local.get $fmt) (global.get $clipboard_rtf_format_id))
+            (i32.eq (local.get $fmt) (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)))
             (i32.ne (global.get $clipboard_rtf_present) (i32.const 0))))
       (then
         (call $heap_global_mark (global.get $clipboard_rtf_ptr))

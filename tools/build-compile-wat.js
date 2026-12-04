@@ -207,8 +207,9 @@ function compileWatx(replicatedDispatch) {
     }
     out[key] = appendSection(Buffer.from(r.wasmBinary), stamp);
   }
-  // A THIRD, optional artifact: the same module with a wasm `name` custom
-  // section. Opt in with WINE_WAT_NAMES=1 or --names.
+  // A THIRD, optional artifact: the same module with complete function/global
+  // identities in its wasm `name` section, emitted from the compiler's resolved
+  // maps. Opt in with WINE_WAT_NAMES=1 or --names.
   //
   // Why it is a separate file and not a flag on the canonical one: an
   // instantiation failure or a trap reports a function INDEX and nothing else
@@ -238,6 +239,13 @@ async function publishArtifact(output, bytes) {
   let mode;
   try {
     mode = (await fs.promises.stat(output)).mode & 0o777;
+    // Compilation and validation still run in full. Repeated builds often
+    // produce identical bytes; avoid allocating another complete module just
+    // to rename it over the same artifact. Compare bytes, not timestamps or
+    // provenance, and only reuse regular entries (a symlink must be replaced).
+    const entry = await fs.promises.lstat(output);
+    if (entry.isFile() && entry.size === bytes.length &&
+        (await fs.promises.readFile(output)).equals(bytes)) return;
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
@@ -287,6 +295,9 @@ async function publishArtifact(output, bytes) {
   // Written only after both artifacts validated and published, so a fresh
   // facts file never describes a build that failed.
   if (facts) {
+    // Bind the final stamped tail-call bytes, not the pre-custom-section
+    // compiler buffer. A later/partial build cannot pass strict preflight.
+    facts.artifact = require(path.join(__dirname, 'watx-facts.js')).moduleFingerprint(bytes);
     require(path.join(__dirname, 'watx-facts.js')).writeFacts(facts, FACTS_OUT);
     console.log(`Facts: ${path.relative(ROOT, FACTS_OUT)}`);
   }

@@ -3752,7 +3752,7 @@
     (local $win_x i32) (local $win_y i32) (local $win_cx i32) (local $win_cy i32)
     (local $host_win_x i32) (local $host_win_y i32) (local $host_win_cx i32) (local $host_win_cy i32)
     (local $detected_class i32) (local $wat_statusbar i32) (local $wat_tab i32) (local $class_wa i32) (local $title_wa i32)
-    (local $startup_cmd i32)
+    (local $startup_cmd i32) (local $cs_native i32)
     ;; Copy stack parameters that USER32 owns for the whole CreateWindowExA
     ;; operation. Later helper/import calls may use scratch paths; do not keep
     ;; treating the caller's stack frame as the source of truth.
@@ -4377,11 +4377,16 @@
           (i32.ge_u (local.get $tmp) (i32.const 0xFFFF0000))
           (i32.eqz (global.get $cbt_hook_proc)))
       (then
+        ;; Our procs read CREATESTRUCT text as ANSI; CreateWindowExW's is UTF-16.
+        (local.set $cs_native (call $createstruct_narrow_for_native
+          (i32.add (call $wnd_scratch) (i32.const 0x00))))
         (drop (call $wat_wndproc_dispatch
           (local.get $hwnd)
           (i32.const 0x0001)
           (i32.const 0)
-          (i32.add (call $wnd_scratch) (i32.const 0x00))))
+          (select (local.get $cs_native) (i32.add (call $wnd_scratch) (i32.const 0x00))
+            (local.get $cs_native))))
+        (if (local.get $cs_native) (then (call $heap_free (local.get $cs_native))))
         (call $startup_create_show (local.get $hwnd))
         (i32.store offset=0 (global.get $reg_base) (local.get $hwnd))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 52)))
@@ -4478,9 +4483,14 @@
     (if (i32.eq (call $wnd_table_get (local.get $hwnd)) (global.get $WNDPROC_CTRL_NATIVE))
       (then
         (global.set $pending_child_create (i32.const 0))
+        ;; Our procs read CREATESTRUCT text as ANSI; CreateWindowExW's is UTF-16.
+        (local.set $cs_native (call $createstruct_narrow_for_native
+          (i32.add (call $wnd_scratch) (i32.const 0x00))))
         (drop (call $wat_wndproc_dispatch
           (local.get $hwnd) (i32.const 0x0001) (i32.const 0)
-          (i32.add (call $wnd_scratch) (i32.const 0x00))))))
+          (select (local.get $cs_native) (i32.add (call $wnd_scratch) (i32.const 0x00))
+            (local.get $cs_native))))
+        (if (local.get $cs_native) (then (call $heap_free (local.get $cs_native))))))
     ;; COMCTL32's CreateToolbarEx queries GetWindowLong(hwnd, 0)
     ;; immediately after CreateWindowExA returns. Let the registered toolbar
     ;; wndproc run WM_NCCREATE/WM_CREATE synchronously so it can install that
@@ -5492,7 +5502,8 @@
     ;; UpdateWindow consumes existing damage; it is not InvalidateRect.
     ;; In particular a clean window sends no WM_PAINT, and a partial update
     ;; must not be expanded to the entire client before BeginPaint sees it.
-    (if (i32.eqz (call $update_get_rect (local.get $arg0) (call $paint_scratch_take)))
+    (if (i32.eqz (i32.or (call $internalpaint_pending (local.get $arg0))
+          (call $update_get_rect (local.get $arg0) (call $paint_scratch_take))))
       (then (return (i32.const 0))))
     (call $paint_flag_set (local.get $arg0))
     (call $defwndproc_do_ncpaint (local.get $arg0))
@@ -5505,11 +5516,13 @@
             (i32.eqz (call $ctrl_is_subclassed (local.get $arg0))))
           (call $wnd_is_effectively_visible (local.get $arg0)))
       (then
+        (call $internalpaint_consume (local.get $arg0))
         (drop (call $control_wndproc_dispatch
           (local.get $arg0) (i32.const 0x000F) (i32.const 0) (i32.const 0)))
         (return (i32.const 0))))
     (if (i32.eqz (call $wnd_is_effectively_visible (local.get $arg0)))
       (then (return (i32.const 0))))
+    (call $internalpaint_consume (local.get $arg0))
     (call $wnd_table_get (local.get $arg0)))
 
   ;; Shared by UpdateWindow and MoveWindow(TRUE); no API stack cleanup here.
@@ -5593,8 +5606,7 @@
   (func $keyboard_hook_from_queue
       (param $msg_ptr i32) (param $ncode i32) (param $arg_bytes i32) (result i32)
     (local $msg i32) (local $ret i32)
-    (if (i32.or (i32.eqz (global.get $user_queue_input_flags))
-                (i32.eqz (global.get $keyboard_hook_proc)))
+    (if (i32.eqz (global.get $user_queue_input_flags))
       (then (return (i32.const 0))))
     (local.set $msg (call $gl32 (i32.add (local.get $msg_ptr) (i32.const 4))))
     (if (i32.eqz
@@ -5603,6 +5615,15 @@
                     (i32.eq (local.get $msg) (i32.const 0x0101)))
             (i32.or (i32.eq (local.get $msg) (i32.const 0x0104))
                     (i32.eq (local.get $msg) (i32.const 0x0105)))))
+      (then (return (i32.const 0))))
+    ;; Forwarded hardware input advances the owner's table only on removal,
+    ;; even when no keyboard hook is installed. Posted key-shaped MSGs have
+    ;; no hardware flag and never enter this path.
+    (if (i32.eqz (local.get $ncode))
+      (then (call $input_sync_keyboard_note (local.get $msg)
+        (call $gl32 (i32.add (local.get $msg_ptr) (i32.const 8)))
+        (call $gl32 (i32.add (local.get $msg_ptr) (i32.const 12))))))
+    (if (i32.eqz (global.get $keyboard_hook_proc))
       (then (return (i32.const 0))))
     (local.set $ret (call $gl32 (i32.load offset=16 (global.get $reg_base))))
     (i32.store offset=16 (global.get $reg_base)
@@ -5888,6 +5909,7 @@
 
   (func $handle_GetMessageA_pump (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $sp i32) (local $ret i32) (local $eat i32) (local $receipt i32)
+    (local $paint_filter i32) (local $paint_min i32) (local $paint_max i32) (local $paint_remove i32)
     (if (call $incoming_send_yield) (then (return)))
     ;; A capped frame is paced at the pump that closes it (09a8 $present_pump).
     (if (call $present_pump) (then (return)))
@@ -5897,8 +5919,20 @@
     (local.set $ret (call $gl32 (local.get $sp)))
     (if (i32.eqz (global.get $code16)) (then (call $nc_track_apply)))
     (loop $fetch
+      (local.set $paint_filter (global.get $internalpaint_filter))
+      (local.set $paint_min (global.get $internalpaint_min))
+      (local.set $paint_max (global.get $internalpaint_max))
+      (local.set $paint_remove (global.get $internalpaint_remove))
+      (global.set $internalpaint_filter (local.get $arg1))
+      (global.set $internalpaint_min (local.get $arg2))
+      (global.set $internalpaint_max (local.get $arg3))
+      (global.set $internalpaint_remove (i32.const 1))
       (call $handle_GetMessageA_fetch (local.get $arg0) (local.get $arg1) (local.get $arg2)
         (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
+      (global.set $internalpaint_filter (local.get $paint_filter))
+      (global.set $internalpaint_min (local.get $paint_min))
+      (global.set $internalpaint_max (local.get $paint_max))
+      (global.set $internalpaint_remove (local.get $paint_remove))
       (if (global.get $code16) (then (return)))
       (if (i32.eqz (global.get $user_queue_input_flags)) (then (return)))
       (if (i32.ne (i32.load (global.get $reg_base)) (i32.const 1)) (then (return)))
@@ -6030,6 +6064,7 @@
     (local.set $msg (i32.and (local.get $packed) (i32.const 0xFFFF)))
     (global.set $user_queue_input_flags (i32.const 1))
     (global.set $input_return_token (global.get $pending_input_token))
+    (call $input_sync_note (local.get $msg) (i32.shr_u (local.get $packed) (i32.const 16)))
     (local.set $hotkey_msg (local.get $msg))
     (local.set $hotkey (call $hotkey_match
       (local.get $hotkey_msg) (i32.shr_u (local.get $packed) (i32.const 16))))
@@ -6051,7 +6086,6 @@
     (i32.shr_u (local.get $packed) (i32.const 16)))
     (call $gs32 (i32.add (local.get $msg_ptr) (i32.const 12))
     (global.get $pending_input_lparam))
-    (call $input_sync_note (local.get $msg) (i32.shr_u (local.get $packed) (i32.const 16)))
     (call $msg_store_input_tail
       (local.get $msg_ptr)
       (local.get $tmp)
@@ -6263,6 +6297,7 @@
 
   (func $handle_PeekMessageA_pump (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
     (local $sp i32) (local $ret i32) (local $eat i32) (local $receipt i32)
+    (local $paint_filter i32) (local $paint_min i32) (local $paint_max i32) (local $paint_remove i32)
     (if (call $incoming_send_yield) (then (return)))
     ;; A capped frame is paced at the pump that closes it (09a8 $present_pump).
     (if (call $present_pump) (then (return)))
@@ -6272,8 +6307,20 @@
     (local.set $ret (call $gl32 (local.get $sp)))
     (if (i32.eqz (global.get $code16)) (then (call $nc_track_apply)))
     (loop $fetch
+      (local.set $paint_filter (global.get $internalpaint_filter))
+      (local.set $paint_min (global.get $internalpaint_min))
+      (local.set $paint_max (global.get $internalpaint_max))
+      (local.set $paint_remove (global.get $internalpaint_remove))
+      (global.set $internalpaint_filter (local.get $arg1))
+      (global.set $internalpaint_min (local.get $arg2))
+      (global.set $internalpaint_max (local.get $arg3))
+      (global.set $internalpaint_remove (i32.and (local.get $arg4) (i32.const 1)))
       (call $handle_PeekMessageA_fetch (local.get $arg0) (local.get $arg1) (local.get $arg2)
         (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
+      (global.set $internalpaint_filter (local.get $paint_filter))
+      (global.set $internalpaint_min (local.get $paint_min))
+      (global.set $internalpaint_max (local.get $paint_max))
+      (global.set $internalpaint_remove (local.get $paint_remove))
       (if (global.get $code16) (then (return)))
       (if (i32.eqz (i32.and (local.get $arg4) (i32.const 1))) (then (return)))
       (if (i32.eqz (global.get $user_queue_input_flags)) (then (return)))
@@ -6413,7 +6460,7 @@
             (global.set $input_return_token (global.get $pending_input_token))
             (if (i32.and (local.get $arg4) (i32.const 1))
               (then (global.set $pending_input_packed (i32.const 0))
-                (call $input_sync_note (local.get $msg)
+                (call $input_sync_note (i32.and (local.get $packed) (i32.const 0xFFFF))
                   (i32.shr_u (local.get $packed) (i32.const 16)))
                 (call $native_user_event (i32.const 8) (local.get $packed))))
             (if (local.get $hotkey)
@@ -6671,7 +6718,9 @@
             (i32.and (i32.le_u (local.get $arg2) (i32.const 0x7FF0))
                      (i32.ge_u (local.get $arg3) (i32.const 0x7FF0)))))
       (then
-        (if (call $timer_check_due (local.get $arg0) (i32.and (local.get $arg4) (i32.const 1)))
+        (if (call $timer_check_due (local.get $arg0)
+              (select (i32.const 1) (i32.const 2)
+                (i32.and (local.get $arg4) (i32.const 1))))
           (then
             (i32.store offset=0 (global.get $reg_base) (i32.const 1))
             (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24))) (return)))))
@@ -6784,15 +6833,6 @@
     (call $callback_feed_emit (i32.const 2))
     (global.set $steps (i32.const 0))
     (return)))
-    ;; Thread messages have hwnd == NULL. Real DispatchMessage does not route
-    ;; them through a window proc; applications either handle them in their
-    ;; message loop or the dispatch is a no-op. The MM_TIMER pseudo-message
-    ;; above is our one hwnd-free callback exception.
-    (if (i32.eqz (call $gl32 (local.get $arg0)))
-      (then
-        (i32.store offset=0 (global.get $reg_base) (i32.const 0))
-        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)))
-        (return)))
     ;; WM_TIMER with callback (lParam != 0): call callback(hwnd, WM_TIMER, timerID, tickcount)
     (if (i32.and (i32.eq (call $gl32 (i32.add (local.get $arg0) (i32.const 4))) (i32.const 0x0113))
     (i32.ne (call $gl32 (i32.add (local.get $arg0) (i32.const 12))) (i32.const 0)))
@@ -6813,6 +6853,13 @@
     (global.set $eip (call $gl32 (i32.add (local.get $arg0) (i32.const 12)))) ;; callback addr
     (global.set $steps (i32.const 0))
     (return)))
+    ;; Ordinary thread messages have no window proc. TIMERPROC and the
+    ;; MM_TIMER callback above also support hwnd == NULL and dispatch first.
+    (if (i32.eqz (call $gl32 (local.get $arg0)))
+      (then
+        (i32.store offset=0 (global.get $reg_base) (i32.const 0))
+        (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)))
+        (return)))
     ;; Registered tabs likewise keep their guest wndproc for layout and normal
     ;; messages, but WAT mirrors input/state and owns their shared-surface paint.
     (if (call $tab_native_is (call $gl32 (local.get $arg0)))
@@ -7536,6 +7583,16 @@
         (i32.store offset=16 (global.get $reg_base)
           (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
         (return)))
+    ;; WM_CANCELMODE releases this window's capture. Do not release capture
+    ;; transferred to another window by an application callback.
+    (if (i32.eq (local.get $arg1) (i32.const 0x001F))
+      (then
+        (if (i32.eq (call $capture_current_thread) (local.get $arg0))
+          (then (drop (call $capture_replace (i32.const 0)))))
+        (i32.store (global.get $reg_base) (i32.const 0))
+        (i32.store offset=16 (global.get $reg_base)
+          (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
+        (return)))
     ;; WM_NOTIFYFORMAT NF_QUERY: the Windows95 SDK specifies NFR_ANSI for
     ;; an ANSI parent. Keep native controls, Unicode windows and NF_REQUERY
     ;; on their existing paths (DefDlgProcW also reaches this handler).
@@ -8161,6 +8218,81 @@
     (i32.store offset=0 (global.get $reg_base) (local.get $ok))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
   )
+
+  ;; Partial SendMessageCallbackA: scalar WM_FONTCHANGE broadcast with no
+  ;; completion proc, within this VM and on the calling thread only.
+  ;; Other routes fail explicitly until sent-message/completion queues exist.
+  (func $handle_SendMessageCallbackA (param $arg0 i32) (param $arg1 i32)
+      (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $sp i32) (local $snapshot i32) (local $p i32)
+    (local $i i32) (local $n i32) (local $h i32) (local $error i32)
+    (local.set $sp (i32.load offset=16 (global.get $reg_base)))
+    (block $finish
+      ;; Six args: arg4 is lpResultCallBack; dwData is [sp+24]. There is
+      ;; nothing to do with dwData when no completion proc is requested.
+      (local.set $error (i32.const 50)) ;; explicit emulator ERROR_NOT_SUPPORTED
+      (br_if $finish (i32.ne (local.get $arg0) (i32.const 0xFFFF)))
+      (br_if $finish (i32.ne (local.get $arg1) (i32.const 0x001D)))
+      (br_if $finish (i32.ne (local.get $arg2) (i32.const 0)))
+      (br_if $finish (i32.ne (local.get $arg3) (i32.const 0)))
+      (br_if $finish (i32.ne (local.get $arg4) (i32.const 0)))
+      (br_if $finish (global.get $code16))
+      (br_if $finish (global.get $host_shadow))
+      (local.set $snapshot (call $heap_alloc
+        (i32.mul (global.get $MAX_WINDOWS) (i32.const 16))))
+      (if (i32.eqz (local.get $snapshot))
+        (then (local.set $error (i32.const 8)) (br $finish)))
+      ;; Snapshot stable identities before callbacks; include hidden/disabled
+      ;; top-level windows and owned popups, exclude WS_CHILD/message-only.
+      ;; Preflight all target threads before producing any send side effects.
+      (block $collected (loop $collect
+        (br_if $collected (i32.ge_u (local.get $i) (global.get $MAX_WINDOWS)))
+        (local.set $h (call $wnd_slot_hwnd (local.get $i)))
+        (if (i32.and (i32.and (i32.ne (local.get $h) (i32.const 0))
+                (i32.eqz (call $wnd_lookup_retired (local.get $h))))
+              (i32.and
+                (i32.eqz (i32.and (call $wnd_get_style (local.get $h))
+                  (i32.const 0x40000000)))
+                (i32.ne (call $wnd_get_parent (local.get $h)) (i32.const -3))))
+          (then
+            (br_if $finish (i32.ne (call $wnd_get_thread (local.get $h))
+              (global.get $current_thread_id)))
+            (br_if $finish (call $win16_is_far_proc (call $wnd_table_get (local.get $h))))
+            (local.set $p (call $g2w (i32.add (local.get $snapshot)
+              (i32.mul (local.get $n) (i32.const 16)))))
+            (i32.store (local.get $p) (local.get $h))
+            (i64.store offset=8 (local.get $p) (call $wnd_lookup_generation (local.get $h)))
+            (local.set $n (i32.add (local.get $n) (i32.const 1)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $collect)))
+      (local.set $i (i32.const 0))
+      (block $sent (loop $send
+        (br_if $sent (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $p (call $g2w (i32.add (local.get $snapshot)
+          (i32.mul (local.get $i) (i32.const 16)))))
+        (local.set $h (i32.load (local.get $p)))
+        ;; A preceding recipient may have destroyed/replaced another target.
+        (if (i32.and
+              (i32.and (i64.ne (i64.load offset=8 (local.get $p)) (i64.const 0))
+                (i32.eqz (call $wnd_lookup_retired (local.get $h))))
+              (i64.eq (i64.load offset=8 (local.get $p))
+                (call $wnd_lookup_generation (local.get $h))))
+          (then
+            (br_if $finish (i32.ne (call $wnd_get_thread (local.get $h))
+              (global.get $current_thread_id)))
+            (drop (call $wnd_send_message (local.get $h) (local.get $arg1)
+              (local.get $arg2) (local.get $arg3)))
+            ;; LRESULT=0 is a valid wndproc result, not API failure.
+            (if (i32.eqz (global.get $wnd_send_completed))
+              (then (local.set $error (i32.const 1460)) (br $finish)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $send)))
+      (local.set $error (i32.const 0)))
+    (if (local.get $snapshot) (then (call $heap_free (local.get $snapshot))))
+    (if (local.get $error) (then (global.set $last_error (local.get $error))))
+    (i32.store (global.get $reg_base) (i32.eqz (local.get $error)))
+    ;; Leave return EIP to ordinary thunk dispatch, consume return+6 args.
+    (i32.store offset=16 (global.get $reg_base) (i32.add (local.get $sp) (i32.const 28))))
 
   ;; CreateMDIWindowA(class, title, style, x, y, cx, cy, hwndClient, hInst,
   ;; lParam): USER's direct form of WM_MDICREATE (VB5CCE.EXE creates its code

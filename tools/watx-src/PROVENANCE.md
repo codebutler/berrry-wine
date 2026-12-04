@@ -82,7 +82,7 @@ at the bottom of this file, not left to whoever is editing.
 b14a37f71a9a4173f9abf187b2983910dee1a6c35db95d8ff3833bbc572fec23  tools/watx.js
 ef37c325225a95aaf8ddb5186a9c6cea1aa00fb4040e9077767e432011800236  tools/watx-src/compiler-parser.js
 b2d79b473ac8d3083c33d9d6e635f04aeae2c33c35a2907767f503f38ecb0a03  tools/watx-src/compiler-stages.js
-db8a815ff0b6bd034c7a912faefea7e3b18646a13f8dcab91d200b0a329ecb3f  tools/watx-src/compiler-codegen.js
+66053bf9b990fed58ce7bdfb54e921e9eb08c4ef86e39cfa17bd1a361def2567  tools/watx-src/compiler-codegen.js
 6fcbff858dc4a79f8bd382d1d3341dc9cd0c59d94d8146779f786dd750cd311d  tools/watx-src/compiler.js
 293c1a233359bf142bf5badceb3399c92b79a653a86085681142b2037d80fce4  test/watx-compiler-wine-parity.test.js
 ec8d02e4ef5d55521f477ff341036cabf803a40c0c75dc1ca0d0de4704668cb9  test/watx-compiler-production.test.js
@@ -146,6 +146,6 @@ without re-sealing. Both lines are rewritten together by
 CHANGELOG already names the new digest.
 
 ```seal
-manifest-sha256   762661ff225a6ead22410a846758eb42b01d32e2ab9f94b696596a4bdb13faf1
-changelog-sha256  fa75ee0605eb3df8373c76b0bd755036adcc98dfce65a30036afb04a6220f6a4
+manifest-sha256   b4aa01534f07daab876046684e9714df930bad082cb0e55d91b317ec3fd66bbe
+changelog-sha256  37849d4ac9d42bd1ad167c9daac1b85f24b4c0e822942034a070b3712ca850a0
 ```

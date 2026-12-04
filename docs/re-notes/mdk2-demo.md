@@ -1,14 +1,36 @@
 # MDK2 demo (BioWare/Interplay, 2000)
 
-**Status: registered (`mdk2_demo`); current native startup is blocked by GL
-symbol rejection (95 observed names remain unsupported after the 2026-11-02
-normal, texture-coordinate, vertex, raster-position, integer lighting and light/material query implementations, 9bafbc319, 9f56285e2 and
-7170d9afa, 80ebba348, 8480aed7f and bb2cef8fe; see [normal evidence](gl-typed-normal-family-20261102.md),
-[texture-coordinate evidence](gl-typed-texcoord-family-20261102.md) and
-[vertex evidence](gl-typed-vertex-family-20261102.md) and
-[raster evidence](gl-raster-position-family-20261102.md) and
-[integer lighting evidence](gl-integer-light-material-fog-20261102.md) and
-[query evidence](gl-light-material-query-20261102.md)).** Historical Chromium/WebGL
+Current MDK2-STARTUP-CONTROL-20261202 follow-up: [2026-12-04 original tutorial
+target predicates, input contract and snapshot preflight](mdk2-target-contract-preflight-20261204.md).
+Static only; no new gameplay or performance qualification.
+
+The [bounded read-only tutorial reader](mdk2-readonly-tutorial-state-20261204.md)
+now resolves stage/tasks/holdstate and a named dummy's hitcount/dead through
+byte-pinned original Lua userdata/mate/class layouts. Scratch reader controls
+pass; original runtime and new target-hit/performance qualification remain open.
+
+The [state18 sniper target classifier](mdk2-sniper-target-reader-20261204.md)
+now pins both named targets and the native damage predicate. Its scratch identity
+reader and copied-callback controls pass; physical death and original runtime
+hits remain UNKNOWN pending passive callback integration.
+
+**Status: registered (`mdk2_demo`); current original startup UNKNOWN.**
+[2026-12-04 retained startup](mdk2-launch-log-open-repair-20261204.md) observed
+successful context binding and post-video `ResumeThread` return to `0x4534a9`,
+then stopped early on a monitor error; exit/EOF and completed batches remain
+UNKNOWN. The [bounded post-context static path](mdk2-post-context-startup-static-20261204.md)
+identifies the immediate conditional resource-reload scan `0x4548f0` and its
+next completion boundary **`0x4534ae`**. A selected record may hand a request
+to the resumed file worker and poll through `SleepEx(10,TRUE)`; neither record
+selection nor scan completion is observed. No current rendering claim follows.
+[2026-12-04 source inventory](mdk2-current-gl-startup-gaps-20261204.md)
+predicts resolution of all 212 historically rejected GL/WGL names, including
+the later 95-name subset; none currently dispatches directly to the fail-fast
+GL handler. This supersedes the stale 95-name startup blocker, but is not a
+runtime or semantic acceptance result. The retained startup supplies positive
+context/resume boundaries; the next observation is the narrow scan completion
+described above, if separately authorized.
+Historical Chromium/WebGL
 runs rendered Menu, New Game, the intro and tutorial and took input;
 projective vertices work since 9be0a0efb, and FSCALE fixed the black world
 after the intro (see Black world). Those runs do not establish current

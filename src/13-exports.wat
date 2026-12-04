@@ -523,8 +523,11 @@
                 (i32.or (global.get $anim_live_count)
                   (i32.eq (global.get $eip) (global.get $WIN16_TASK_ENTRY))))))
         (then (call $writer_invalidate (i32.const 3))))))
-    (call $help_macro_resume_check)
-    (call $help_document_vfs_resume_check)
+    ;; Both checks return at once unless their phase global is set; testing it
+    ;; here keeps their HELP_STATE reads out of $run when V8 inlines them
+    ;; (an inlined atomic load cost about 0.5% Spelunky gameplay CPU).
+    (if (global.get $help_macro_frames) (then (call $help_macro_resume_check)))
+    (if (global.get $help_vfs_phase) (then (call $help_document_vfs_resume_check)))
     (if (global.get $pending_active) (then (call $pending_gap)))
     (global.set $pending_active (i32.const 1))
     (global.set $pending_seen (i32.const 1))
@@ -706,6 +709,11 @@
               (then
                 (i32.store offset=4 (local.get $hc_slot)
                   (i32.add (i32.load offset=4 (local.get $hc_slot)) (i32.const 1)))
+                ;; --value-probe: a probed slot also hands the block-entry
+                ;; state to the host (tag -256-slot), which keys a histogram
+                ;; on registers and guest memory (lib/value-probe.js).
+                (if (i32.and (i32.shr_u (global.get $count_probe_mask) (local.get $hc_i)) (i32.const 1))
+                  (then (call $host_log_eip (i32.sub (i32.const -256) (local.get $hc_i)))))
                 (if (i32.eqz (local.get $hc_i))
                   (then
                     (if (i32.eqz (global.get $hit0_first_caller))
@@ -804,6 +812,7 @@
       ;; would find nothing but zeros.
       (if (global.get $code16)
         (then
+          (call $committed_return_unsupported (i32.const 32))
           (if (i32.and
                 (i32.ne (global.get $WIN16_THUNK_SEL) (i32.const 0))
                 (i32.eq (global.get $sreg_cs) (global.get $WIN16_THUNK_SEL)))
@@ -832,7 +841,10 @@
           (if (i32.and
                 (i32.eq (global.get $eip) (local.get $prev_eip))
                 (i32.eqz (global.get $handler_set_eip)))
-            (then (global.set $eip (call $gl32 (local.get $prev_esp)))))
+            (then
+              (global.set $eip (call $gl32 (local.get $prev_esp)))
+              (call $committed_return_record (i32.const 5) (local.get $prev_eip)
+                (global.get $eip) (local.get $prev_esp))))
           (br $main)))
       ;; A wndproc marker (0xFFFE____/0xFFFF____) called directly as code.
       (if (i32.ge_u (global.get $eip) (i32.const 0xFFFE0000))
@@ -920,6 +932,8 @@
     (global.set $blocks_running_outer (local.get $saved_running_outer))
     (global.set $api_handler_depth (local.get $saved_api_depth))
     (global.set $block_budget (local.get $saved_budget))
+    ;; Lazy x87 image (06 $phys80_stale): the host sees the eager bytes.
+    (call $phys80_sync)
     (global.set $pending_active (i32.const 0)))
 
   ;; Blocks retired since the instance started, including the running call's
@@ -931,6 +945,48 @@
 
   ;; Blocks the last run() call retired, and the halt reason behind it (see the
   ;; $last_run_halt comment in 01-header.wat for the codes).
+  ;; ---- CLI service clock (lib/batch-clock.js createServiceClock) ----
+  ;; Guest time there is (blocks every instance retired) * 1000 / bps + paused
+  ;; ms. The host used to work that out on every GetTickCount / timeGetTime /
+  ;; QueryPerformanceCounter: one import, plus a get_blocks_now export back in
+  ;; for each instance on the stack. When this instance is the clock's only
+  ;; one on the stack, the same arithmetic over the same ledger is done here,
+  ;; and nothing crosses. Any other case (a nested instance, a host that
+  ;; observes get_ticks, real time, the batch clock) still asks the host.
+  ;;
+  ;; Add this instance's blocks since its last flush to the shared total. The
+  ;; host flushes through svc_flush, never by reading get_blocks_now, so the
+  ;; two sides cannot both count the same blocks.
+  (func $svc_flush_self (result i32)
+    (local $now i32)
+    (local.set $now (call $blocks_now))
+    (drop (i64.atomic.rmw.add (global.get $SERVICE_CLOCK)
+      (i64.extend_i32_u (i32.sub (local.get $now) (global.get $svc_last)))))
+    (global.set $svc_last (local.get $now))
+    (local.get $now))
+  (func (export "svc_flush") (result i32) (call $svc_flush_self))
+  ;; Join the ledger now: later flushes count from here. bps 0 leaves every
+  ;; time read to the host.
+  (func (export "svc_attach") (param $bps i32) (result i32)
+    (global.set $svc_bps (local.get $bps))
+    (global.set $svc_last (call $blocks_now))
+    (global.get $svc_last))
+  (func $service_clock_ticks (result i32)
+    (drop (call $svc_flush_self))
+    (i32.and
+      (i32.wrap_i64 (i64.add
+        (i64.div_u
+          (i64.mul (i64.atomic.load (global.get $SERVICE_CLOCK)) (i64.const 1000))
+          (i64.extend_i32_u (global.get $svc_bps)))
+        (i64.atomic.load offset=8 (global.get $SERVICE_CLOCK))))
+      (i32.const 0x7FFFFFFF)))
+  (func $host_get_ticks (result i32)
+    (if (result i32)
+        (i32.and (i32.ne (global.get $svc_bps) (i32.const 0))
+                 (i32.eq (i32.atomic.load offset=16 (global.get $SERVICE_CLOCK)) (i32.const 1)))
+      (then (call $service_clock_ticks))
+      (else (call $host_get_ticks_import))))
+
   (func (export "get_last_run_blocks") (result i32) (global.get $last_run_blocks))
   (func (export "get_last_run_halt")   (result i32) (global.get $last_run_halt))
   (func (export "get_block_budget")    (result i32) (global.get $block_budget))
@@ -977,6 +1033,10 @@
   ;; DEBUG EXPORTS
   ;; ============================================================
   (func (export "get_eip") (result i32) (global.get $eip))
+  ;; EFLAGS as pushfd would push it, from the lazy flag state. Read-only. The
+  ;; replay guest-state hash (tools/wasm-replay/guest-state.js) uses it so two
+  ;; runs whose lazy encodings differ but whose flags agree compare equal.
+  (func (export "get_eflags") (result i32) (call $build_eflags))
   (func (export "get_dbg_prev_eip") (result i32) (global.get $dbg_prev_eip))
   ;; The block before that one. When a thread jumps into blank memory, prev_eip
   ;; is already inside the blank memory — the useful address is the block that
@@ -1168,7 +1228,7 @@
     (if (result i32) (global.get $help_cur_topic)
       (then (i32.sub (global.get $help_cur_topic) (i32.const 1)))
       (else (i32.const -1))))
-  (func (export "get_help_view_back_count") (result i32) (global.get $help_back_count))
+  (func (export "get_help_view_back_count") (result i32) (i32.load offset=4 (global.get $HELP_STATE)))
   (func (export "test_help_view_go_back") (call $help_go_back))
 
   (func (export "get_sync_msg_depth") (result i32) (global.get $sync_msg_depth))
@@ -2275,6 +2335,7 @@
       (param $thunk_gs i32) (param $thunk_ge i32) (param $num_th i32)
       (param $main_rsrc_rva i32)
     (local $pe_off i32)
+    (call $committed_return_unsupported (i32.const 8))
     (if (global.get $pending_seen) (then (call $pending_gap)))
     (if (global.get $native_store_on) (then (call $native_store_invalidate)))
     (if (i32.and (global.get $selective_watch_on) (global.get $selective_watch_running))
@@ -2283,6 +2344,7 @@
     ;; A reused Worker instance must not retain heap-backed queue overflow from
     ;; its previous guest thread. Do this before replacing allocator cursors.
     (call $post_queue_reset)
+    (call $input_sync_keyboard_reset)
     ;; Which page-index split this process chose (set_page_index_layout).
     (call $page_index_layout_apply)
     ;; The three per-thread arenas are split, not strided: the main thread
@@ -2318,7 +2380,10 @@
         (global.set $THREAD_BASE (region.addr $THREAD_CACHE_BASE 0))
         (global.set $THREAD_END (i32.add (global.get $THREAD_BASE)
           (global.get $THREAD_CACHE_MAIN_BYTES)))
-        (call $uop_set_arena (global.get $UOP_ARENA) (global.get $UOP_ARENA_SIZE))
+        ;; --uop-opt 0x8000 (A1): the big main arena
+        (if (i32.and (global.get $uop_opt) (i32.const 0x8000))
+          (then (call $uop_set_arena (global.get $UOP_ARENA_BIG) (global.get $UOP_ARENA_BIG_SIZE)))
+          (else (call $uop_set_arena (global.get $UOP_ARENA) (global.get $UOP_ARENA_SIZE))))
         (global.set $spill_base (region.addr $THREAD_SPILL 0))
         (global.set $spill_end (region.addr $THREAD_SPILL 0x80000))))
     (global.set $spill_active (i32.const 0))
@@ -2332,6 +2397,11 @@
       (i32.mul (local.get $tid) (global.get $REGFILE_STRIDE))))
     (global.set $fpu_base (i32.add (global.get $FPU_FILE)
       (i32.mul (local.get $tid) (global.get $FPU_FILE_STRIDE))))
+    (global.set $fpu_image_base (i32.add (global.get $FPU_IMAGE_META)
+      (i32.mul (local.get $tid) (global.get $FPU_IMAGE_META_STRIDE))))
+    (memory.fill (global.get $fpu_image_base) (i32.const 0) (global.get $FPU_IMAGE_META_STRIDE))
+    (memory.fill (global.get $fpu_base) (i32.const 0) (global.get $FPU_FILE_STRIDE))
+    (call $fpu_reset (i32.const 0x037F))
     ;; A reused tid slot must not hand a new thread its predecessor's XMM.
     (global.set $xmm_base (i32.add (global.get $XMM_FILE)
       (i32.mul (local.get $tid) (global.get $XMM_FILE_STRIDE))))
@@ -2560,8 +2630,39 @@
     (call $present_set_pace_mode (local.get $mode)))
   (func (export "get_present_smooth_delay_us") (result i32)
     (global.get $present_smooth_delay_us))
+  ;; Vsync'd Flip ($dx_flip_vsync, on by default; 0 = the old unpaced Flip,
+  ;; the A/B arm). Per instance, so a host sets it on every thread instance.
+  ;; Turning it off also drops a flip still pending.
   (func (export "set_flip_vsync") (param $on i32)
-    (global.set $dx_flip_vsync (i32.ne (local.get $on) (i32.const 0))))
+    (global.set $dx_flip_vsync (i32.ne (local.get $on) (i32.const 0)))
+    (if (i32.eqz (local.get $on)) (then (global.set $flip_pending (i32.const 0)))))
+  (func (export "get_flip_vsync") (result i32) (global.get $dx_flip_vsync))
+  ;; DDCAPS2_FLIPINTERVAL (0x200000) / DDCAPS2_FLIPNOVSYNC (0x400000): what
+  ;; GetCaps reports and therefore which Flip flags are honoured.
+  (func (export "set_flip_caps") (param $caps i32)
+    (global.set $dx_flip_caps (i32.and (local.get $caps) (i32.const 0x00600000))))
+  ;; The census in src/01-header.wat ($flip_stat_*): 0 queued, 1 NOVSYNC
+  ;; passed, 2 parks, 3 DDERR_WASSTILLDRAWING, 4 Flip parks, 5 Lock parks,
+  ;; 6 Blt/BltFast parks, 7 frame ends the present cap left to the vsync,
+  ;; 8 NOVSYNC honoured, 9 spin parks.
+  (func (export "get_flip_vsync_stat") (param $i i32) (result i32)
+    (block $d (block $9 (block $8 (block $7 (block $6 (block $5 (block $4 (block $3 (block $2 (block $1 (block $0
+      (br_table $0 $1 $2 $3 $4 $5 $6 $7 $8 $9 $d (local.get $i)))
+      (return (global.get $flip_stat_queued)))
+      (return (global.get $flip_stat_novsync)))
+      (return (global.get $flip_stat_parks)))
+      (return (global.get $flip_stat_stilldrawing)))
+      (return (global.get $flip_stat_flip_parks)))
+      (return (global.get $flip_stat_lock_parks)))
+      (return (global.get $flip_stat_blt_parks)))
+      (return (global.get $flip_stat_uncapped)))
+      (return (global.get $flip_stat_novsync_honoured)))
+      (return (global.get $flip_stat_spin_parks)))
+    (i32.const 0))
+  ;; Test seams: is a flip pending (without retiring it), and its deadline.
+  (func (export "test_flip_pending") (result i32) (global.get $flip_pending))
+  (func (export "test_flip_pending_due_ms") (result i32) (global.get $flip_pending_due_ms))
+  (func (export "test_flip_pending_from") (result i32) (global.get $flip_pending_from))
   ;; Unit-test seams for the model itself: both are pure functions of a guest
   ;; millisecond, so they can be checked without running a guest at all.
   (func (export "test_vblank_next_boundary") (param $now i32) (result i32)
@@ -2571,6 +2672,7 @@
   (func (export "test_vblank_in_blank") (param $now i32) (result i32)
     (call $vblank_in_blank (local.get $now)))
   (func (export "test_vblank_reset")
+    (global.set $flip_pending (i32.const 0))
     (global.set $vblank_wait_active (i32.const 0))
     (global.set $vblank_host_driven (i32.const 0))
     (global.set $vblank_counter (i32.const 0))
@@ -2651,6 +2753,11 @@
   (func (export "set_spin_work_max") (param $n i32)
     (global.set $spin_work_max (local.get $n)))
   (func (export "get_spin_work_max") (result i32) (global.get $spin_work_max))
+  ;; Bytes of guest stack the empty-peek detector requires unchanged between
+  ;; two peeks (see $peek_spin_stack_bytes in 01-header.wat); 0 = no check.
+  (func (export "set_peek_spin_stack_bytes") (param $n i32)
+    (global.set $peek_spin_stack_bytes (local.get $n)))
+  (func (export "get_peek_spin_stack_bytes") (result i32) (global.get $peek_spin_stack_bytes))
   ;; Mask of callee-saved registers that must match between two reads of one
   ;; context (see $spin_regs_check in 01-header.wat): bit0 EBX, bit1 EBP,
   ;; bit2 ESI, bit3 EDI; 15 is the default and 0 the A/B arm without it.
@@ -2709,6 +2816,8 @@
     (global.set $clock_spin_parks (i32.const 0))
     (global.set $peek_spin_count (i32.const 0))
     (global.set $peek_spin_seq (i32.const 0))
+    (global.set $peek_spin_blk (call $blocks_now))
+    (global.set $peek_spin_stack (call $peek_spin_stack_hash))
     (global.set $peek_spin_ret (i32.const 0))
     (global.set $peek_spin_esp (i32.const 0))
     (global.set $peek_spin_parks (i32.const 0)))
@@ -3250,6 +3359,7 @@
     (i32.load offset=4 (i32.add (global.get $HIT_COUNT_BASE)
                                 (i32.shl (local.get $slot) (i32.const 3)))))
   (func (export "clear_counts") (global.set $hit_count_n (i32.const 0)) (call $dbg_recompute))
+  (func (export "set_count_probe_mask") (param $mask i32) (global.set $count_probe_mask (local.get $mask)))
   ;; Who reached slot 0's address (see $hit0_first_caller in 01-header.wat).
   (func (export "get_hit0_first_caller") (result i32) (global.get $hit0_first_caller))
   (func (export "get_hit0_last_caller")  (result i32) (global.get $hit0_last_caller))
@@ -3623,6 +3733,16 @@
   (func (export "get_fpu_top") (result i32) (global.get $fpu_top))
   (func (export "get_fpu_sw") (result i32) (global.get $fpu_sw))
   (func (export "get_fpu_tags") (result i32) (global.get $fpu_tag))
+  ;; The rest of the x87 state a test compares whole (test-x87-native.js):
+  ;; the control word, the exact-integer shadow tags, and where the current
+  ;; thread's FPU file (f64 slots, shadows at +64), 80-bit image metadata
+  ;; (sign/exponent per slot, valid mask at +16) and MMX file (the image
+  ;; mantissas) are.
+  (func (export "get_fpu_cw") (result i32) (global.get $fpu_cw))
+  (func (export "get_fpu_raw_tags") (result i32) (global.get $fpu_raw_tag))
+  (func (export "get_fpu_file_addr") (result i32) (global.get $fpu_base))
+  (func (export "get_fpu_image_addr") (result i32) (global.get $fpu_image_base))
+  (func (export "get_mmx_file_addr") (result i32) (global.get $mmx_base))
   (func (export "get_bx_x87_native_uops") (result i64)
     (global.get $bx_x87_native_uops))
   (func (export "set_block_exec_carry") (param $flag i32)
@@ -4784,7 +4904,7 @@
   ;; namespaces must yield independent atoms and independent reference counts.
   ;; Non-OLE clipboard inspection/helpers for renderer shortcuts and tests.
   (func (export "clipboard_rtf_format_id") (result i32)
-    (global.get $clipboard_rtf_format_id))
+    (i32.atomic.load offset=4 (global.get $CLIPBOARD_STATE)))
   (func (export "clipboard_get_rtf_format_id") (result i32)
     (call $clipboard_get_rtf_format_id))
   (func (export "clipboard_register_format_a") (param $name_g i32) (result i32)
@@ -5510,6 +5630,14 @@
   (func (export "clip_cursor_top")      (result i32) (global.get $clip_cursor_t))
   (func (export "clip_cursor_right")    (result i32) (global.get $clip_cursor_r))
   (func (export "clip_cursor_bottom")   (result i32) (global.get $clip_cursor_b))
+  ;; Host mirror only: no guest dispatch, input, or cursor movement.
+  (func (export "sync_clip_cursor") (param $active i32)
+    (param $l i32) (param $t i32) (param $r i32) (param $b i32)
+    (global.set $clip_cursor_l (local.get $l))
+    (global.set $clip_cursor_t (local.get $t))
+    (global.set $clip_cursor_r (local.get $r))
+    (global.set $clip_cursor_b (local.get $b))
+    (global.set $clip_cursor_active (local.get $active)))
   (func (export "set_focus_hwnd")       (param i32)  (global.set $focus_hwnd (local.get 0)))
   ;; Set focus via the proper SETFOCUS/KILLFOCUS message round-trip so
   ;; per-class focus bits + default-button flip + invalidates fire.

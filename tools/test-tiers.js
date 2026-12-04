@@ -8,7 +8,52 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..');
 const TEST_NAME = /^(?:test-[A-Za-z0-9._-]+|[A-Za-z0-9._-]+\.test)\.js$/;
 
+// test-mmx-x87-alias.js and test-mmx-x87-images.js exercise literal opcode
+// fixtures against the normal build module; both belong to the default unit tier.
+// test-x87-fist-precision-status.js and test-mmx-copy64-alias.js also use
+// normal production defaults and belong to the default unit tier.
+// test-x87-frndint-image.js, test-x87-image-compare.js and
+// test-x87-adjacent-compare.js use embedded literals and production defaults.
+// test-x87-sign-exchange.js and test-x87-scale-image.js use literal images
+// and production defaults, so the normal unit tier includes both.
+// test-x87-fscale-exact-subnormal.js, test-x87-fscale-rounded-subnormal.js,
+// test-x87-extract-image.js and test-x87-fxam-image.js likewise use embedded
+// literal images and production defaults in the normal unit tier.
+// test-x87-extract-subnormal.js and test-x87-compare-subnormal.js use embedded
+// masked canonical finite literals and production defaults in the unit tier.
+// test-x87-fxam-subnormal.js uses embedded canonical image literals and
+// production defaults in the unit tier.
+// test-x87-extract-zero.js uses embedded canonical image literals and
+// production defaults in the unit tier.
+// test-x87-extract-special.js and test-x87-scale-special.js use embedded
+// canonical special image literals and production defaults in the unit tier.
+// test-x87-sqrt-special.js uses embedded canonical special image literals
+// and production defaults in the unit tier.
+// test-x87-sqrt-exact.js uses bounded embedded exact-root literals by default;
+// selected + sweep explicitly cover the full normal exponent qualification.
+// test-x87-fcmov-images.js uses bounded canonical image literals by default;
+// an explicit full matrix also covers all retained PC/RC and status seeds.
+// test-x87-sqrt-subnormal.js uses bounded exact subnormal literals by default;
+// explicit full covers all legal PC/RC modes and retained status seeds.
+// test-x87-sqrt-rounded.js uses 13 bounded normal literals in binades 0,1,2,48;
+// explicit full covers 2376 rows across legal PC/RC and nine status seeds.
+// test-ascii-adjust.js has bounded defaults; full covers AAA/AAS and AAD,
+// including same-address cache paths and focused AAM/AAD interaction.
+// test-aam-lock.js uses a bounded authored AAM matrix in the unit tier,
+// including cold/cached LOCK rejection and unprefixed base-zero exceptions.
+// test-xlat-fs.js covers FS decoys, changing cached FS bases, and preserved
+// ordinary/code16 execution and unsupported PE32 address67 rejection.
+// test-rotate-count.js covers bounded ROL/ROR counts, full-cycle CF,
+// defined flags, raw zero-count state, and actual cold/cache execution.
+// test-bit-zf.js covers preserved ZF, CF/data, signed bitstring indexes,
+// real flag producers and full state guards on actual cold/cache paths.
+// test-cmps-fs.js covers FS source/ES destination, repeat termination, DF,
+// zero-count state and changed operands at the same cached instruction address.
+// test-pop-memory-stack-address.js covers old stack reads, post-increment ESP
+// destinations and PUSH/POP ESP controls in the default portable unit tier.
 // Most tests are fast, in-process UNIT tests. Browser/application tests use
+// test-decimal-adjust.js uses a bounded embedded matrix in the unit tier;
+// explicit full/excluded/control modes cover the exhaustive qualification.
 // stable filename conventions so adding one does not require a second commit
 // to a central manifest. These patterns are deliberately conservative: an
 // unmatched test stays in the pre-commit tier instead of silently disappearing
