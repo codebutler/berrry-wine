@@ -55,6 +55,21 @@ const extraWat = String.raw`
   ${call('WebBrowserInPlaceObject_InPlaceDeactivate', 1)}
   ${call('WebBrowserInPlaceObject_UIDeactivate', 1)}
   ${call('WebBrowserInPlaceObject_SetObjectRects', 3)}
+  ${call('WebBrowserViewObject_SetAdvise', 4)}
+  ${call('WebBrowserViewObject_GetAdvise', 4)}
+  ${call('WebBrowserViewObject_GetExtent', 5)}
+  ${call('WebBrowserViewObject_GetColorSet', 5)}
+  ${call('WebBrowserViewObject_Freeze', 5)}
+  ${call('WebBrowserViewObject_Unfreeze', 2)}
+  ${call('WebBrowserViewObject_Draw', 5)}
+  (func (export "t_pixel") (param $hdc i32) (param $x i32) (param $y i32) (result i32)
+    (local $desc i32)
+    (local.set $desc (global.get $GDI_BLIT_DST_DESC))
+    (if (result i32) (call $gdi_surface_descriptor (local.get $hdc) (local.get $desc))
+      (then (call $gdi_raster_get_pixel (local.get $desc)
+        (call $gdi_line_map_x (local.get $desc) (local.get $x))
+        (call $gdi_line_map_y (local.get $desc) (local.get $y))))
+      (else (i32.const -1))))
   ${call('IWebBrowser2_get_Silent', 2)}
   ${call('IWebBrowser2_put_Silent', 2)}
   ${call('IWebBrowser2_get_Visible', 2)}
@@ -121,7 +136,9 @@ const extraWat = String.raw`
     'IWebBrowser2_put_Visible', 'IWebBrowser2_get_ReadyState', 'IWebBrowser2_get_Silent',
     'IWebBrowser2_put_Silent', 'WebBrowserInPlaceObject_GetWindow',
     'WebBrowserInPlaceObject_InPlaceDeactivate', 'WebBrowserInPlaceObject_UIDeactivate',
-    'WebBrowserInPlaceObject_SetObjectRects',
+    'WebBrowserInPlaceObject_SetObjectRects', 'WebBrowserViewObject_Draw',
+    'WebBrowserViewObject_GetColorSet', 'WebBrowserViewObject_Freeze', 'WebBrowserViewObject_Unfreeze',
+    'WebBrowserViewObject_SetAdvise', 'WebBrowserViewObject_GetAdvise', 'WebBrowserViewObject_GetExtent',
   ];
   for (const name of implemented) {
     const row = table.find(e => e.name === name);
@@ -460,6 +477,78 @@ const extraWat = String.raw`
     expectDone(8, 0, 'final Release while active');
   }
   console.log('PASS  DoVerb in-place activation: IOleInPlaceSite sequence, child view at the context rect, SetObjectRects, HIDE, deactivation, Close, refusal, teardown');
+
+  // ---- IViewObject2: the advise sink, the picture and its extent ----
+  // An ATL host QIs IViewObjectEx, IViewObject2 then IViewObject and calls
+  // SetAdvise through the last without checking it (AOL Instant Messenger
+  // 4.8's ticker jumped through NULL when none was answered).
+  {
+    const VS_A = 0x00800000, VS_B = 0x00810000;
+    const vsA = mkObj(VS_A, 8), vsB = mkObj(VS_B, 8);
+    const obj = create();
+    const vo = qi(obj, guid([0x0000010D, 0, 0x000000C0, 0x46000000]));
+    assert(vo, 'IViewObject');
+    assert.strictEqual(qi(obj, guid([0x00000127, 0, 0x000000C0, 0x46000000])) >>> 0, vo, 'IViewObject2 is the same');
+    e.guest_write32(out, 0xfeedface);
+    assert.strictEqual(e.t_WebBrowser_QueryInterface(frame(), obj,
+      guid([0x3AF24292, 0x11CE0C96, 0xAA00CFA0, 0xB80A6000]), out) >>> 0, 0x80004002, 'no IViewObjectEx');
+
+    e.t_WebBrowserViewObject_SetAdvise(frame(), vo, 1, 0, vsA);
+    e.t_resume(expectCallN(slot(VS_A, 1), vsA, 1, 'SetAdvise AddRefs the sink').ctx, 2);
+    expectDone(20, 0, 'SetAdvise(A)');
+    const pAsp = e.guest_alloc(12) >>> 0;
+    e.t_WebBrowserViewObject_GetAdvise(frame(), vo, pAsp, pAsp + 4, pAsp + 8);
+    e.t_resume(expectCallN(slot(VS_A, 1), vsA, 1, 'GetAdvise AddRefs for the caller').ctx, 3);
+    expectDone(20, 0, 'GetAdvise');
+    assert.deepStrictEqual([0, 4, 8].map(o => e.guest_read32(pAsp + o) >>> 0), [1, 0, vsA], 'aspects, advf, sink');
+    e.t_WebBrowserViewObject_SetAdvise(frame(), vo, 1, 2, vsB);
+    e.t_resume(expectCallN(slot(VS_B, 1), vsB, 1, 'SetAdvise(B) AddRefs B').ctx, 1);
+    e.t_resume(expectCallN(slot(VS_A, 2), vsA, 1, 'then Releases A').ctx, 0);
+    expectDone(20, 0, 'SetAdvise(B)');
+    e.t_WebBrowserViewObject_GetAdvise(frame(), vo, pAsp, pAsp + 4, 0);
+    expectDone(20, 0, 'GetAdvise without a sink pointer');
+    assert.strictEqual(e.guest_read32(pAsp + 4), 2, 'advf kept');
+
+    const sz = e.guest_alloc(8) >>> 0;
+    assert.strictEqual(e.t_WebBrowserViewObject_GetExtent(frame(), vo, 1, -1, 0, sz) >>> 0, 0);
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 24, 'GetExtent pops ret + 5 args');
+    assert.deepStrictEqual([e.guest_read32(sz), e.guest_read32(sz + 4)], [1323, 529], 'the HIMETRIC extent');
+    assert.strictEqual(e.t_WebBrowserViewObject_GetExtent(frame(), vo, 4, -1, 0, sz) >>> 0, 0x8004006B,
+      'another aspect: DV_E_DVASPECT');
+    frame();
+    e.guest_write32(ESP + 28, out);
+    e.guest_write32(out, 0xfeed);
+    assert.strictEqual(e.t_WebBrowserViewObject_GetColorSet(ESP, vo, 1, -1, 0, 0) >>> 0, 1, 'GetColorSet: S_FALSE');
+    assert.strictEqual(e.guest_read32(out), 0, 'with no color set');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 32);
+    assert.strictEqual(e.t_WebBrowserViewObject_Freeze(frame(), vo, 1, -1, 0, out) >>> 0, 0x80004001, 'Freeze: E_NOTIMPL');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 24);
+    assert.strictEqual(e.t_WebBrowserViewObject_Unfreeze(frame(), vo, 0) >>> 0, 0x80004001, 'Unfreeze: E_NOTIMPL');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 12);
+
+    // Draw onto a container window's DC, over the bounds given.
+    const parent = e.t_make_parent();
+    const hdc = parent + 0x40000;
+    const bounds = e.guest_alloc(16) >>> 0;
+    [20, 30, 60, 70].forEach((v, i) => e.guest_write32(bounds + 4 * i, v));
+    assert.notStrictEqual(e.t_pixel(hdc, 40, 50) & 0xFFFFFF, 0xFFFFFF, 'not white before Draw');
+    frame();
+    e.guest_write32(ESP + 28, hdc);
+    e.guest_write32(ESP + 32, bounds);
+    assert.strictEqual(e.t_WebBrowserViewObject_Draw(ESP, vo, 1, -1, 0, 0) >>> 0, 0, 'Draw');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 48, 'Draw pops ret + 11 args');
+    assert.strictEqual(e.t_pixel(hdc, 40, 50) & 0xFFFFFF, 0xFFFFFF, 'Draw fills the bounds with COLOR_WINDOW');
+    assert.notStrictEqual(e.t_pixel(hdc, 10, 10) & 0xFFFFFF, 0xFFFFFF, 'and only the bounds');
+    frame();
+    e.guest_write32(ESP + 28, hdc);
+    e.guest_write32(ESP + 32, bounds);
+    assert.strictEqual(e.t_WebBrowserViewObject_Draw(ESP, vo, 4, -1, 0, 0) >>> 0, 0x8004006B, 'Draw(ICON): DV_E_DVASPECT');
+
+    e.t_WebBrowser_Release(frame(), obj);
+    e.t_resume(expectCallN(slot(VS_B, 2), vsB, 1, 'final Release Releases the view sink').ctx, 0);
+    expectDone(8, 0, 'final Release with a view sink');
+  }
+  console.log('PASS  IViewObject2: SetAdvise/GetAdvise ownership, GetExtent, GetColorSet, Freeze, Draw, final Release');
 
   // ---- IWebBrowser2 properties and navigation ----
   {

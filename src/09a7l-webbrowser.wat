@@ -16,14 +16,15 @@
   ;; (OLEIVERB_INPLACEACTIVATE), sets IWebBrowser2::Visible and Navigate2s to a
   ;; local .htm file, then Unadvises, Closes and releases it.
   ;;
-  ;; What this object is: one DxObject (type 36) behind five interfaces --
+  ;; What this object is: one DxObject (type 36) behind six interfaces --
   ;; IOleObject (also IUnknown), IPersistStreamInit (also IPersist),
-  ;; IOleControl, IWebBrowser2 (also IWebBrowserApp, IWebBrowser, IDispatch)
-  ;; and IOleInPlaceObject (also IOleWindow) -- sharing the object's reference
-  ;; count. The DxObject holds the client site (misc0, one owned reference)
+  ;; IOleControl, IWebBrowser2 (also IWebBrowserApp, IWebBrowser, IDispatch),
+  ;; IOleInPlaceObject (also IOleWindow) and IViewObject2 (also IViewObject)
+  ;; -- sharing the object's reference count. The DxObject holds the client site (misc0, one owned reference)
   ;; and a guest-heap state block (misc1, layout below). The object owns
-  ;; references on its client site, on every advise sink and, while in-place
-  ;; active, on the container's IOleInPlaceSite, and gives each back through
+  ;; references on its client site, on every advise sink, on the
+  ;; IViewObject::SetAdvise sink and, while in-place active, on the
+  ;; container's IOleInPlaceSite, and gives each back through
   ;; the OLE guest-callback transaction (09a7b-ole.wat, operations 2, 5, 6,
   ;; 8, 39 and 40).
   ;;
@@ -53,6 +54,7 @@
   ;;   +104 IOleInPlaceFrame out, +108 IOleInPlaceUIWindow out
   ;;   +112 in-place site acquired by QueryInterface, not yet published
   ;;   +116 DoVerb's own hwndParent (fallback when GetWindow fails)
+  ;;   +120 IViewObject::SetAdvise sink (owned), +124 its aspects, +128 advf
   ;;   +148 advise entries, +152 count, +156 capacity, +160 next connection
   ;; The advise fields sit at exactly the offsets the static OLE handler keeps
   ;; them at (09a7b-ole.wat: $ole_static_advise_reserve/_commit/_find_advise/
@@ -64,6 +66,7 @@
   (global $WEBBROWSER_OLECTL_VTBL (mut i32) (i32.const 0))
   (global $WEBBROWSER_WB2_VTBL (mut i32) (i32.const 0))
   (global $WEBBROWSER_IPO_VTBL (mut i32) (i32.const 0))
+  (global $WEBBROWSER_VO_VTBL (mut i32) (i32.const 0))
   (global $WEBBROWSER_STATE_SIZE i32 (i32.const 164))
   ;; The native control class of the in-place window (09c3-controls.wat).
   (global $WEBBROWSER_VIEW_CLASS i32 (i32.const 36))
@@ -80,7 +83,9 @@
         (global.set $WEBBROWSER_WB2_VTBL
           (call $init_com_vtable (global.get $API_ID_IWebBrowser2_BASE) (i32.const 71)))
         (global.set $WEBBROWSER_IPO_VTBL
-          (call $init_com_vtable (global.get $API_ID_WebBrowserInPlaceObject_BASE) (i32.const 9))))))
+          (call $init_com_vtable (global.get $API_ID_WebBrowserInPlaceObject_BASE) (i32.const 9)))
+        (global.set $WEBBROWSER_VO_VTBL
+          (call $init_com_vtable (global.get $API_ID_WebBrowserViewObject_BASE) (i32.const 10))))))
 
   ;; One factory-owned reference on the IOleObject identity; the caller
   ;; queries the requested interface and drops this reference.
@@ -182,6 +187,16 @@
           (call $guid_words_equal (local.get $iid_wa)
             (i32.const 0x00000114) (i32.const 0) (i32.const 0x000000C0) (i32.const 0x46000000)))
       (then (local.set $vtbl (global.get $WEBBROWSER_IPO_VTBL))))
+    ;; IViewObject2 {00000127-0000-0000-C000-000000000046} derives from
+    ;; IViewObject {0000010D-0000-0000-C000-000000000046}. IViewObjectEx is
+    ;; not answered: a container falls back to IViewObject2 (an IE4-era
+    ;; control has no Ex).
+    (if (i32.or
+          (call $guid_words_equal (local.get $iid_wa)
+            (i32.const 0x00000127) (i32.const 0) (i32.const 0x000000C0) (i32.const 0x46000000))
+          (call $guid_words_equal (local.get $iid_wa)
+            (i32.const 0x0000010D) (i32.const 0) (i32.const 0x000000C0) (i32.const 0x46000000)))
+      (then (local.set $vtbl (global.get $WEBBROWSER_VO_VTBL))))
     (if (i32.eqz (local.get $vtbl)) (then (return (i32.const 0x80004002)))) ;; E_NOINTERFACE
     (local.set $wrapper (call $dx_get_wrapper_for_vtbl
       (call $dx_slot_of (call $dx_from_this (local.get $this))) (local.get $vtbl)))
@@ -339,12 +354,14 @@
     (local.set $ctx (call $ole_guest_callback_context
       (i32.const 40) (i32.const 0) (call $gl32 (i32.load offset=16 (global.get $reg_base)))
       (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))
-      (local.get $state) (local.get $site) (i32.const 0) (local.get $inplace) (i32.const 0)))
+      (local.get $state) (local.get $site) (i32.const 0) (local.get $inplace)
+      (call $gl32 (i32.add (local.get $state) (i32.const 120)))))
+    (call $gs32 (i32.add (local.get $state) (i32.const 120)) (i32.const 0))
     (call $gs32 (i32.add (local.get $ctx) (i32.const 44)) (i32.const 1))
     (call $webbrowser_teardown_next (local.get $ctx)))
 
   ;; Operation 40 kind 1. ctx: root = state, p1 = client site, p2 = last
-  ;; advise connection released, p3 = in-place site.
+  ;; advise connection released, p3 = in-place site, p4 = view advise sink.
   (func $webbrowser_teardown_next (param $ctx i32)
     (local $iface i32)
     (local.set $iface (call $gl32 (i32.add (local.get $ctx) (i32.const 32))))
@@ -354,6 +371,12 @@
         (if (call $ole_guest_callback_invoke1 (local.get $ctx) (local.get $iface) (i32.const 2))
           (then (return)))))
     (if (call $ole_static_final_guest_advise_next (local.get $ctx)) (then (return)))
+    (local.set $iface (call $gl32 (i32.add (local.get $ctx) (i32.const 36))))
+    (if (local.get $iface)
+      (then
+        (call $gs32 (i32.add (local.get $ctx) (i32.const 36)) (i32.const 0))
+        (if (call $ole_guest_callback_invoke1 (local.get $ctx) (local.get $iface) (i32.const 2))
+          (then (return)))))
     (local.set $iface (call $gl32 (i32.add (local.get $ctx) (i32.const 24))))
     (if (local.get $iface)
       (then
@@ -385,7 +408,7 @@
 
   ;; ---- operation 40: the object's multi-call transactions ----
   ;; ctx+44 is the kind: 1 final Release, 2 DoVerb activation, 3
-  ;; InPlaceDeactivate, 4 Close, 5 UIDeactivate. ctx+8 is the stage within
+  ;; InPlaceDeactivate, 4 Close, 5 UIDeactivate, 6 IViewObject::SetAdvise. ctx+8 is the stage within
   ;; it and ctx+40 the in-place deactivation phase. root is always the state
   ;; block; EAX is the HRESULT of the guest method that just returned.
   (func $webbrowser_txn_continue (param $ctx i32)
@@ -401,6 +424,8 @@
         (return)))
     (if (i32.eq (local.get $kind) (i32.const 4))
       (then (call $webbrowser_close_next (local.get $ctx)) (return)))
+    (if (i32.eq (local.get $kind) (i32.const 6))
+      (then (call $webbrowser_view_advise_next (local.get $ctx)) (return)))
     ;; 3 and 5 end when their deactivation steps do.
     (if (call $webbrowser_deactivate_next (local.get $ctx)) (then (return)))
     (call $webbrowser_set_flag (local.get $state) (i32.const 8) (i32.const 0))
@@ -885,6 +910,124 @@
           (i32.sub (call $gl32 (i32.add (local.get $arg1) (i32.const 12))) (local.get $t))
           (i32.const 0x14) (i32.const 0))))) ;; SWP_NOZORDER | SWP_NOACTIVATE
     (call $amstream_finish (i32.const 0) (i32.const 16)))
+
+  ;; ---- IViewObject2 ----
+  ;; SetAdvise(this, aspects, advf, pAdvSink): one sink, held like the client
+  ;; site -- the new one is AddRef'd and published before the former one is
+  ;; Released (operation 40 kind 6; ctx p1 = new sink, p2 = aspects, p3 =
+  ;; former sink, p4 = advf). A NULL sink clears it. The control never
+  ;; changes its picture, so nothing is ever sent to the sink.
+  (func $handle_WebBrowserViewObject_SetAdvise (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $state i32) (local $old i32) (local $ctx i32)
+    (local.set $state (call $webbrowser_state (local.get $arg0)))
+    (if (i32.eqz (local.get $state))
+      (then (call $amstream_finish (i32.const 0x8000FFFF) (i32.const 20)) (return)))
+    (local.set $old (call $gl32 (i32.add (local.get $state) (i32.const 120))))
+    (if (i32.and (i32.ne (local.get $arg3) (i32.const 0))
+          (i32.or (i32.eqz (call $ole_guest_method_addr (local.get $arg3) (i32.const 1)))
+                  (i32.eqz (call $ole_guest_method_addr (local.get $arg3) (i32.const 2)))))
+      (then (call $amstream_finish (i32.const 0x80004002) (i32.const 20)) (return)))
+    (if (i32.eq (local.get $old) (local.get $arg3))
+      (then
+        (call $gs32 (i32.add (local.get $state) (i32.const 124)) (local.get $arg1))
+        (call $gs32 (i32.add (local.get $state) (i32.const 128)) (local.get $arg2))
+        (call $amstream_finish (i32.const 0) (i32.const 20)) (return)))
+    (local.set $ctx (call $ole_guest_callback_context
+      (i32.const 40) (i32.const 0) (call $gl32 (i32.load offset=16 (global.get $reg_base)))
+      (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))
+      (local.get $state) (local.get $arg3) (local.get $arg1) (local.get $old) (local.get $arg2)))
+    (call $gs32 (i32.add (local.get $ctx) (i32.const 44)) (i32.const 6))
+    (if (local.get $arg3)
+      (then (if (call $ole_guest_callback_invoke1 (local.get $ctx) (local.get $arg3) (i32.const 1))
+        (then (return)))))
+    (call $webbrowser_view_advise_next (local.get $ctx)))
+  ;; Stage 0: the new sink's AddRef has returned (or there is none): publish
+  ;; it, then Release the former one (stage 1), then finish S_OK.
+  (func $webbrowser_view_advise_next (param $ctx i32)
+    (local $state i32) (local $old i32)
+    (local.set $state (call $gl32 (i32.add (local.get $ctx) (i32.const 20))))
+    (if (i32.eqz (call $gl32 (i32.add (local.get $ctx) (i32.const 8))))
+      (then
+        (call $gs32 (i32.add (local.get $state) (i32.const 120))
+          (call $gl32 (i32.add (local.get $ctx) (i32.const 24))))
+        (call $gs32 (i32.add (local.get $state) (i32.const 124))
+          (select (call $gl32 (i32.add (local.get $ctx) (i32.const 28))) (i32.const 0)
+            (call $gl32 (i32.add (local.get $ctx) (i32.const 24)))))
+        (call $gs32 (i32.add (local.get $state) (i32.const 128))
+          (select (call $gl32 (i32.add (local.get $ctx) (i32.const 36))) (i32.const 0)
+            (call $gl32 (i32.add (local.get $ctx) (i32.const 24)))))
+        (call $gs32 (i32.add (local.get $ctx) (i32.const 8)) (i32.const 1))
+        (local.set $old (call $gl32 (i32.add (local.get $ctx) (i32.const 32))))
+        (if (local.get $old)
+          (then (if (call $ole_guest_callback_invoke1 (local.get $ctx) (local.get $old) (i32.const 2))
+            (then (return)))))))
+    (call $ole_guest_callback_finish (local.get $ctx) (i32.const 0)))
+  ;; GetAdvise(this, pAspects, pAdvf, ppAdvSink): the sink comes back
+  ;; AddRef'd through the shared GetClientSite completion (operation 2).
+  (func $handle_WebBrowserViewObject_GetAdvise (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $state i32) (local $sink i32) (local $ctx i32)
+    (local.set $state (call $webbrowser_state (local.get $arg0)))
+    (if (i32.eqz (local.get $state))
+      (then (call $amstream_finish (i32.const 0x8000FFFF) (i32.const 20)) (return)))
+    (local.set $sink (call $gl32 (i32.add (local.get $state) (i32.const 120))))
+    (if (local.get $arg1)
+      (then (call $gs32 (local.get $arg1) (call $gl32 (i32.add (local.get $state) (i32.const 124))))))
+    (if (local.get $arg2)
+      (then (call $gs32 (local.get $arg2) (call $gl32 (i32.add (local.get $state) (i32.const 128))))))
+    (if (local.get $arg3) (then (call $gs32 (local.get $arg3) (i32.const 0))))
+    (if (i32.or (i32.eqz (local.get $arg3)) (i32.eqz (local.get $sink)))
+      (then (call $amstream_finish (i32.const 0) (i32.const 20)) (return)))
+    (local.set $ctx (call $ole_guest_callback_context
+      (i32.const 2) (i32.const 0) (call $gl32 (i32.load offset=16 (global.get $reg_base)))
+      (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20))
+      (local.get $state) (local.get $sink) (local.get $arg3) (i32.const 0) (i32.const 0)))
+    (drop (call $ole_guest_callback_invoke1 (local.get $ctx) (local.get $sink) (i32.const 1))))
+  ;; Draw(this, dwDrawAspect, lindex, pvAspect, ptd, hdcTargetDev, hdcDraw,
+  ;; lprcBounds, lprcWBounds, pfnContinue, dwContinue): the picture of a
+  ;; blank document is its COLOR_WINDOW page, filled over lprcBounds on
+  ;; hdcDraw. Only DVASPECT_CONTENT is drawn.
+  (func $handle_WebBrowserViewObject_Draw (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $esp i32) (local $hdc i32) (local $rc i32)
+    (local.set $esp (i32.load offset=16 (global.get $reg_base)))
+    (local.set $hdc (call $gl32 (i32.add (local.get $esp) (i32.const 28))))
+    (local.set $rc (call $gl32 (i32.add (local.get $esp) (i32.const 32))))
+    (if (i32.ne (local.get $arg1) (i32.const 1))
+      (then (call $amstream_finish (i32.const 0x8004006B) (i32.const 48)) (return))) ;; DV_E_DVASPECT
+    (if (i32.or (i32.eqz (local.get $hdc)) (i32.eqz (local.get $rc)))
+      (then (call $amstream_finish (i32.const 0x80070057) (i32.const 48)) (return)))
+    (drop (call $gdi_native_fill_rect (local.get $hdc)
+      (call $gl32 (local.get $rc)) (call $gl32 (i32.add (local.get $rc) (i32.const 4)))
+      (call $gl32 (i32.add (local.get $rc) (i32.const 8))) (call $gl32 (i32.add (local.get $rc) (i32.const 12)))
+      (call $gdi_system_brush (i32.const 5)))) ;; COLOR_WINDOW
+    (call $amstream_finish (i32.const 0) (i32.const 48)))
+  ;; GetColorSet(this, aspect, lindex, pvAspect, ptd, hicTargetDev,
+  ;; ppColorSet): no particular palette -- S_FALSE with NULL.
+  (func $handle_WebBrowserViewObject_GetColorSet (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $out i32)
+    (local.set $out (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 28))))
+    (if (local.get $out) (then (call $gs32 (local.get $out) (i32.const 0))))
+    (call $amstream_finish (i32.const 1) (i32.const 32)))
+  ;; Freeze(this, aspect, lindex, pvAspect, pdwFreeze) / Unfreeze(this,
+  ;; dwFreeze): the control does not support freezing its picture and says
+  ;; E_NOTIMPL, the answer Wine's WebBrowser gives (its picture never
+  ;; changes anyway).
+  (func $handle_WebBrowserViewObject_Freeze (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (if (local.get $arg4) (then (call $gs32 (local.get $arg4) (i32.const 0))))
+    (call $amstream_finish (i32.const 0x80004001) (i32.const 24)))
+  (func $handle_WebBrowserViewObject_Unfreeze (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (call $amstream_finish (i32.const 0x80004001) (i32.const 12)))
+  ;; IViewObject2::GetExtent(this, dwDrawAspect, lindex, ptd, lpsizel): the
+  ;; HIMETRIC extent IOleObject keeps, for DVASPECT_CONTENT.
+  (func $handle_WebBrowserViewObject_GetExtent (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+    (local $state i32)
+    (local.set $state (call $webbrowser_state (local.get $arg0)))
+    (if (i32.or (i32.eqz (local.get $state)) (i32.eqz (local.get $arg4)))
+      (then (call $amstream_finish (i32.const 0x80004003) (i32.const 24)) (return)))
+    (if (i32.ne (local.get $arg1) (i32.const 1))
+      (then (call $amstream_finish (i32.const 0x8004006B) (i32.const 24)) (return)))
+    (call $gs32 (local.get $arg4) (call $gl32 (i32.add (local.get $state) (i32.const 20))))
+    (call $gs32 (i32.add (local.get $arg4) (i32.const 4)) (call $gl32 (i32.add (local.get $state) (i32.const 24))))
+    (call $amstream_finish (i32.const 0) (i32.const 24)))
 
   ;; ---- IWebBrowser2 ----
   ;; VARIANT_BOOL properties kept in the state flags. Visible is only

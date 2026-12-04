@@ -1645,6 +1645,17 @@ const extra = [
   { name: 'WebBrowserInPlaceObject_UIDeactivate', nargs: 1 },
   { name: 'WebBrowserInPlaceObject_SetObjectRects', nargs: 3 },
   { name: 'WebBrowserInPlaceObject_ReactivateAndUndo', nargs: 1, handler: 'ftm_unimplemented' },
+  // IViewObject2 (IViewObject) of the same control, appended later.
+  { name: 'WebBrowserViewObject_QueryInterface', nargs: 3, handler: 'WebBrowser_QueryInterface' },
+  { name: 'WebBrowserViewObject_AddRef', nargs: 1, handler: 'dx_com_addref' },
+  { name: 'WebBrowserViewObject_Release', nargs: 1, handler: 'WebBrowser_Release' },
+  { name: 'WebBrowserViewObject_Draw', nargs: 11 },
+  { name: 'WebBrowserViewObject_GetColorSet', nargs: 7 },
+  { name: 'WebBrowserViewObject_Freeze', nargs: 5 },
+  { name: 'WebBrowserViewObject_Unfreeze', nargs: 2 },
+  { name: 'WebBrowserViewObject_SetAdvise', nargs: 4 },
+  { name: 'WebBrowserViewObject_GetAdvise', nargs: 4 },
+  { name: 'WebBrowserViewObject_GetExtent', nargs: 5 },
 ];
 for (const api of extra) {
   const ownsHandler = Object.prototype.hasOwnProperty.call(api, 'handler');

@@ -96,6 +96,7 @@ const namedApiIds = [
   ['WebBrowserOleControl_QueryInterface', 'API_ID_WebBrowserOleControl_BASE'],
   ['IWebBrowser2_QueryInterface', 'API_ID_IWebBrowser2_BASE'],
   ['WebBrowserInPlaceObject_QueryInterface', 'API_ID_WebBrowserInPlaceObject_BASE'],
+  ['WebBrowserViewObject_QueryInterface', 'API_ID_WebBrowserViewObject_BASE'],
   ['IDirectMusicPerformance8_QueryInterface', 'API_ID_IDirectMusicPerformance8_BASE'],
   ['IDirectMusicLoader8_QueryInterface', 'API_ID_IDirectMusicLoader8_BASE'],
   ['IDirectMusicSegment8_QueryInterface', 'API_ID_IDirectMusicSegment8_BASE'],

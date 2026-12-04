@@ -42745,5 +42745,78 @@
     "convention": "stdcall",
     "hash": 847309120,
     "handler": "ftm_unimplemented"
+  },
+  {
+    "id": 5038,
+    "name": "WebBrowserViewObject_QueryInterface",
+    "nargs": 3,
+    "convention": "stdcall",
+    "hash": 1061982097,
+    "handler": "WebBrowser_QueryInterface"
+  },
+  {
+    "id": 5039,
+    "name": "WebBrowserViewObject_AddRef",
+    "nargs": 1,
+    "convention": "stdcall",
+    "hash": 2428674866,
+    "handler": "dx_com_addref"
+  },
+  {
+    "id": 5040,
+    "name": "WebBrowserViewObject_Release",
+    "nargs": 1,
+    "convention": "stdcall",
+    "hash": 3941983983,
+    "handler": "WebBrowser_Release"
+  },
+  {
+    "id": 5041,
+    "name": "WebBrowserViewObject_Draw",
+    "nargs": 11,
+    "convention": "stdcall",
+    "hash": 2163949456
+  },
+  {
+    "id": 5042,
+    "name": "WebBrowserViewObject_GetColorSet",
+    "nargs": 7,
+    "convention": "stdcall",
+    "hash": 2897733587
+  },
+  {
+    "id": 5043,
+    "name": "WebBrowserViewObject_Freeze",
+    "nargs": 5,
+    "convention": "stdcall",
+    "hash": 1470895853
+  },
+  {
+    "id": 5044,
+    "name": "WebBrowserViewObject_Unfreeze",
+    "nargs": 2,
+    "convention": "stdcall",
+    "hash": 1368593346
+  },
+  {
+    "id": 5045,
+    "name": "WebBrowserViewObject_SetAdvise",
+    "nargs": 4,
+    "convention": "stdcall",
+    "hash": 4145852154
+  },
+  {
+    "id": 5046,
+    "name": "WebBrowserViewObject_GetAdvise",
+    "nargs": 4,
+    "convention": "stdcall",
+    "hash": 362436950
+  },
+  {
+    "id": 5047,
+    "name": "WebBrowserViewObject_GetExtent",
+    "nargs": 5,
+    "convention": "stdcall",
+    "hash": 2597426110
   }
 ]
