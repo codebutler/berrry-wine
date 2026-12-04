@@ -357,7 +357,7 @@
     },
     {
       "file": "src/09c3a-dialog-runtime.wat",
-      "name": "$modal_dispatch_posted",
+      "name": "$modal_enter_guest_proc",
       "writes": 1,
       "boundaryCalls": [
         "$sync_depth_enter",
@@ -370,9 +370,9 @@
           "$proc"
         ]
       ],
-      "sha256": "6d7fe3bf1a8e81f3187c5e1e476f60fe7e891d8a9c6682bbce9edc5dce725a74",
+      "sha256": "5c51b937a8e6fe85a45cf11a98da4949780a617d33de4afcb4c1d1fe5f65a952",
       "kind": "continuation",
-      "reason": "Review 20261117 exact modal/native BUTTON lifetime repair: actual CPU actor is checked before effects; native synchronous consumer has an exact child/root/depth, private MSG and pre/post modal, owner and focus generations. Nested continuations retain their own guest return and parent frame, validate callback stack/invocation, and refuse retired/reused windows. Real native regression qualification remains in progress; no installed invocation or general retained ownership admission.",
+      "reason": "Review 20261117 exact modal/native BUTTON lifetime repair: actual CPU actor is checked before effects; native synchronous consumer has an exact child/root/depth, private MSG and pre/post modal, owner and focus generations. Nested continuations retain their own guest return and parent frame, validate callback stack/invocation, and refuse retired/reused windows. Real native regression qualification remains in progress; no installed invocation or general retained ownership admission. Review 20261204: the guest-procedure entry moved verbatim from $modal_dispatch_posted into this helper so the modal pump can also deliver WM_PAINT to guest procedures; the posted-message path calls it unchanged. Same continuation fields, same single EIP target, same sync-depth and invocation calls.",
       "ownership": "pending"
     },
     {

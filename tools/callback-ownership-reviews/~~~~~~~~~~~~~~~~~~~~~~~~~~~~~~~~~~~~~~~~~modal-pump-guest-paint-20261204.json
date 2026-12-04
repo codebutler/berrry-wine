@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "revisions": [
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$modal_pump_step",
+      "baseSHA256": "36088898f19e2d2d54b5d5aae029d76b298c91cc9d088cbdf2076ac7106aae24",
+      "sha256": "39d38a763d9a76453d0ba924903f6ecbc0a8619131183a3ac8437352195a44c7",
+      "reason": "Review 20261204 modal pump WM_PAINT for guest procedures: a dirty window of this thread whose procedure is a guest procedure is entered through $modal_enter_guest_proc (the existing posted-message continuation) instead of having its paint bit taken and dropped; windows that are not effectively visible, and Win16, keep the previous behaviour. No new EIP target in this function; no invocation ownership is asserted."
+    }
+  ]
+}

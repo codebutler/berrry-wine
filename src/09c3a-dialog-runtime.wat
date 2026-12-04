@@ -1279,8 +1279,7 @@
   ;; the splice stays with each caller and only this part is shared.
   (func $modal_dispatch_posted (param $pump_eip i32) (result i32)
     (local $hwnd i32) (local $msg i32) (local $wp i32) (local $lp i32)
-    (local $proc i32) (local $esp i32) (local $frame_w i32)
-    (local.set $frame_w (call $g2w (global.get $modal_frame)))
+    (local $proc i32)
     ;; A modal loop still dispatches posted thread messages. Enter guest
     ;; procedures on the owning CPU, returning through this pump, so a nested
     ;; common API can yield normally rather than timing out a recursive run.
@@ -1300,28 +1299,41 @@
             (if (i32.ge_u (local.get $proc) (i32.const 0xFFFF0000))
               (then (drop (call $wnd_send_message (local.get $hwnd) (local.get $msg) (local.get $wp) (local.get $lp))))
               (else
-                (if (i32.and (i32.ne (local.get $proc) (i32.const 0))
-                      (i32.ne (local.get $proc) (global.get $WNDPROC_BUILTIN)))
-                  (then
-                    (call $sync_depth_enter)
-                    (store.field ModalContinuation callback_pending (local.get $frame_w) (i32.const 1))
-                    (store.field ModalContinuation callback_esp (local.get $frame_w) (i32.load offset=16 (global.get $reg_base)))
-                    (store.field ModalContinuation callback_invocation (local.get $frame_w) (call $invocation_current))
-                    (store.field ModalContinuation callback_root (local.get $frame_w) (global.get $invocation_root))
-                    (store.field ModalContinuation callback_depth (local.get $frame_w) (global.get $sync_msg_depth))
-                    (local.set $esp (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
-                    (i32.store offset=16 (global.get $reg_base) (local.get $esp))
-                    (call $gs32 (local.get $esp) (local.get $pump_eip))
-                    (call $gs32 (i32.add (local.get $esp) (i32.const 4)) (local.get $hwnd))
-                    (call $gs32 (i32.add (local.get $esp) (i32.const 8)) (local.get $msg))
-                    (call $gs32 (i32.add (local.get $esp) (i32.const 12)) (local.get $wp))
-                    (call $gs32 (i32.add (local.get $esp) (i32.const 16)) (local.get $lp))
-                    (global.set $eip (local.get $proc))
-                    (global.set $yield_flag (i32.const 0))
-                    (global.set $yield_reason (i32.const 0))
-                    (global.set $steps (i32.const 0))
-                    (return (i32.const 1))))))))))
+                (if (call $modal_enter_guest_proc (local.get $pump_eip) (local.get $proc)
+                      (local.get $hwnd) (local.get $msg) (local.get $wp) (local.get $lp))
+                  (then (return (i32.const 1))))))))))
     (i32.const 0))
+
+  ;; Call a guest window procedure from the modal pump and come back to the
+  ;; pump when it returns: the pump's ModalContinuation records the callback
+  ;; and $modal_callback_return completes it on the next pass. Returns 0, and
+  ;; changes nothing, when $proc is not a guest procedure.
+  (func $modal_enter_guest_proc (param $pump_eip i32) (param $proc i32)
+      (param $hwnd i32) (param $msg i32) (param $wp i32) (param $lp i32) (result i32)
+    (local $frame_w i32) (local $esp i32)
+    (if (i32.or (i32.eqz (local.get $proc))
+          (i32.or (i32.eq (local.get $proc) (global.get $WNDPROC_BUILTIN))
+            (i32.ge_u (local.get $proc) (i32.const 0xFFFF0000))))
+      (then (return (i32.const 0))))
+    (local.set $frame_w (call $g2w (global.get $modal_frame)))
+    (call $sync_depth_enter)
+    (store.field ModalContinuation callback_pending (local.get $frame_w) (i32.const 1))
+    (store.field ModalContinuation callback_esp (local.get $frame_w) (i32.load offset=16 (global.get $reg_base)))
+    (store.field ModalContinuation callback_invocation (local.get $frame_w) (call $invocation_current))
+    (store.field ModalContinuation callback_root (local.get $frame_w) (global.get $invocation_root))
+    (store.field ModalContinuation callback_depth (local.get $frame_w) (global.get $sync_msg_depth))
+    (local.set $esp (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
+    (i32.store offset=16 (global.get $reg_base) (local.get $esp))
+    (call $gs32 (local.get $esp) (local.get $pump_eip))
+    (call $gs32 (i32.add (local.get $esp) (i32.const 4)) (local.get $hwnd))
+    (call $gs32 (i32.add (local.get $esp) (i32.const 8)) (local.get $msg))
+    (call $gs32 (i32.add (local.get $esp) (i32.const 12)) (local.get $wp))
+    (call $gs32 (i32.add (local.get $esp) (i32.const 16)) (local.get $lp))
+    (global.set $eip (local.get $proc))
+    (global.set $yield_flag (i32.const 0))
+    (global.set $yield_reason (i32.const 0))
+    (global.set $steps (i32.const 0))
+    (i32.const 1))
 
   ;; Private, actor-local publication is visible only while its real native
   ;; consumer is on the stack. MSG and all generations belong to that child.
@@ -1723,12 +1735,25 @@
             (global.set $eip (local.get $pump_eip))
             (global.set $steps (i32.const 0))
             (return (i32.const 1))))))
-    ;; WM_PAINT for the child controls. The dialog was built from WAT controls,
-    ;; so every valid target here is a WAT-native window procedure.
+    ;; WM_PAINT, as a native modal loop's DispatchMessage would deliver it to
+    ;; every dirty window of this thread. The dialog's own controls are WAT
+    ;; procedures and paint here directly. Other windows of the thread may
+    ;; have guest procedures: AOL Instant Messenger lays out its buddy list
+    ;; and then opens a wizard property sheet, and this pump used to take
+    ;; those controls' paint bits and drop them, so they stayed blank behind
+    ;; and after the wizard. Enter the guest procedure and return here, as
+    ;; posted messages do. A window that is not on screen gets no WM_PAINT.
     (if (call $paint_flag_any)
       (then
         (local.set $hwnd (call $paint_flag_take))
         (local.set $proc (call $wnd_table_get (local.get $hwnd)))
+        (if (i32.and (i32.eqz (global.get $code16))
+              (i32.and (call $wnd_lookup_live (local.get $hwnd))
+                (call $wnd_is_effectively_visible (local.get $hwnd))))
+          (then
+            (if (call $modal_enter_guest_proc (local.get $pump_eip) (local.get $proc)
+                  (local.get $hwnd) (i32.const 0x000F) (i32.const 0) (i32.const 0))
+              (then (return (i32.const 1))))))
         (if (i32.ge_u (local.get $proc) (i32.const 0xFFFF0000))
           (then
             (drop (call $wat_wndproc_dispatch
