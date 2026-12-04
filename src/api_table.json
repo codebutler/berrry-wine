@@ -42690,5 +42690,73 @@
     "nargs": 10,
     "convention": "stdcall",
     "hash": 3714461759
+  },
+  {
+    "id": 5029,
+    "name": "WebBrowserInPlaceObject_QueryInterface",
+    "nargs": 3,
+    "convention": "stdcall",
+    "hash": 1064554666,
+    "handler": "WebBrowser_QueryInterface"
+  },
+  {
+    "id": 5030,
+    "name": "WebBrowserInPlaceObject_AddRef",
+    "nargs": 1,
+    "convention": "stdcall",
+    "hash": 636284145,
+    "handler": "dx_com_addref"
+  },
+  {
+    "id": 5031,
+    "name": "WebBrowserInPlaceObject_Release",
+    "nargs": 1,
+    "convention": "stdcall",
+    "hash": 2920810662,
+    "handler": "WebBrowser_Release"
+  },
+  {
+    "id": 5032,
+    "name": "WebBrowserInPlaceObject_GetWindow",
+    "nargs": 2,
+    "convention": "stdcall",
+    "hash": 1771757775
+  },
+  {
+    "id": 5033,
+    "name": "WebBrowserInPlaceObject_ContextSensitiveHelp",
+    "nargs": 2,
+    "convention": "stdcall",
+    "hash": 308021807,
+    "handler": "ftm_unimplemented"
+  },
+  {
+    "id": 5034,
+    "name": "WebBrowserInPlaceObject_InPlaceDeactivate",
+    "nargs": 1,
+    "convention": "stdcall",
+    "hash": 1038391223
+  },
+  {
+    "id": 5035,
+    "name": "WebBrowserInPlaceObject_UIDeactivate",
+    "nargs": 1,
+    "convention": "stdcall",
+    "hash": 3621094257
+  },
+  {
+    "id": 5036,
+    "name": "WebBrowserInPlaceObject_SetObjectRects",
+    "nargs": 3,
+    "convention": "stdcall",
+    "hash": 4083514151
+  },
+  {
+    "id": 5037,
+    "name": "WebBrowserInPlaceObject_ReactivateAndUndo",
+    "nargs": 1,
+    "convention": "stdcall",
+    "hash": 847309120,
+    "handler": "ftm_unimplemented"
   }
 ]

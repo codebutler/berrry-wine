@@ -10,6 +10,14 @@
 // client-site reference the object owns -- AddRef before publish, Release of
 // the former site after, AddRef'd GetClientSite, Release on final Release --
 // through the real OLE guest-callback continuation (operations 2 and 39).
+//
+// AOL Instant Messenger 4.8's news ticker goes further, and so does the rest
+// of this test (operations 5, 6, 8 and 40): Advise/Unadvise/EnumAdvise over a
+// held guest sink, OnClose on Close, sinks given back by the final Release,
+// DoVerb in-place activation walking IOleInPlaceSite into a real child window
+// of the container's window at the rectangle GetWindowContext gave,
+// SetObjectRects, InPlaceDeactivate, UI activation and its undoing in Close,
+// and the IWebBrowser2 properties plus Navigate/Navigate2 recording the URL.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -38,6 +46,55 @@ const extraWat = String.raw`
   ${call('WebBrowserOleObject_GetUserClassID', 2)}
   ${call('WebBrowserOleObject_SetClientSite', 2)}
   ${call('WebBrowserOleObject_GetClientSite', 2)}
+  ${call('WebBrowserOleObject_Advise', 3)}
+  ${call('WebBrowserOleObject_Unadvise', 2)}
+  ${call('WebBrowserOleObject_EnumAdvise', 2)}
+  ${call('WebBrowserOleObject_Close', 2)}
+  ${call('WebBrowserOleObject_DoVerb', 5)}
+  ${call('WebBrowserInPlaceObject_GetWindow', 2)}
+  ${call('WebBrowserInPlaceObject_InPlaceDeactivate', 1)}
+  ${call('WebBrowserInPlaceObject_SetObjectRects', 3)}
+  ${call('IWebBrowser2_get_Silent', 2)}
+  ${call('IWebBrowser2_put_Silent', 2)}
+  ${call('IWebBrowser2_get_Visible', 2)}
+  ${call('IWebBrowser2_put_Visible', 2)}
+  ${call('IWebBrowser2_get_Busy', 2)}
+  ${call('IWebBrowser2_get_ReadyState', 2)}
+  ${call('IWebBrowser2_get_LocationURL', 2)}
+  ${call('IWebBrowser2_Navigate', 5)}
+  ${call('IWebBrowser2_Navigate2', 5)}
+  ;; A container window: a native top-level the view can be a child of.
+  (func (export "t_make_parent") (result i32)
+    (local $top i32)
+    (local.set $top (global.get $next_hwnd))
+    (global.set $next_hwnd (i32.add (global.get $next_hwnd) (i32.const 1)))
+    (call $host_register_dialog_frame
+      (local.get $top) (i32.const 0) (i32.const 0)
+      (i32.const 200) (i32.const 150) (i32.const 0))
+    (call $wnd_table_set (local.get $top) (global.get $WNDPROC_CTRL_NATIVE))
+    (drop (call $wnd_set_style (local.get $top) (i32.const 0x90000000)))
+    (local.get $top))
+  (func (export "t_view") (param $this i32) (result i32)
+    (call $gl32 (call $webbrowser_state (local.get $this))))
+  (func (export "t_wnd_live") (param $hwnd i32) (result i32)
+    (i32.ge_s (call $wnd_table_find (local.get $hwnd)) (i32.const 0)))
+  (func (export "t_wnd_parent") (param $hwnd i32) (result i32) (call $wnd_get_parent (local.get $hwnd)))
+  (func (export "t_wnd_style") (param $hwnd i32) (result i32) (call $wnd_get_style (local.get $hwnd)))
+  (func (export "t_ctrl_class") (param $hwnd i32) (result i32) (call $ctrl_table_get_class (local.get $hwnd)))
+  (func (export "t_xy") (param $hwnd i32) (result i32) (call $ctrl_get_xy_packed (local.get $hwnd)))
+  (func (export "t_wh") (param $hwnd i32) (result i32) (call $ctrl_get_wh_packed (local.get $hwnd)))
+  ;; WM_PAINT through the native control dispatch, then GetPixel on the
+  ;; window's DC: what the WAT rasterizer holds.
+  (func (export "t_paint_pixel") (param $hwnd i32) (param $x i32) (param $y i32) (result i32)
+    (local $desc i32) (local $hdc i32)
+    (drop (call $wnd_send_message (local.get $hwnd) (i32.const 0x000F) (i32.const 0) (i32.const 0)))
+    (local.set $hdc (i32.add (local.get $hwnd) (i32.const 0x40000)))
+    (local.set $desc (global.get $GDI_BLIT_DST_DESC))
+    (if (result i32) (call $gdi_surface_descriptor (local.get $hdc) (local.get $desc))
+      (then (call $gdi_raster_get_pixel (local.get $desc)
+        (call $gdi_line_map_x (local.get $desc) (local.get $x))
+        (call $gdi_line_map_y (local.get $desc) (local.get $y))))
+      (else (i32.const -1))))
   ;; What CACA0011 does when the guest method returns: ESP is the context.
   (func (export "t_resume") (param $esp i32) (param $eax i32)
     (i32.store offset=16 (global.get $reg_base) (local.get $esp))
@@ -173,6 +230,277 @@ const extraWat = String.raw`
   expectDone(8, 0, 'final Release');
 
   console.log('PASS  CLSID_WebBrowser blank control: interfaces, extent/status, client-site AddRef/Release ordering');
+
+  // ---- guest objects with as many vtable slots as needed ----
+  // Slot i of an object made with base B is the address B + 0x10*i.
+  const mkObj = (base, slots) => {
+    const vt = e.guest_alloc(4 * slots) >>> 0, obj = e.guest_alloc(4) >>> 0;
+    for (let i = 0; i < slots; i++) e.guest_write32(vt + 4 * i, base + 0x10 * i);
+    e.guest_write32(obj, vt);
+    return obj;
+  };
+  const slot = (base, i) => base + 0x10 * i;
+  // A suspended callback with n arguments counting this: [thunk, this, args...]
+  // below the context; returns the ESP the callee leaves (the context).
+  const expectCallN = (eip, iface, n, what) => {
+    assert.strictEqual(e.get_eip() >>> 0, eip, what);
+    const sp = e.get_esp() >>> 0;
+    assert.strictEqual(e.guest_read32(sp) >>> 0, e.t_ret_thunk() >>> 0, `${what}: returns to CACA0011`);
+    assert.strictEqual(e.guest_read32(sp + 4) >>> 0, iface, `${what}: this`);
+    const args = Array.from({ length: n - 1 }, (_, i) => e.guest_read32(sp + 8 + 4 * i) >>> 0);
+    return { ctx: sp + 4 * (n + 1), args };
+  };
+  const create = () => {
+    assert.strictEqual(e.t_cocreate(frame(), CLSID_WebBrowser, IID_IOleObject, out) >>> 0, 0);
+    return e.guest_read32(out) >>> 0;
+  };
+  const qi = (obj, iid) => {
+    e.guest_write32(out, 0);
+    assert.strictEqual(e.t_WebBrowser_QueryInterface(frame(), obj, iid, out) >>> 0, 0);
+    const p = e.guest_read32(out) >>> 0;
+    e.t_WebBrowser_Release(frame(), p);
+    return p;
+  };
+
+  // ---- Advise / Unadvise / EnumAdvise / OnClose / final Release ----
+  {
+    const SINK_A = 0x00600000, SINK_B = 0x00610000;
+    const sinkA = mkObj(SINK_A, 8), sinkB = mkObj(SINK_B, 8);
+    const obj = create();
+    const cookie = e.guest_alloc(4) >>> 0;
+    e.t_WebBrowserOleObject_Advise(frame(), obj, sinkA, cookie);
+    let c = expectCallN(slot(SINK_A, 1), sinkA, 1, 'Advise AddRefs the sink');
+    assert.strictEqual(e.guest_read32(cookie) >>> 0, 0, 'no cookie before the AddRef returns');
+    e.t_resume(c.ctx, 2);
+    expectDone(16, 0, 'Advise(A)');
+    const cookieA = e.guest_read32(cookie) >>> 0;
+    assert(cookieA, 'Advise returns a non-zero connection');
+    e.t_WebBrowserOleObject_Advise(frame(), obj, sinkB, cookie);
+    e.t_resume(expectCallN(slot(SINK_B, 1), sinkB, 1, 'Advise AddRefs B').ctx, 2);
+    expectDone(16, 0, 'Advise(B)');
+    const cookieB = e.guest_read32(cookie) >>> 0;
+    assert(cookieB && cookieB !== cookieA, 'distinct connections');
+
+    assert.strictEqual(e.t_WebBrowserOleObject_Unadvise(frame(), obj, 0x777) >>> 0, 0x80040004,
+      'unknown connection: OLE_E_NOCONNECTION');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 12, 'Unadvise pops ret + 2 args');
+    e.t_WebBrowserOleObject_Unadvise(frame(), obj, cookieA);
+    e.t_resume(expectCallN(slot(SINK_A, 2), sinkA, 1, 'Unadvise Releases A').ctx, 1);
+    expectDone(12, 0, 'Unadvise(A)');
+    assert.strictEqual(e.t_WebBrowserOleObject_Unadvise(frame(), obj, cookieA) >>> 0, 0x80040004,
+      'a connection goes once');
+
+    e.guest_write32(out, 0);
+    e.t_WebBrowserOleObject_EnumAdvise(frame(), obj, out);
+    e.t_resume(expectCallN(slot(SINK_B, 1), sinkB, 1, 'EnumAdvise snapshot AddRefs B').ctx, 3);
+    expectDone(12, 0, 'EnumAdvise');
+    assert(e.guest_read32(out) >>> 0, 'an IEnumSTATDATA');
+
+    e.t_WebBrowserOleObject_Close(frame(), obj, 1);
+    e.t_resume(expectCallN(slot(SINK_B, 7), sinkB, 1, 'Close sends OnClose to B').ctx, 0);
+    expectDone(12, 0, 'Close');
+
+    e.t_WebBrowser_Release(frame(), obj);
+    e.t_resume(expectCallN(slot(SINK_B, 2), sinkB, 1, 'final Release Releases the held sink').ctx, 0);
+    expectDone(8, 0, 'final Release with a sink');
+  }
+  console.log('PASS  Advise holds guest sinks: cookie + AddRef, Unadvise Release / OLE_E_NOCONNECTION, EnumAdvise, OnClose, final Release');
+
+  // ---- DoVerb in-place activation into a real child window ----
+  {
+    const SITE = 0x00700000, IPS = 0x00710000, FRAME = 0x00720000, UIW = 0x00730000;
+    const site = mkObj(SITE, 3), ips = mkObj(IPS, 15), frm = mkObj(FRAME, 3), uiw = mkObj(UIW, 3);
+    const parent = e.t_make_parent();
+    const obj = create();
+    e.t_WebBrowserOleObject_SetClientSite(frame(), obj, site);
+    e.t_resume(expectCallN(slot(SITE, 1), site, 1, 'SetClientSite AddRef').ctx, 1);
+    expectDone(12, 0, 'SetClientSite');
+
+    const doVerb = (verb, rect) => {
+      frame();
+      e.guest_write32(ESP + 24, parent);
+      e.guest_write32(ESP + 28, rect);
+      e.t_WebBrowserOleObject_DoVerb(ESP, obj, verb, 0, 0, 0);
+    };
+    const activate = (verb, uiActivate) => {
+      const verbRect = e.guest_alloc(16) >>> 0;
+      [1, 2, 3, 4].forEach((v, i) => e.guest_write32(verbRect + 4 * i, v));
+      doVerb(verb, verbRect);
+      let c = expectCallN(slot(SITE, 0), site, 3, 'QueryInterface the client site');
+      assert.deepStrictEqual([0, 1, 2, 3].map(i => e.guest_read32(c.args[0] + 4 * i) >>> 0),
+        [0x00000119, 0, 0x000000C0, 0x46000000], 'for IID_IOleInPlaceSite');
+      e.guest_write32(c.args[1], ips);
+      e.t_resume(c.ctx, 0);
+      e.t_resume(expectCallN(slot(IPS, 5), ips, 1, 'CanInPlaceActivate').ctx, 0);
+      c = expectCallN(slot(IPS, 3), ips, 2, 'IOleWindow::GetWindow');
+      e.guest_write32(c.args[0], parent);
+      e.t_resume(c.ctx, 0);
+      e.t_resume(expectCallN(slot(IPS, 6), ips, 1, 'OnInPlaceActivate').ctx, 0);
+      c = expectCallN(slot(IPS, 8), ips, 6, 'GetWindowContext');
+      const [pFrame, pDoc, pPos, pClip, pInfo] = c.args;
+      assert.strictEqual(e.guest_read32(pInfo) >>> 0, 20, 'OLEINPLACEFRAMEINFO.cb');
+      e.guest_write32(pFrame, frm);
+      e.guest_write32(pDoc, uiw);
+      [10, 20, 110, 80].forEach((v, i) => e.guest_write32(pPos + 4 * i, v));
+      [0, 0, 200, 150].forEach((v, i) => e.guest_write32(pClip + 4 * i, v));
+      e.t_resume(c.ctx, 0);
+      e.t_resume(expectCallN(slot(FRAME, 2), frm, 1, 'frame released').ctx, 0);
+      e.t_resume(expectCallN(slot(UIW, 2), uiw, 1, 'UI window released').ctx, 0);
+      if (uiActivate) e.t_resume(expectCallN(slot(IPS, 7), ips, 1, 'OnUIActivate').ctx, 0);
+      expectDone(32, 0, `DoVerb(${verb})`);
+    };
+
+    activate(-5, false);
+    const view = e.t_view(obj) >>> 0;
+    assert(view && e.t_wnd_live(view), 'DoVerb(INPLACEACTIVATE) made a window');
+    assert.strictEqual(e.t_wnd_parent(view) >>> 0, parent, 'a child of the site\'s window');
+    assert.strictEqual(e.t_ctrl_class(view), 36, 'the WebBrowser view class');
+    assert.strictEqual(e.t_xy(view) >>> 0, (20 << 16) | 10, 'at the position rectangle');
+    assert.strictEqual(e.t_wh(view) >>> 0, (60 << 16) | 100, 'its size');
+    assert.strictEqual(e.t_wnd_style(view) & 0x50000000, 0x50000000, 'WS_CHILD | WS_VISIBLE');
+    assert.strictEqual(e.t_paint_pixel(view, 3, 3) & 0xFFFFFF, 0xFFFFFF, 'the blank view paints COLOR_WINDOW');
+
+    const ipo = qi(obj, guid([0x00000113, 0, 0x000000C0, 0x46000000]));
+    assert(ipo, 'IOleInPlaceObject');
+    assert.strictEqual(qi(obj, guid([0x00000114, 0, 0x000000C0, 0x46000000])) >>> 0, ipo, 'IOleWindow is the same');
+    e.guest_write32(out, 0);
+    assert.strictEqual(e.t_WebBrowserInPlaceObject_GetWindow(frame(), ipo, out) >>> 0, 0);
+    assert.strictEqual(e.guest_read32(out) >>> 0, view, 'GetWindow is the view');
+    const moved = e.guest_alloc(16) >>> 0;
+    [5, 6, 55, 46].forEach((v, i) => e.guest_write32(moved + 4 * i, v));
+    assert.strictEqual(e.t_WebBrowserInPlaceObject_SetObjectRects(frame(), ipo, moved, 0) >>> 0, 0);
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 16, 'SetObjectRects pops ret + 3 args');
+    assert.strictEqual(e.t_xy(view) >>> 0, (6 << 16) | 5, 'SetObjectRects moves the view');
+    assert.strictEqual(e.t_wh(view) >>> 0, (40 << 16) | 50, 'and sizes it');
+
+    doVerb(-5, 0);
+    expectDone(32, 0, 'DoVerb while already active');
+    doVerb(-3, 0);
+    expectDone(32, 0, 'DoVerb(HIDE)');
+    assert.strictEqual(e.t_wnd_style(view) & 0x10000000, 0, 'HIDE hides the view');
+    doVerb(-2, 0);
+    expectDone(32, 0x80004001, 'DoVerb(OPEN) is E_NOTIMPL');
+
+    e.t_WebBrowserInPlaceObject_InPlaceDeactivate(frame(), ipo);
+    e.t_resume(expectCallN(slot(IPS, 11), ips, 1, 'OnInPlaceDeactivate').ctx, 0);
+    e.t_resume(expectCallN(slot(IPS, 2), ips, 1, 'in-place site released').ctx, 0);
+    expectDone(8, 0, 'InPlaceDeactivate');
+    assert(!e.t_wnd_live(view), 'the view is destroyed');
+    assert.strictEqual(e.t_view(obj), 0);
+    e.guest_write32(out, 0xfeed);
+    assert.strictEqual(e.t_WebBrowserInPlaceObject_GetWindow(frame(), ipo, out) >>> 0, 0x80004005,
+      'no window: E_FAIL');
+
+    // UI activation, then Close undoes all of it before OnClose.
+    activate(-4, true);
+    const view2 = e.t_view(obj) >>> 0;
+    assert(view2 && view2 !== view && e.t_wnd_live(view2), 'a new view');
+    e.t_WebBrowserOleObject_Close(frame(), obj, 1);
+    let c = expectCallN(slot(IPS, 10), ips, 2, 'Close: OnUIDeactivate');
+    assert.strictEqual(c.args[0], 0, 'fUndoable = FALSE');
+    e.t_resume(c.ctx, 0);
+    e.t_resume(expectCallN(slot(IPS, 11), ips, 1, 'Close: OnInPlaceDeactivate').ctx, 0);
+    e.t_resume(expectCallN(slot(IPS, 2), ips, 1, 'Close: in-place site released').ctx, 0);
+    expectDone(12, 0, 'Close');
+    assert(!e.t_wnd_live(view2), 'Close destroyed the view');
+
+    // A site that refuses CanInPlaceActivate gets its reference back.
+    doVerb(-5, 0);
+    c = expectCallN(slot(SITE, 0), site, 3, 'QI again');
+    e.guest_write32(c.args[1], ips);
+    e.t_resume(c.ctx, 0);
+    e.t_resume(expectCallN(slot(IPS, 5), ips, 1, 'CanInPlaceActivate').ctx, 1);
+    e.t_resume(expectCallN(slot(IPS, 2), ips, 1, 'refused site released').ctx, 0);
+    expectDone(32, 0x80004005, 'S_FALSE from CanInPlaceActivate: E_FAIL');
+    assert.strictEqual(e.t_view(obj), 0, 'no view');
+
+    // Active at the final Release: the view goes, the in-place site and the
+    // client site are released.
+    activate(-5, false);
+    const view3 = e.t_view(obj) >>> 0;
+    e.t_WebBrowser_Release(frame(), obj);
+    assert(!e.t_wnd_live(view3), 'final Release destroys the view');
+    e.t_resume(expectCallN(slot(IPS, 2), ips, 1, 'final Release: in-place site').ctx, 0);
+    e.t_resume(expectCallN(slot(SITE, 2), site, 1, 'final Release: client site').ctx, 0);
+    expectDone(8, 0, 'final Release while active');
+  }
+  console.log('PASS  DoVerb in-place activation: IOleInPlaceSite sequence, child view at the context rect, SetObjectRects, HIDE, deactivation, Close, refusal, teardown');
+
+  // ---- IWebBrowser2 properties and navigation ----
+  {
+    const obj = create();
+    const wb = qi(obj, IID_IWebBrowser2);
+    const b = e.guest_alloc(4) >>> 0;
+    const bool = (fn) => { e.guest_write32(b, 0x12345678); assert.strictEqual(fn(frame(), wb, b) >>> 0, 0);
+      assert.strictEqual(e.get_esp() >>> 0, ESP + 12, 'property get pops ret + 2 args');
+      return e.guest_read32(b) & 0xFFFF; };
+    assert.strictEqual(bool(e.t_IWebBrowser2_get_Silent), 0, 'Silent starts VARIANT_FALSE');
+    assert.strictEqual(e.t_IWebBrowser2_put_Silent(frame(), wb, 0xFFFF) >>> 0, 0);
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 12, 'property put pops ret + 2 args');
+    assert.strictEqual(bool(e.t_IWebBrowser2_get_Silent), 0xFFFF, 'put_Silent(VARIANT_TRUE) is kept');
+    assert.strictEqual(bool(e.t_IWebBrowser2_get_Visible), 0xFFFF, 'Visible starts VARIANT_TRUE');
+    e.t_IWebBrowser2_put_Visible(frame(), wb, 0);
+    assert.strictEqual(bool(e.t_IWebBrowser2_get_Visible), 0, 'put_Visible(FALSE) is kept');
+    e.t_IWebBrowser2_put_Visible(frame(), wb, 0xFFFFFFFF);
+    assert.strictEqual(bool(e.t_IWebBrowser2_get_Visible), 0xFFFF);
+    assert.strictEqual(bool(e.t_IWebBrowser2_get_Busy), 0, 'never busy');
+    e.t_IWebBrowser2_get_ReadyState(frame(), wb, b);
+    assert.strictEqual(e.guest_read32(b), 0, 'READYSTATE_UNINITIALIZED before navigation');
+    e.t_IWebBrowser2_get_LocationURL(frame(), wb, b);
+    let bstr = e.guest_read32(b) >>> 0;
+    assert(bstr && e.guest_read32(bstr - 4) === 0, 'LocationURL is "" before navigation');
+
+    const mkBstr = str => {
+      const p = e.guest_alloc(str.length * 2 + 6) >>> 0;
+      e.guest_write32(p, str.length * 2);
+      for (let i = 0; i <= str.length; i++) {
+        const ch = i < str.length ? str.charCodeAt(i) : 0;
+        const w = e.guest_read32(p + 4 + 2 * i) >>> 0;
+        e.guest_write32(p + 4 + 2 * i, (w & 0xFFFF0000) | ch);
+      }
+      return p + 4;
+    };
+    const readBstr = p => {
+      const n = e.guest_read32(p - 4) >>> 1;
+      return String.fromCharCode(...Array.from({ length: n }, (_, i) =>
+        (e.guest_read32(p + 2 * (i & ~1)) >>> ((i & 1) * 16)) & 0xFFFF));
+    };
+    const url = 'file:///C:/WINDOWS/TEMP/aim1.htm';
+    const variant = e.guest_alloc(16) >>> 0;
+    e.guest_write32(variant, 8);            // VT_BSTR
+    e.guest_write32(variant + 8, mkBstr(url));
+    const empty = e.guest_alloc(16) >>> 0;   // VT_EMPTY
+    frame();
+    e.guest_write32(ESP + 24, empty);        // Headers, the sixth argument
+    assert.strictEqual(e.t_IWebBrowser2_Navigate2(ESP, wb, variant, empty, empty, empty) >>> 0, 0, 'Navigate2');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 28, 'Navigate2 pops ret + 6 args');
+    e.t_IWebBrowser2_get_ReadyState(frame(), wb, b);
+    assert.strictEqual(e.guest_read32(b), 4, 'READYSTATE_COMPLETE after Navigate2');
+    e.t_IWebBrowser2_get_LocationURL(frame(), wb, b);
+    bstr = e.guest_read32(b) >>> 0;
+    assert.strictEqual(readBstr(bstr), url, 'LocationURL is the navigated URL');
+
+    const byref = e.guest_alloc(16) >>> 0;   // VT_BYREF | VT_VARIANT -> VT_BSTR
+    const url2 = 'about:blank';
+    e.guest_write32(variant + 8, mkBstr(url2));
+    e.guest_write32(byref, 0x400C);
+    e.guest_write32(byref + 8, variant);
+    assert.strictEqual(e.t_IWebBrowser2_Navigate2(frame(), wb, byref, 0, 0, 0) >>> 0, 0, 'VT_BYREF|VT_VARIANT');
+    e.t_IWebBrowser2_get_LocationURL(frame(), wb, b);
+    assert.strictEqual(readBstr(e.guest_read32(b) >>> 0), url2);
+    const i4 = e.guest_alloc(16) >>> 0;
+    e.guest_write32(i4, 3);                 // VT_I4
+    assert.strictEqual(e.t_IWebBrowser2_Navigate2(frame(), wb, i4, 0, 0, 0) >>> 0, 0x80070057,
+      'a URL that is not a string: E_INVALIDARG');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 28);
+    assert.strictEqual(e.t_IWebBrowser2_Navigate(frame(), wb, mkBstr('http://example.com/'), 0, 0, 0) >>> 0, 0, 'Navigate');
+    assert.strictEqual(e.get_esp() >>> 0, ESP + 28, 'Navigate pops ret + 6 args');
+    e.t_IWebBrowser2_get_LocationURL(frame(), wb, b);
+    assert.strictEqual(readBstr(e.guest_read32(b) >>> 0), 'http://example.com/');
+    e.t_WebBrowser_Release(frame(), obj);
+    expectDone(8, 0, 'final Release, nothing held');
+  }
+  console.log('PASS  IWebBrowser2: Silent/Visible/Busy/ReadyState, Navigate/Navigate2 record LocationURL and complete');
 })().catch(error => {
   console.error(error && error.stack || error);
   process.exit(1);

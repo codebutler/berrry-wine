@@ -6360,15 +6360,16 @@
         "$propsheet_wndproc",
         "$mdiclient_wndproc",
         "$animate_wndproc",
-        "$scrsave_wndproc"
+        "$scrsave_wndproc",
+        "$webbrowser_view_wndproc"
       ],
       "exports": [
         "control_wndproc_dispatch"
       ],
       "targets": [],
-      "sha256": "aec1fda9174e6d52ab2043c77ae8e76948310b7b0cec9600b6edebe1381d33b2",
+      "sha256": "2508432b6b90fc7a151cb2d04c8bbe70432c3f6468f47b93a80f9bf4d58cad05",
       "kind": "mixed-dispatch",
-      "reason": "Potential callback entry, completion, redirect or park; each listed EIP target remains pending retained-context ownership review. Screensaver recovery 20261030: class35 forwards unchanged four message arguments to scrsave_wndproc; classes33/34 preserved. Native notification can recurse/close/launch separate process. No new private invocation token; other callbacks remain pending.",
+      "reason": "Potential callback entry, completion, redirect or park; each listed EIP target remains pending retained-context ownership review. Screensaver recovery 20261030: class35 forwards unchanged four message arguments to scrsave_wndproc; classes33/34 preserved. Native notification can recurse/close/launch separate process. No new private invocation token; other callbacks remain pending. WebBrowser view 20261204: class36 forwards unchanged four message arguments to webbrowser_view_wndproc, which fills the client with COLOR_WINDOW and calls no guest code; no EIP write or callback frame.",
       "ownership": "pending"
     },
     {

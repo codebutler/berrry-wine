@@ -20,7 +20,7 @@
   ;;                    4=ListBox, 5=ComboBox, 6=ColorGrid, 7=ScrollBar,
   ;;                    8=TreeView, 9=Combo popup, 10+=WAT-built dialogs,
   ;;                    17=ProgressBar, 18=ListView, 19=TrackBar,
-  ;;                    20=Tooltip, 21=Toolbar
+  ;;                    20=Tooltip, 21=Toolbar, 36=WebBrowser view
 
   ;; ---- Per-class state struct layouts ----
   ;;
@@ -2345,6 +2345,10 @@
     ;; Class 35 = standalone Screen Savers applet (33/34 remain MDI/Animate).
     (if (i32.eq (local.get $class) (i32.const 35))
       (then (return (call $scrsave_wndproc (local.get $hwnd) (local.get $msg) (local.get $wParam) (local.get $lParam)))))
+    ;; Class 36 = the WebBrowser control's in-place view (09a7l-webbrowser.wat).
+    (if (i32.eq (local.get $class) (i32.const 36))
+      (then (return (call $webbrowser_view_wndproc
+        (local.get $hwnd) (local.get $msg) (local.get $wParam) (local.get $lParam)))))
     ;; Other classes: return 0 (DefWindowProc)
     (i32.const 0)
   )
