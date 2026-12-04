@@ -935,8 +935,8 @@
     (call $gs32 (local.get $arg1) (local.get $copy))
     (call $amstream_finish (select (i32.const 0) (i32.const 0x8007000E) (local.get $copy)) (i32.const 12)))
 
-  ;; A BSTR copy by its length prefix (layout of $handle_SysAllocString);
-  ;; NULL copies as the empty string.
+  ;; A copy of one of our own BSTRs by its length prefix (layout of
+  ;; $handle_SysAllocString); NULL copies as the empty string.
   (func $webbrowser_bstr_dup (param $src i32) (result i32)
     (local $nbytes i32) (local $alloc i32)
     (if (local.get $src)
@@ -979,7 +979,12 @@
     (local.set $state (call $webbrowser_state (local.get $this)))
     (if (i32.or (i32.eqz (local.get $state)) (i32.eq (local.get $url) (i32.const -1)))
       (then (call $amstream_finish (i32.const 0x80070057) (i32.const 28)) (return)))
-    (local.set $copy (call $webbrowser_bstr_dup (local.get $url)))
+    ;; Read the caller's URL up to its NUL, as the control does: callers pass
+    ;; plain wide strings as often as SysAllocString'd ones, so its length
+    ;; prefix is not to be trusted. NULL is the empty string.
+    (local.set $copy (if (result i32) (local.get $url)
+      (then (call $ole_font_bstr_dup (local.get $url)))
+      (else (call $webbrowser_bstr_dup (i32.const 0)))))
     (if (i32.eqz (local.get $copy))
       (then (call $amstream_finish (i32.const 0x8007000E) (i32.const 28)) (return)))
     (local.set $old (call $gl32 (i32.add (local.get $state) (i32.const 16))))

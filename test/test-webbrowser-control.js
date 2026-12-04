@@ -53,6 +53,7 @@ const extraWat = String.raw`
   ${call('WebBrowserOleObject_DoVerb', 5)}
   ${call('WebBrowserInPlaceObject_GetWindow', 2)}
   ${call('WebBrowserInPlaceObject_InPlaceDeactivate', 1)}
+  ${call('WebBrowserInPlaceObject_UIDeactivate', 1)}
   ${call('WebBrowserInPlaceObject_SetObjectRects', 3)}
   ${call('IWebBrowser2_get_Silent', 2)}
   ${call('IWebBrowser2_put_Silent', 2)}
@@ -391,10 +392,23 @@ const extraWat = String.raw`
     assert.strictEqual(e.t_WebBrowserInPlaceObject_GetWindow(frame(), ipo, out) >>> 0, 0x80004005,
       'no window: E_FAIL');
 
-    // UI activation, then Close undoes all of it before OnClose.
+    // UI activation; UIDeactivate undoes only that, and doing it again is a
+    // no-op; a second UI verb UI-activates the still-active control.
     activate(-4, true);
     const view2 = e.t_view(obj) >>> 0;
     assert(view2 && view2 !== view && e.t_wnd_live(view2), 'a new view');
+    e.t_WebBrowserInPlaceObject_UIDeactivate(frame(), ipo);
+    let u = expectCallN(slot(IPS, 10), ips, 2, 'UIDeactivate: OnUIDeactivate');
+    assert.strictEqual(u.args[0], 0, 'fUndoable = FALSE');
+    e.t_resume(u.ctx, 0);
+    expectDone(8, 0, 'UIDeactivate');
+    assert(e.t_wnd_live(view2), 'still in-place active: the view stays');
+    e.t_WebBrowserInPlaceObject_UIDeactivate(frame(), ipo);
+    expectDone(8, 0, 'UIDeactivate when not UI active');
+    doVerb(-1, 0);
+    e.t_resume(expectCallN(slot(IPS, 7), ips, 1, 'SHOW on an active control: OnUIActivate').ctx, 0);
+    expectDone(32, 0, 'DoVerb(SHOW) while in-place active');
+    // Close undoes all of it before OnClose.
     e.t_WebBrowserOleObject_Close(frame(), obj, 1);
     let c = expectCallN(slot(IPS, 10), ips, 2, 'Close: OnUIDeactivate');
     assert.strictEqual(c.args[0], 0, 'fUndoable = FALSE');
@@ -488,6 +502,20 @@ const extraWat = String.raw`
     assert.strictEqual(e.t_IWebBrowser2_Navigate2(frame(), wb, byref, 0, 0, 0) >>> 0, 0, 'VT_BYREF|VT_VARIANT');
     e.t_IWebBrowser2_get_LocationURL(frame(), wb, b);
     assert.strictEqual(readBstr(e.guest_read32(b) >>> 0), url2);
+    const byrefBstr = e.guest_alloc(16) >>> 0; // VT_BYREF | VT_BSTR
+    const slotPtr = e.guest_alloc(4) >>> 0;
+    e.guest_write32(slotPtr, mkBstr('about:home'));
+    e.guest_write32(byrefBstr, 0x4008);
+    e.guest_write32(byrefBstr + 8, slotPtr);
+    assert.strictEqual(e.t_IWebBrowser2_Navigate2(frame(), wb, byrefBstr, 0, 0, 0) >>> 0, 0, 'VT_BYREF|VT_BSTR');
+    e.t_IWebBrowser2_get_LocationURL(frame(), wb, b);
+    assert.strictEqual(readBstr(e.guest_read32(b) >>> 0), 'about:home');
+    // A plain wide string (a wrong length prefix) is read to its NUL.
+    const plain = mkBstr('res://x');
+    e.guest_write32(plain - 4, 0x7FFF);
+    assert.strictEqual(e.t_IWebBrowser2_Navigate(frame(), wb, plain, 0, 0, 0) >>> 0, 0);
+    e.t_IWebBrowser2_get_LocationURL(frame(), wb, b);
+    assert.strictEqual(readBstr(e.guest_read32(b) >>> 0), 'res://x', 'URL read to its NUL');
     const i4 = e.guest_alloc(16) >>> 0;
     e.guest_write32(i4, 3);                 // VT_I4
     assert.strictEqual(e.t_IWebBrowser2_Navigate2(frame(), wb, i4, 0, 0, 0) >>> 0, 0x80070057,

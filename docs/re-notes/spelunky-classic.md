@@ -36,8 +36,9 @@ Evidence: `scratch/runs/20261124-spelunky/` and
    Delphi's `TOleControl` then runs GetMiscStatus, SetClientSite, QI, GetExtent;
    `TOleControl.SetParent` (`0x0050f7a4`) calls `GetClientSite` and
    `IOleControl::OnAmbientPropertyChange(DISPID_UNKNOWN)`.
-   Provided by `src/09a7l-webbrowser.wat` (blank control; navigation is
-   `crash_unimplemented`).
+   Provided by `src/09a7l-webbrowser.wat` (a control with no HTML engine:
+   navigation is recorded and reported complete, the in-place view stays
+   blank).
 2. **RichEdit 1.0** `EM_EXGETSEL`/`EM_EXSETSEL`/`EM_EXLIMITTEXT` on class 24
    (Delphi `TRichEditStrings.Insert`); without them the runner raised an
    `EReadError` while streaming its form. Fixed in `09c3-wndprocs5-edit.wat`.
