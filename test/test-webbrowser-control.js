@@ -110,6 +110,27 @@ const extraWat = String.raw`
   (func (export "t_ret_thunk") (result i32) (global.get $font_enum_ret_thunk))
 `;
 
+// The tests below call the handlers directly, so check the dispatcher too:
+// each implemented row must route to its own handler, not the fail-fast alias.
+{
+  const table = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'src', 'api_table.json'), 'utf8'));
+  const implemented = [
+    'WebBrowserOleObject_DoVerb', 'WebBrowserOleObject_Advise', 'WebBrowserOleObject_Unadvise',
+    'WebBrowserOleObject_EnumAdvise', 'IWebBrowser2_Navigate', 'IWebBrowser2_Navigate2',
+    'IWebBrowser2_get_LocationURL', 'IWebBrowser2_get_Busy', 'IWebBrowser2_get_Visible',
+    'IWebBrowser2_put_Visible', 'IWebBrowser2_get_ReadyState', 'IWebBrowser2_get_Silent',
+    'IWebBrowser2_put_Silent', 'WebBrowserInPlaceObject_GetWindow',
+    'WebBrowserInPlaceObject_InPlaceDeactivate', 'WebBrowserInPlaceObject_UIDeactivate',
+    'WebBrowserInPlaceObject_SetObjectRects',
+  ];
+  for (const name of implemented) {
+    const row = table.find(e => e.name === name);
+    assert(row, `${name} is in api_table.json`);
+    assert.strictEqual(row.handler, undefined, `${name} dispatches to $handle_${name}`);
+  }
+  console.log('PASS  api_table routes every implemented WebBrowser method to its own handler');
+}
+
 (async () => {
   let hostCreates = 0;
   const { exports: e, memory } = await bootRenderHarness({

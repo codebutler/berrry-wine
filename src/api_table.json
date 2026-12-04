@@ -40001,8 +40001,7 @@
     "name": "WebBrowserOleObject_DoVerb",
     "nargs": 7,
     "convention": "stdcall",
-    "hash": 2555426381,
-    "handler": "ftm_unimplemented"
+    "hash": 2555426381
   },
   {
     "id": 4735,
@@ -40062,24 +40061,21 @@
     "name": "WebBrowserOleObject_Advise",
     "nargs": 3,
     "convention": "stdcall",
-    "hash": 2774233869,
-    "handler": "ftm_unimplemented"
+    "hash": 2774233869
   },
   {
     "id": 4743,
     "name": "WebBrowserOleObject_Unadvise",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 1848729914,
-    "handler": "ftm_unimplemented"
+    "hash": 1848729914
   },
   {
     "id": 4744,
     "name": "WebBrowserOleObject_EnumAdvise",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 1153654208,
-    "handler": "ftm_unimplemented"
+    "hash": 1153654208
   },
   {
     "id": 4745,
@@ -40314,8 +40310,7 @@
     "name": "IWebBrowser2_Navigate",
     "nargs": 6,
     "convention": "stdcall",
-    "hash": 4231761778,
-    "handler": "ftm_unimplemented"
+    "hash": 4231761778
   },
   {
     "id": 4775,
@@ -40466,16 +40461,14 @@
     "name": "IWebBrowser2_get_LocationURL",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 386333196,
-    "handler": "ftm_unimplemented"
+    "hash": 386333196
   },
   {
     "id": 4794,
     "name": "IWebBrowser2_get_Busy",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 4217073193,
-    "handler": "ftm_unimplemented"
+    "hash": 4217073193
   },
   {
     "id": 4795,
@@ -40546,16 +40539,14 @@
     "name": "IWebBrowser2_get_Visible",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 240894462,
-    "handler": "ftm_unimplemented"
+    "hash": 240894462
   },
   {
     "id": 4804,
     "name": "IWebBrowser2_put_Visible",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 2954540643,
-    "handler": "ftm_unimplemented"
+    "hash": 2954540643
   },
   {
     "id": 4805,
@@ -40642,8 +40633,7 @@
     "name": "IWebBrowser2_Navigate2",
     "nargs": 6,
     "convention": "stdcall",
-    "hash": 1371701696,
-    "handler": "ftm_unimplemented"
+    "hash": 1371701696
   },
   {
     "id": 4816,
@@ -40674,8 +40664,7 @@
     "name": "IWebBrowser2_get_ReadyState",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 3929134540,
-    "handler": "ftm_unimplemented"
+    "hash": 3929134540
   },
   {
     "id": 4820,
@@ -40698,16 +40687,14 @@
     "name": "IWebBrowser2_get_Silent",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 604783077,
-    "handler": "ftm_unimplemented"
+    "hash": 604783077
   },
   {
     "id": 4823,
     "name": "IWebBrowser2_put_Silent",
     "nargs": 2,
     "convention": "stdcall",
-    "hash": 2916117558,
-    "handler": "ftm_unimplemented"
+    "hash": 2916117558
   },
   {
     "id": 4824,
