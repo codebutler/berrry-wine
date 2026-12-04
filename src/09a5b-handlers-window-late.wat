@@ -3755,13 +3755,11 @@ Layout(hdc) -> DWORD — return 0 (LTR layout)
   ;; EnumSystemCodePagesA(lpCodePageEnumProc, dwFlags). Report the process ANSI
   ;; code page through the real callback contract instead of a silent success.
   (func $handle_EnumSystemCodePagesA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $ret i32) (local $value i32)
+    (local $ret i32)
     (local.set $ret (call $gl32 (i32.load offset=16 (global.get $reg_base))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
-    (local.set $value (i32.const 0x2DA))
-    (i32.store (local.get $value) (i32.const 0x32353132)) ;; "1252"
-    (i32.store8 offset=4 (local.get $value) (i32.const 0))
-    (call $system_string_enum_a (local.get $arg0) (local.get $value) (local.get $ret))
+    ;; A literal, not the dispatcher's ordinal-name buffer (see EnumSystemLocalesA).
+    (call $system_string_enum_a (local.get $arg0) "1252" (local.get $ret))
   )
 
   ;; PostThreadMessageA/W(threadId, msg, wParam, lParam) — post to the target's

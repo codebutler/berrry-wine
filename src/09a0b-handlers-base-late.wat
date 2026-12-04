@@ -292,15 +292,16 @@
 
   ;; 478: EnumSystemLocalesA(lpLocaleEnumProc, dwFlags) → BOOL. This
   ;; compatibility layer exposes one stable US-English system locale.
+  ;; $system_string_enum_a copies the string into a guest block for the
+  ;; callback, so the source is a compiler-interned literal. It used to be
+  ;; built at WASM 0x2DA, the digits of the dispatcher's 16-byte
+  ;; "KERNEL32.#NNNNN" buffer: the nine bytes ran past it onto "<ord>", and
+  ;; every later COM-method crash report then named the method "09".
   (func $handle_EnumSystemLocalesA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
-    (local $ret i32) (local $value i32)
+    (local $ret i32)
     (local.set $ret (call $gl32 (i32.load offset=16 (global.get $reg_base))))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
-    (local.set $value (i32.const 0x2DA))
-    (i32.store (local.get $value) (i32.const 0x30303030))
-    (i32.store offset=4 (local.get $value) (i32.const 0x39303430))
-    (i32.store8 offset=8 (local.get $value) (i32.const 0))
-    (call $system_string_enum_a (local.get $arg0) (local.get $value) (local.get $ret)))
+    (call $system_string_enum_a (local.get $arg0) "00000409" (local.get $ret)))
 
   ;; 479: GetLocaleInfoW(Locale, LCType, lpLCData, cchData) → chars written.
   ;; Same values as the A spelling, written as UTF-16 — see $locale_info.
