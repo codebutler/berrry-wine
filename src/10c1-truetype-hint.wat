@@ -3036,6 +3036,24 @@
       (i64.extend_i32_s (local.get $max_x)) (i64.const 64)))
     (global.set $tth_bound_bottom (call $gdi_round_ratio
       (i64.extend_i32_s (local.get $min_y)) (i64.const 64)))
+    ;; Rounding each edge to the nearest pixel is exactly the set of pixel
+    ;; centres the outline can cover, but a stroke narrower than a pixel may
+    ;; cover none: an unsnapped 0.7-pixel stem from 0.53 to 1.23 rounds to an
+    ;; empty box, and the glyph vanishes before dropout control can keep it.
+    ;; Liberation Sans i and l at 8 and 9 ppem did (AOL Instant Messenger's
+    ;; 8-point captions lost every i and l). When rounding empties an axis the
+    ;; outline still spans, take that axis's floor and ceiling instead so the
+    ;; scan converter's dropout pixel has somewhere to land.
+    (if (i32.and (i32.le_s (global.get $tth_bound_right) (global.get $tth_bound_left))
+          (i32.gt_s (local.get $max_x) (local.get $min_x)))
+      (then
+        (global.set $tth_bound_left (call $tt_floor_px (local.get $min_x)))
+        (global.set $tth_bound_right (call $tt_ceil_px (local.get $max_x)))))
+    (if (i32.and (i32.le_s (global.get $tth_bound_top) (global.get $tth_bound_bottom))
+          (i32.gt_s (local.get $max_y) (local.get $min_y)))
+      (then
+        (global.set $tth_bound_bottom (call $tt_floor_px (local.get $min_y)))
+        (global.set $tth_bound_top (call $tt_ceil_px (local.get $max_y)))))
     (global.set $tth_bound_status (i32.const 1))
     (call $tth_hint_bound (local.get $data) (local.get $size) (local.get $gid)
       (local.get $ppem) (local.get $field)))
