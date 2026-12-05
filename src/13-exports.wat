@@ -3136,10 +3136,15 @@
         (global.set $yield_flag (i32.const 0))
         (call $sync_depth_enter)
         (return (i32.const 1))))
+    ;; WH_CALLWNDPROC runs on the receiving thread, with wParam FALSE: the
+    ;; message was sent by another thread. The procedure is looked up after.
+    (call $callwndproc_hook (local.get $hwnd) (local.get $msg)
+      (local.get $wparam) (local.get $lparam) (i32.const 0))
     (local.set $wp (call $wnd_table_get (local.get $hwnd)))
     (if (i32.or (i32.eqz (local.get $wp))
                 (i32.ge_u (local.get $wp) (i32.const 0xFFFF0000)))
       (then
+        (global.set $cwp_next_send_mode (i32.const 1))
         (i32.store offset=0 (global.get $reg_base) (call $wnd_send_message
           (local.get $hwnd) (local.get $msg) (local.get $wparam) (local.get $lparam)))
         (global.set $cross_thread_send_depth
@@ -5744,8 +5749,11 @@
     (local $child i32)
     (local.set $child (call $ctrl_find_by_id (local.get $parent) (local.get $ctrl_id)))
     (if (i32.eqz (local.get $child)) (then (return (i32.const 0))))
+    ;; A click is input, not a send: no WH_CALLWNDPROC.
+    (global.set $cwp_next_send_mode (i32.const 1))
     (drop (call $wnd_send_message
       (local.get $child) (i32.const 0x0201) (i32.const 0) (i32.const 0)))
+    (global.set $cwp_next_send_mode (i32.const 1))
     (drop (call $wnd_send_message
       (local.get $child) (i32.const 0x0202) (i32.const 0) (i32.const 0)))
     (i32.const 1))
@@ -5756,6 +5764,8 @@
   ;; Send WM_CHAR to the currently-focused hwnd. Returns 1 if dispatched.
   (func (export "send_char_to_focus") (param $code i32) (result i32)
     (if (i32.eqz (global.get $focus_hwnd)) (then (return (i32.const 0))))
+    ;; Typed input, not a send: no WH_CALLWNDPROC.
+    (global.set $cwp_next_send_mode (i32.const 1))
     (drop (call $wnd_send_message
             (global.get $focus_hwnd)
             (i32.const 0x0102)  ;; WM_CHAR

@@ -324,7 +324,7 @@
             (i32.lt_u (call $ctrl_table_get_class (local.get $arg0)) (i32.const 10))
             (i32.gt_u (call $ctrl_table_get_class (local.get $arg0)) (i32.const 16))))
       (then
-        (i32.store offset=0 (global.get $reg_base) (call $control_wndproc_dispatch
+        (i32.store offset=0 (global.get $reg_base) (call $native_send (i32.const 1)
           (local.get $arg0) (i32.const 0x000C) (i32.const 0) (local.get $text_gp)))
         (call $host_set_window_text (local.get $arg0) (local.get $text_wa))
         (if (local.get $text_gp) (then (call $heap_free (local.get $text_gp))))

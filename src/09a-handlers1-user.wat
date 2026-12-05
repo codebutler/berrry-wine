@@ -289,6 +289,7 @@
             (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 32)) (i32.load offset=24 (global.get $reg_base)))
             (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 36)) (i32.load offset=28 (global.get $reg_base)))
             (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 40)) (i32.load offset=20 (global.get $reg_base)))
+            (local.set $wndproc (call $callwndproc_frame (local.get $wndproc))) ;; a send: WH_CALLWNDPROC
             (global.set $eip (local.get $wndproc))
             (global.set $steps (i32.const 0))
             (return)))))))
@@ -671,7 +672,7 @@
     ;; with GetDlgItemTextA and SetWindowTextA.
     (if (call $ctrl_table_get_class (local.get $hwnd))
       (then
-        (return (call $control_wndproc_dispatch
+        (return (call $native_send (i32.const 1)
           (local.get $hwnd) (i32.const 0x000D)
           (local.get $max) (local.get $buf)))))
     ;; Registered custom controls created from dialog resources live in the
@@ -1149,7 +1150,7 @@
             (i32.lt_u (call $ctrl_table_get_class (local.get $arg0)) (i32.const 10))
             (i32.gt_u (call $ctrl_table_get_class (local.get $arg0)) (i32.const 16))))
       (then
-        (i32.store offset=0 (global.get $reg_base) (call $control_wndproc_dispatch
+        (i32.store offset=0 (global.get $reg_base) (call $native_send (i32.const 1)
           (local.get $arg0) (i32.const 0x000C) (i32.const 0) (local.get $arg1)))
         (call $host_set_window_text (local.get $arg0) (local.get $wa))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
@@ -2542,6 +2543,8 @@
         (global.set $yield_flag (i32.const 1))
         (global.set $steps (i32.const 0))
         (return)))
+    ;; WM_INITDIALOG is sent: WH_CALLWNDPROC sees it first.
+    (drop (call $callwndproc_frame (i32.const 0)))
     ;; Set EIP to dialog proc and signal redirection (don't let caller override EIP)
     (global.set $eip (local.get $arg3))
     ;; Let the host observe/show the modal shell before WM_INITDIALOG starts,

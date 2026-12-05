@@ -470,6 +470,7 @@
                   (call $client_rect_wh_packed (local.get $show_hwnd)))
                 (call $gs32 (i32.add (local.get $esp) (i32.const 20)) (i32.const 0x43535A45)) ;; "CSZE"
                 (i32.store offset=16 (global.get $reg_base) (local.get $esp))
+                (local.set $arg0 (call $callwndproc_frame (local.get $arg0))) ;; a send: WH_CALLWNDPROC
                 (global.set $eip (local.get $arg0))
                 (global.set $steps (i32.const 0))
                 (return)))))
@@ -505,6 +506,7 @@
                 (call $gs32 (i32.add (local.get $esp) (i32.const 16)) (local.get $arg2))
                 (call $gs32 (i32.add (local.get $esp) (i32.const 20)) (i32.const 0x434D4F56)) ;; "CMOV"
                 (i32.store offset=16 (global.get $reg_base) (local.get $esp))
+                (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
                 (global.set $eip (call $wnd_table_get (local.get $show_hwnd)))
                 (global.set $steps (i32.const 0))
                 (return)))))
@@ -572,6 +574,7 @@
                     (call $gs32 (i32.add (local.get $esp) (i32.const 16)) (i32.const 0))
                     (call $gs32 (i32.add (local.get $esp) (i32.const 20)) (i32.const 0x43534857))
                     (i32.store offset=16 (global.get $reg_base) (local.get $esp))
+                    (local.set $arg0 (call $callwndproc_frame (local.get $arg0))) ;; a send: WH_CALLWNDPROC
                     (global.set $eip (local.get $arg0))
                     (global.set $steps (i32.const 0))
                     (return)))))
@@ -599,17 +602,17 @@
             ;; to the common saved-return restoration below.
             (if (i32.eq (local.get $arg0) (global.get $WNDPROC_DIALOG))
               (then
-                (drop (call $dialog_default_proc
+                (drop (call $native_send (i32.const 2)
                   (local.get $show_hwnd) (i32.const 0x001C) (i32.const 1) (i32.const 0)))
-                (drop (call $dialog_default_proc
+                (drop (call $native_send (i32.const 2)
                   (local.get $show_hwnd) (i32.const 0x0006) (i32.const 1)
                   (local.get $show_hwnd)))
                 (global.set $focus_hwnd (local.get $show_hwnd))
-                (drop (call $dialog_default_proc
+                (drop (call $native_send (i32.const 2)
                   (local.get $show_hwnd) (i32.const 0x0007) (i32.const 0) (i32.const 0)))
                 (local.set $arg1 (call $paint_scratch_take))
                 (call $host_get_window_rect (local.get $show_hwnd) (local.get $arg1))
-                (drop (call $dialog_default_proc
+                (drop (call $native_send (i32.const 2)
                   (local.get $show_hwnd) (i32.const 0x0003) (i32.const 0)
                   (i32.or
                     (i32.and (load.field PaintRect left (local.get $arg1))
@@ -619,7 +622,7 @@
                 (local.set $arg1 (global.get $pending_wm_size))
                 (if (local.get $arg1)
                   (then
-                    (drop (call $dialog_default_proc
+                    (drop (call $native_send (i32.const 2)
                       (local.get $show_hwnd) (i32.const 0x0005) (i32.const 0)
                       (local.get $arg1)))))
                 (global.set $pending_wm_size (i32.const 0))
@@ -646,6 +649,7 @@
                 ;; focus, move, size, then CACA0001.
                 (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
                 (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_activate_thunk))
+                (local.set $arg0 (call $callwndproc_frame (local.get $arg0))) ;; a send: WH_CALLWNDPROC
                 (global.set $eip (local.get $arg0))
                 (if (i32.eqz (global.get $eip))
                   (then (global.set $eip (global.get $wndproc_addr))))
@@ -715,6 +719,7 @@
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (local.get $arg4))        ;; hwnd
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_setfocus_thunk))
+        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
         (global.set $eip (call $wnd_table_get (local.get $arg4)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))
@@ -737,6 +742,7 @@
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (local.get $arg4))        ;; hwnd
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_move_thunk))
+        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
         (global.set $eip (call $wnd_table_get (local.get $arg4)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))
@@ -770,6 +776,7 @@
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (local.get $arg4))
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_size_thunk))
+        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
         (global.set $eip (call $wnd_table_get (local.get $arg4)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))
@@ -810,6 +817,7 @@
 	        ;; Match what the GetMessageA-drain path does: set WM_NCCALCSIZE pending.
 	        (call $nc_flags_set (local.get $arg4) (i32.const 4))
 	        (call $invalidate_hwnd (local.get $arg4))
+	        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
 	        (global.set $eip (call $wnd_table_get (local.get $arg4)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))
@@ -887,6 +895,7 @@
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $child_create_nccreate_ret_thunk))
         ;; Jump to the child's (possibly-subclassed) wndproc
+        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
         (global.set $eip (call $wnd_table_get (global.get $child_cbt_saved_hwnd)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))
@@ -920,6 +929,7 @@
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (local.get $arg0))
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $child_create_ret_thunk))
+        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
         (global.set $eip (call $wnd_table_get (local.get $arg0)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))
@@ -964,6 +974,7 @@
             (call $gs32 (i32.load offset=16 (global.get $reg_base)) (local.get $arg0))
             (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
             (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $child_create_ret_thunk))
+            (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
             (global.set $eip (call $wnd_table_get (local.get $arg0)))
             (if (i32.eqz (global.get $eip))
               (then (global.set $eip (global.get $wndproc_addr))))
@@ -1010,6 +1021,7 @@
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (local.get $arg0))
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_ret_thunk))
+        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
         (global.set $eip (call $wnd_table_get (local.get $arg0)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))
@@ -1031,6 +1043,7 @@
               (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4))))
             (local.set $arg0 (call $gl32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))))
             (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
+            (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
             (global.set $eip (local.get $arg0))
             (global.set $steps (i32.const 0))
             (return)))
@@ -1074,6 +1087,7 @@
                 (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $dialog_cbt_saved_hwnd))
                 (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
                 (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $dialog_cbt_ret_thunk))
+                (local.set $arg1 (call $callwndproc_frame (local.get $arg1))) ;; a send: WH_CALLWNDPROC
                 (global.set $eip (local.get $arg1))
                 (global.set $steps (i32.const 0))
                 (return)))))
@@ -1110,6 +1124,7 @@
             (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $dialog_cbt_saved_hwnd))
             (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
             (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_ret_thunk))
+            (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
             (global.set $eip (global.get $dialog_cbt_saved_proc))
             (global.set $steps (i32.const 0))
             (return)))
@@ -1132,7 +1147,7 @@
         ;; the HWND -- instead of jumping to the marker address.
         (if (i32.ge_u (call $wnd_table_get (global.get $createwnd_saved_hwnd)) (i32.const 0xFFFF0000))
           (then
-            (drop (call $wat_wndproc_dispatch
+            (drop (call $native_send (i32.const 0)
               (global.get $createwnd_saved_hwnd)
               (i32.const 0x0001)
               (i32.const 0)
@@ -1159,6 +1174,7 @@
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_nccreate_ret_thunk))
         ;; Get WndProc from window table (may have been updated by CBT hook)
+        (drop (call $callwndproc_frame (i32.const 0))) ;; a send: WH_CALLWNDPROC
         (global.set $eip (call $wnd_table_get (global.get $createwnd_saved_hwnd)))
         (if (i32.eqz (global.get $eip))
           (then (global.set $eip (global.get $wndproc_addr))))

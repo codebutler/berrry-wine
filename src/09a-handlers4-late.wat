@@ -505,6 +505,8 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
       (then (return (global.get $keyboard_hook_head))))
     (if (i32.eq (local.get $id_hook) (i32.const 5))
       (then (return (global.get $cbt_hook_head))))
+    (if (i32.eq (local.get $id_hook) (i32.const 4))
+      (then (return (global.get $callwndproc_hook_head))))
     (i32.const 0))
 
   (func $hook_node_proc (param $node i32) (result i32)
@@ -522,7 +524,12 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
     (if (i32.eq (local.get $id_hook) (i32.const 5))
       (then
         (global.set $cbt_hook_head (local.get $node))
-        (global.set $cbt_hook_proc (local.get $proc)))))
+        (global.set $cbt_hook_proc (local.get $proc))
+        (return)))
+    (if (i32.eq (local.get $id_hook) (i32.const 4))
+      (then
+        (global.set $callwndproc_hook_head (local.get $node))
+        (global.set $callwndproc_hook_proc (local.get $proc)))))
 
   (func $hook_next_live (param $node i32) (result i32)
     (local $wa i32)
@@ -661,15 +668,18 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
     (global.set $steps (i32.const 0))
   )
 
-  ;; USER models process-local WH_KEYBOARD and WH_CBT chains. New hooks are
-  ;; prepended, matching SetWindowsHookEx ordering; the node pointer is HHOOK.
+  ;; USER models WH_KEYBOARD, WH_CALLWNDPROC and WH_CBT chains in the calling
+  ;; thread's instance. New hooks are prepended, matching SetWindowsHookEx
+  ;; ordering; the node pointer is HHOOK.
   (func $install_supported_hook (param $id_hook i32) (param $proc i32) (result i32)
     (local $node i32) (local $wa i32)
     (if (i32.eqz (local.get $proc))
       (then (return (i32.const 0))))
     (if (i32.and
           (i32.ne (local.get $id_hook) (i32.const 2))
-          (i32.ne (local.get $id_hook) (i32.const 5)))
+          (i32.and
+            (i32.ne (local.get $id_hook) (i32.const 4))
+            (i32.ne (local.get $id_hook) (i32.const 5))))
       (then (return (i32.const 0))))
     (local.set $node (call $heap_alloc (size-of HookNode)))
     (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
@@ -683,6 +693,161 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
     (call $hook_head_set (local.get $id_hook) (local.get $node))
     (local.get $node)
   )
+
+  ;; ---- WH_CALLWNDPROC delivery ----
+  ;;
+  ;; USER calls the thread's WH_CALLWNDPROC chain before it hands a *sent*
+  ;; message to a window procedure: SendMessage and its relatives from this
+  ;; thread (wParam TRUE), a send from another thread delivered here (wParam
+  ;; FALSE), and every message USER sends itself -- CreateWindowEx's
+  ;; WM_NCCREATE/WM_CREATE, the activation sequence, WM_SHOWWINDOW, WM_INITDIALOG
+  ;; and so on. nCode is HC_ACTION and lParam points at a CWPSTRUCT
+  ;; { lParam, wParam, message, hwnd }. The hook's result is ignored and it
+  ;; cannot change the message. Messages DispatchMessage delivers from the
+  ;; queue are not hooked. AOL Instant Messenger's oscarui.dll creates its
+  ;; custom controls under such a hook and attaches each control object from
+  ;; WM_NCCREATE with SetWindowLong(hwnd, 0, obj); the control's procedure
+  ;; ignores everything until that has happened.
+  ;;
+  ;; The hook procedure is guest code, entered here as a bounded nested call
+  ;; ($sync_stdcall3, as WH_CBT is for property sheets) before the caller goes
+  ;; on to the window procedure, so every send path -- a WAT handler, a guest
+  ;; continuation thunk, a native control -- can fire it at the moment the
+  ;; message is delivered. CallNextHookEx inside it walks $hook_active_node
+  ;; like the other chains. A hook may itself send (and be hooked again, as
+  ;; USER does), create windows or subclass the target. Like every nested
+  ;; call it cannot yield to the host: a hook that waits for another thread or
+  ;; spins past the bound is abandoned after 64 slices, the way
+  ;; $sync_stdcall3 abandons any callback.
+  ;;
+  ;; Not delivered in a Win16 task ($code16; Win16 has its own WH_CALLWNDPROC
+  ;; filter) or on the idle host shadow ($host_shadow), neither of which may
+  ;; enter 32-bit guest code. Neither can have installed this chain.
+  (func $callwndproc_hook
+      (param $hwnd i32) (param $msg i32) (param $wParam i32) (param $lParam i32)
+      (param $same_thread i32)
+    (local $prev i32) (local $proc i32) (local $sp i32) (local $scratch i32) (local $i i32)
+    (local $wide i32) (local $completed i32) (local $thunk i32)
+    (local $cw_hwnd i32) (local $cw_ret i32) (local $child_hwnd i32) (local $child_ret i32)
+    (local $dlg_hwnd i32) (local $dlg_ret i32) (local $dlg_proc i32) (local $dlg_lparam i32)
+    (if (i32.eqz (global.get $callwndproc_hook_proc)) (then (return)))
+    (if (i32.or (i32.ne (global.get $code16) (i32.const 0))
+                (i32.ne (global.get $host_shadow) (i32.const 0)))
+      (then (return)))
+    ;; USER-private state the interrupted send still needs afterwards. A hook
+    ;; that sends or creates a window reuses these, and its nested calls have
+    ;; all returned by the time it does, so the outer values come back intact.
+    ;; wnd_scratch holds the CREATESTRUCT a creation callback is about to read.
+    (local.set $wide (global.get $sendmessage_wide))
+    (local.set $completed (global.get $wnd_send_completed))
+    (local.set $thunk (global.get $current_thunk_eip))
+    (local.set $cw_hwnd (global.get $createwnd_saved_hwnd))
+    (local.set $cw_ret (global.get $createwnd_saved_ret))
+    (local.set $child_hwnd (global.get $child_cbt_saved_hwnd))
+    (local.set $child_ret (global.get $child_cbt_saved_ret))
+    (local.set $dlg_hwnd (global.get $dialog_cbt_saved_hwnd))
+    (local.set $dlg_ret (global.get $dialog_cbt_saved_ret))
+    (local.set $dlg_proc (global.get $dialog_cbt_saved_proc))
+    (local.set $dlg_lparam (global.get $dialog_cbt_saved_lparam))
+    (local.set $scratch (global.get $wnd_scratch_block))
+    ;; Below ESP: the CWPSTRUCT at [sp], the wnd_scratch copy at [sp+16].
+    (local.set $sp (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 0x60)))
+    (i32.store offset=16 (global.get $reg_base) (local.get $sp))
+    (call $gs32 (local.get $sp) (local.get $lParam))
+    (call $gs32 (i32.add (local.get $sp) (i32.const 4)) (local.get $wParam))
+    (call $gs32 (i32.add (local.get $sp) (i32.const 8)) (local.get $msg))
+    (call $gs32 (i32.add (local.get $sp) (i32.const 12)) (local.get $hwnd))
+    (if (local.get $scratch)
+      (then
+        (local.set $i (i32.const 0))
+        (block $saved (loop $save
+          (br_if $saved (i32.ge_u (local.get $i) (i32.const 0x50)))
+          (call $gs32 (i32.add (local.get $sp) (i32.add (i32.const 16) (local.get $i)))
+            (call $gl32 (i32.add (local.get $scratch) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 4)))
+          (br $save)))))
+    (local.set $prev (global.get $hook_active_node))
+    (local.set $proc (call $hook_dispatch_enter (i32.const 4)))
+    (drop (call $sync_stdcall3 (local.get $proc)
+      (i32.const 0) (local.get $same_thread) (local.get $sp)))
+    (call $hook_dispatch_leave (local.get $prev))
+    (if (local.get $scratch)
+      (then
+        (local.set $i (i32.const 0))
+        (block $restored (loop $restore
+          (br_if $restored (i32.ge_u (local.get $i) (i32.const 0x50)))
+          (call $gs32 (i32.add (local.get $scratch) (local.get $i))
+            (call $gl32 (i32.add (local.get $sp) (i32.add (i32.const 16) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 4)))
+          (br $restore)))))
+    (i32.store offset=16 (global.get $reg_base) (i32.add (local.get $sp) (i32.const 0x60)))
+    (global.set $sendmessage_wide (local.get $wide))
+    (global.set $wnd_send_completed (local.get $completed))
+    (global.set $current_thunk_eip (local.get $thunk))
+    (global.set $createwnd_saved_hwnd (local.get $cw_hwnd))
+    (global.set $createwnd_saved_ret (local.get $cw_ret))
+    (global.set $child_cbt_saved_hwnd (local.get $child_hwnd))
+    (global.set $child_cbt_saved_ret (local.get $child_ret))
+    (global.set $dialog_cbt_saved_hwnd (local.get $dlg_hwnd))
+    (global.set $dialog_cbt_saved_ret (local.get $dlg_ret))
+    (global.set $dialog_cbt_saved_proc (local.get $dlg_proc))
+    (global.set $dialog_cbt_saved_lparam (local.get $dlg_lparam)))
+
+  ;; The hook for a window-procedure call already built on the guest stack
+  ;; ([ESP] return, then hwnd, msg, wParam, lParam): the guest continuations
+  ;; that send USER's own messages call this just before they jump. Returns
+  ;; the procedure to enter. When $proc is the window's own procedure and the
+  ;; hook subclassed the window, the message goes to the new procedure, as
+  ;; USER looks the procedure up only after the hook has run. Pass 0 when the
+  ;; caller re-reads the procedure itself or is calling a DLGPROC.
+  (func $callwndproc_frame (param $proc i32) (result i32)
+    (local $sp i32) (local $hwnd i32) (local $before i32) (local $after i32)
+    (if (i32.eqz (global.get $callwndproc_hook_proc)) (then (return (local.get $proc))))
+    (local.set $sp (i32.load offset=16 (global.get $reg_base)))
+    (local.set $hwnd (call $gl32 (i32.add (local.get $sp) (i32.const 4))))
+    (local.set $before (call $wnd_table_get (local.get $hwnd)))
+    (call $callwndproc_hook (local.get $hwnd)
+      (call $gl32 (i32.add (local.get $sp) (i32.const 8)))
+      (call $gl32 (i32.add (local.get $sp) (i32.const 12)))
+      (call $gl32 (i32.add (local.get $sp) (i32.const 16)))
+      (i32.const 1))
+    (local.set $after (call $wnd_table_get (local.get $hwnd)))
+    (if (i32.and
+          (i32.and (i32.ne (local.get $proc) (i32.const 0))
+                   (i32.eq (local.get $proc) (local.get $before)))
+          (i32.and (i32.ne (local.get $after) (local.get $before))
+            (i32.and (i32.ne (local.get $after) (i32.const 0))
+                     (i32.lt_u (local.get $after) (i32.const 0xFFFE0000)))))
+      (then (return (local.get $after))))
+    (local.get $proc))
+
+  ;; A message USER sends to an emulator-native procedure, called directly
+  ;; rather than through $wnd_send_message. $kind picks the procedure:
+  ;; 0 $wat_wndproc_dispatch, 1 $control_wndproc_dispatch, 2 $dialog_default_proc.
+  ;; If the hook subclassed the window, the subclass receives the message
+  ;; instead (through the sender, without hooking it a second time).
+  (func $native_send
+      (param $kind i32) (param $hwnd i32) (param $msg i32) (param $wParam i32) (param $lParam i32)
+      (result i32)
+    (local $before i32)
+    (if (global.get $callwndproc_hook_proc)
+      (then
+        (local.set $before (call $wnd_table_get (local.get $hwnd)))
+        (call $callwndproc_hook (local.get $hwnd) (local.get $msg)
+          (local.get $wParam) (local.get $lParam) (i32.const 1))
+        (if (i32.ne (call $wnd_table_get (local.get $hwnd)) (local.get $before))
+          (then
+            (global.set $cwp_next_send_mode (i32.const 1))
+            (return (call $wnd_send_message (local.get $hwnd) (local.get $msg)
+              (local.get $wParam) (local.get $lParam)))))))
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then (return (call $control_wndproc_dispatch (local.get $hwnd) (local.get $msg)
+        (local.get $wParam) (local.get $lParam)))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then (return (call $dialog_default_proc (local.get $hwnd) (local.get $msg)
+        (local.get $wParam) (local.get $lParam)))))
+    (call $wat_wndproc_dispatch (local.get $hwnd) (local.get $msg)
+      (local.get $wParam) (local.get $lParam)))
 
   ;; 380: UnhookWindowsHookEx(hhk) → BOOL
   (func $handle_UnhookWindowsHookEx (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
@@ -698,6 +863,10 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
       (then
         (local.set $removed
           (call $hook_remove_handle_from (i32.const 5) (local.get $arg0)))))
+    (if (i32.eqz (local.get $removed))
+      (then
+        (local.set $removed
+          (call $hook_remove_handle_from (i32.const 4) (local.get $arg0)))))
     (i32.store offset=0 (global.get $reg_base) (local.get $removed))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8))))
 
@@ -722,6 +891,16 @@ rushOrgEx(hdc, x, y, lppt) — canonical WAT-owned brush origin.
         (i32.store (global.get $reg_base) (call $getmessage_hook_install (local.get $arg1) (local.get $arg3)))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
         (return)))
+    ;; WH_CALLWNDPROC lives in the calling thread's instance, so it can serve
+    ;; that thread (dwThreadId = its id) or a process-wide hook (0), which
+    ;; here reaches the installing thread only -- the same scope the WH_CBT
+    ;; and WH_KEYBOARD chains have. Another thread's chain is in another
+    ;; instance and cannot be installed from here: fail fast rather than hook
+    ;; the wrong thread or pretend.
+    (if (i32.and (i32.eq (local.get $arg0) (i32.const 4))
+          (i32.and (i32.ne (local.get $arg3) (i32.const 0))
+                   (i32.ne (local.get $arg3) (global.get $current_thread_id))))
+      (then (call $crash_unimplemented (local.get $name_ptr))))
     (i32.store offset=0 (global.get $reg_base) (call $install_supported_hook (local.get $arg0) (local.get $arg1)))
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))
   )

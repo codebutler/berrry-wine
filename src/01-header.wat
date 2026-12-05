@@ -3210,6 +3210,17 @@
   (global $hook_active_node (mut i32) (i32.const 0))
   (global $hook_dispatch_depth (mut i32) (i32.const 0))
   (global $hook_retired_head (mut i32) (i32.const 0))
+  ;; WH_CALLWNDPROC (4): the chain USER calls before every message it *sends*
+  ;; to a window procedure of this thread ($callwndproc_hook). The proc mirror
+  ;; is the one cheap test on the send paths, like $cbt_hook_proc.
+  (global $callwndproc_hook_proc (mut i32) (i32.const 0))
+  (global $callwndproc_hook_head (mut i32) (i32.const 0))
+  ;; One-shot mode for the next $wnd_send_message, consumed on entry so nothing
+  ;; nested inherits it: 0 = an ordinary send from this thread (hooked, wParam
+  ;; TRUE), 1 = not a send in USER's sense (a posted or input message routed
+  ;; through the synchronous sender, or a send whose hook already ran), 2 = a
+  ;; send from another thread delivered here (hooked, wParam FALSE).
+  (global $cwp_next_send_mode (mut i32) (i32.const 0))
   (global $capture_hwnd (mut i32) (i32.const 0))      ;; hwnd that has mouse capture (SetCapture/ReleaseCapture)
   (global $CURSOR_THREAD_STATE i32 (region.addr $CURSOR_THREAD_STATE 0))
   (global $CURSOR_THREAD_STATE_SIZE i32 (i32.const 0x110))

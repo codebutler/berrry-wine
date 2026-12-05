@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "revisions": [
+    {
+      "file": "src/09a-handlers1-user.wat",
+      "name": "$handle_DestroyWindow",
+      "baseSHA256": "f3dd83325a72d5f8b2e1b34973484d664912777d6452d20ee94ef9a2c8f46cf1",
+      "sha256": "cf22c0283fb3b104366d9596d844d4c450ac9542956e54628c68563463c0671b",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the focus-transfer WM_SETFOCUS send: the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. Where the entered procedure is the window's own, a procedure the hook installed replaces the local before the write. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09a-handlers1-user.wat",
+      "name": "$handle_DialogBoxParamA",
+      "baseSHA256": "7aabbf879cb10d34fe2503493f8da0bbbacf689106780f2883d1f61387995db1",
+      "sha256": "48056d0617f7faf3a665f5f44884a582c7f44c5c523931e782d2f43bf4224a2d",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the WM_INITDIALOG send of the non-CBT path: the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. The DLGPROC target is unchanged. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09a5-handlers-window.wat",
+      "name": "$handle_CreateDialogParamA",
+      "baseSHA256": "7e80436c4fe4a9a3350dde093e50e52a7c8ef2ad7c042c834f35586bd51ee04a",
+      "sha256": "1d1ba33f331fe4cebd9151603f9227aa2ee628f9aa780255d8b2f02f8a677807",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the WM_INITDIALOG send of the non-CBT path: the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. The DLGPROC target is unchanged. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09a5-handlers-window.wat",
+      "name": "$handle_CreateWindowExA",
+      "baseSHA256": "e49e6aa3041c6d9a2fbb490385e39094dbd0ecddafe124f3e6b243b4d65b0739",
+      "sha256": "e5036d69fe88fb2d9d3fa53f01dc90e3742a5f2c5739baad7246e740a815c5cc",
+      "reason": "Review 20261205 WH_CALLWNDPROC: WM_NCCREATE (top-level, toolbar and custom-child frames) is hooked through $callwndproc_frame before the unchanged `(local.get $tmp)` EIP writes; the two native WM_CREATE dispatches go through $native_send, which runs the hook and routes to a subclass the hook installed through $wnd_send_message (unhooked). the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. Where the entered procedure is the window's own, a procedure the hook installed replaces the local before the write. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09a5-handlers-window.wat",
+      "name": "$handle_SendMessageA",
+      "baseSHA256": "fa2557a4442807adf83c8f0573315a995e6edf12617f182585937fcff915422a",
+      "sha256": "ee30346361314dd5d0688109ec57b996026f8d59798890bce2f0950783e76029",
+      "reason": "Review 20261205 WH_CALLWNDPROC: after the cross-process and cross-thread parks (unchanged), a same-thread send calls $callwndproc_hook once before any route looks the target up; the EM_FORMATRANGE and EM_GETCHARFORMAT routes mark their $wnd_send_message unhooked (cwp_next_send_mode 1) so the hook runs once. The hook is a bounded nested call that restores the interrupted context. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09a5-handlers-window.wat",
+      "name": "$handle_TranslateAcceleratorA",
+      "baseSHA256": "e4f4b3c417fbf65567986deca2cd7b4ac427893cd5575b5550ffd71b7789319e",
+      "sha256": "7c17078060c2227a7894b9a6524b5bf98fe618bd6de6de7ee5ae66ca84eadaec",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the accelerator's WM_COMMAND send: the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. Where the entered procedure is the window's own, a procedure the hook installed replaces the local before the write. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09a5-handlers-window.wat",
+      "name": "$show_window_core",
+      "baseSHA256": "3e9969c36c230f0bc452e312701d301725e0a192d7f0d91c0591c514f806d3e0",
+      "sha256": "1811e8174898cac7a4905ddc6a907e004f5a303298711b827b6229754192ce7b",
+      "reason": "Review 20261205 WH_CALLWNDPROC: WM_SHOWWINDOW, the first-show WM_ACTIVATEAPP and the MoveWindow WM_SIZE frames are hooked before their unchanged EIP writes; the dialog-marker activation sends go through $native_send. the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. Where the entered procedure is the window's own, a procedure the hook installed replaces the local before the write. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09b-dispatch.wat",
+      "name": "$win32_dispatch_inner",
+      "baseSHA256": "a32ca9494d6ba749c427698134b97fbff2a546c3033c5190dcda26d106655ebd",
+      "sha256": "d9f478a1bda05aa8615de1dd017480aea9bc4130e4a05fc0448d7d6c216a49db",
+      "reason": "Review 20261205 WH_CALLWNDPROC: USER's own sends in the creation, show and activation continuations (CACA0001 WM_SIZE/WM_MOVE/WM_SHOWWINDOW/WM_ACTIVATEAPP, CACA0022/0023/0024/0031, CACA0026/002E/0027/0029/0002 WM_NCCREATE/WM_CREATE/WM_SIZE, CACA0028 WM_CREATE/WM_INITDIALOG) are hooked through $callwndproc_frame before their unchanged EIP writes; the native WM_CREATE of CACA0002 and the dialog-marker activation sends of CACA0001 go through $native_send. The modal dialog pump (CACA0004) delivers queued messages and is untouched. the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. Where the entered procedure is the window's own, a procedure the hook installed replaces the local before the write. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$ctrl_tail_finish",
+      "baseSHA256": "efecdc55a04ea229363f99b6d63425aed250c5b832fba27157f3fcccac924d75",
+      "sha256": "5492f423b0445acb856b29fb2e7e66803d8b58f16a448855bddd822e6cacf4ce",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the deferred control notification is a send to the parent: the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. Where the entered procedure is the window's own, a procedure the hook installed replaces the local before the write. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$dialog_native_mouse",
+      "baseSHA256": "7b871dd51133a2b33be6c686a54b14c42b0eb863d9519c9bf7d34349b4b1d7cf",
+      "sha256": "576601460f5ced9139d56214cd188c677268c00b67ac82dcddc0ec18d4f49f63",
+      "reason": "Review 20261205 WH_CALLWNDPROC: routed mouse input is marked as not a send (cwp_next_send_mode 1) before the unchanged $wnd_send_message, so WH_CALLWNDPROC does not see it. No callback, EIP write or ownership change."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$dialog_route_mouse",
+      "baseSHA256": "5df18097cadbf366d3772d9a6d33b9d647dfe25d794fa8bee64d49a11e447124",
+      "sha256": "d782abd34a85e8c0e74e72fe96c10c389a7139645e607f3b771251953457253c",
+      "reason": "Review 20261205 WH_CALLWNDPROC: routed mouse input is marked as not a send (cwp_next_send_mode 1) before the unchanged $wnd_send_message, so WH_CALLWNDPROC does not see it. No callback, EIP write or ownership change."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$modal_native_key",
+      "baseSHA256": "2755c628b9cc138f55c88758d940a0e47d14876b980071c2012d53fbb4e54174",
+      "sha256": "7fe9e9c5918443f5f98f936da6bd7cc5cd3fdc05bd369dfb16e77fa9faac3a81",
+      "reason": "Review 20261205 WH_CALLWNDPROC: queued keyboard input is marked as not a send (cwp_next_send_mode 1) before the unchanged $wnd_send_message, so WH_CALLWNDPROC does not see it. No callback, EIP write or ownership change."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$propsheet_begin_finish",
+      "baseSHA256": "a9a285b5fb82d0ed4a62be5276de54b4f91eb5e52a662b938360b9471882a341",
+      "sha256": "291fd560843a8164faf43b260a20413d6c45bdbb7961ef3b419354b2f4be7723",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the sheet's PSN_WIZFINISH WM_NOTIFY send: the hook runs through $callwndproc_frame immediately before the unchanged EIP write, with the window-procedure frame already on the guest stack; $callwndproc_hook enters the thread's chain as a bounded nested $sync_stdcall3 call (as $propsheet_cbt_create does for WH_CBT), restores ESP, USER scratch (wnd_scratch, createwnd/child/dialog CBT saved state) and the interrupted context, and returns. The DLGPROC target is unchanged. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$wnd_send_message_inner",
+      "baseSHA256": "2d1222dc46753a4ce6ebe11294375714e4f89890fea6854b77f31ebea4c1733d",
+      "sha256": "f3a227e0b1c6b2ea1cbc489c888d68386a70a642a5fa9e5346231758693a5448",
+      "reason": "Review 20261205 WH_CALLWNDPROC: consumes the one-shot cwp_next_send_mode on entry; unless the send is marked unhooked (posted/input routing, an already-hooked send, or DefDlgProc's send_proc_override call of the DLGPROC) it calls $callwndproc_hook (wParam FALSE for mode 2, a cross-thread delivery) before the procedure is looked up again, then continues unchanged. The hook is a separate bounded nested call ($sync_stdcall3) that completes before this function saves the caller context; the existing sync-depth, invocation and stack checks are untouched. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    },
+    {
+      "file": "src/09ca-screensavers.wat",
+      "name": "$scrsave_pump",
+      "baseSHA256": "b239931d737fce694a22fdd5c28cb73eb6f4be9dc16eeadf82973040cd1ea4f7",
+      "sha256": "5c6cb4daaa1b059881a1768c5dea7d74c48adb0b017a350497b5cc62a1912f58",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the saver pump's input, queued and paint deliveries are marked as not sends (cwp_next_send_mode 1) before their unchanged $wnd_send_message calls. No callback, EIP write or ownership change."
+    },
+    {
+      "file": "src/13-exports.wat",
+      "name": "export:click_dialog_control",
+      "baseSHA256": "da046a214371b9fb20b9971d3ce09db60116a027f1d5439ce601b18646a59ec9",
+      "sha256": "e6b6d197d95ad7e0f44db0264d8f81834b6c28c0081b2bee263a28e1cf4957b3",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the host's emulated click is input, marked as not a send (cwp_next_send_mode 1) before each unchanged $wnd_send_message. No callback, EIP write or ownership change."
+    },
+    {
+      "file": "src/13-exports.wat",
+      "name": "export:send_char_to_focus",
+      "baseSHA256": "305f5f03603881d52fcc7895cae60199df72331496ec2fbcc2bc89369ba11294",
+      "sha256": "5e9eb8d001fc226007f012684a8f6962f2d43faf3d6f6b135aba5c9c2bc5cc69",
+      "reason": "Review 20261205 WH_CALLWNDPROC: the host's typed character is input, marked as not a send (cwp_next_send_mode 1) before the unchanged $wnd_send_message. No callback, EIP write or ownership change."
+    },
+    {
+      "file": "src/13-exports.wat",
+      "name": "export:thread_send_begin",
+      "baseSHA256": "1a2c7db88cd60089df3e2b3f2185e6d30f2256850a7cf900a59e05087967e969",
+      "sha256": "fca81abe64c7b97c8502350ca3f33a0aa639e6b3e07f538094025e1af6bc547e",
+      "reason": "Review 20261205 WH_CALLWNDPROC: a send from another thread runs the receiving thread's chain first with wParam FALSE ($callwndproc_hook, a bounded nested call that restores the context), then looks the procedure up; the native branch marks its $wnd_send_message already hooked. The x86 frame, EIP write and sync-depth entry are unchanged. No EIP write, write target or boundary call is added or removed; no invocation ownership is asserted."
+    }
+  ]
+}

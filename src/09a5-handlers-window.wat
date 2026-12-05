@@ -4380,7 +4380,7 @@
         ;; Our procs read CREATESTRUCT text as ANSI; CreateWindowExW's is UTF-16.
         (local.set $cs_native (call $createstruct_narrow_for_native
           (i32.add (call $wnd_scratch) (i32.const 0x00))))
-        (drop (call $wat_wndproc_dispatch
+        (drop (call $native_send (i32.const 0)
           (local.get $hwnd)
           (i32.const 0x0001)
           (i32.const 0)
@@ -4441,6 +4441,8 @@
     (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
     (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_nccreate_ret_thunk))
     ;; Jump to WndProc (use class wndproc from lookup, not global wndproc_addr)
+    ;; WM_NCCREATE is sent: WH_CALLWNDPROC first (it may subclass).
+    (local.set $tmp (call $callwndproc_frame (local.get $tmp)))
     (global.set $eip (local.get $tmp))
     ))
     (global.set $steps (i32.const 0))
@@ -4486,7 +4488,7 @@
         ;; Our procs read CREATESTRUCT text as ANSI; CreateWindowExW's is UTF-16.
         (local.set $cs_native (call $createstruct_narrow_for_native
           (i32.add (call $wnd_scratch) (i32.const 0x00))))
-        (drop (call $wat_wndproc_dispatch
+        (drop (call $native_send (i32.const 0)
           (local.get $hwnd) (i32.const 0x0001) (i32.const 0)
           (select (local.get $cs_native) (i32.add (call $wnd_scratch) (i32.const 0x00))
             (local.get $cs_native))))
@@ -4532,6 +4534,8 @@
             (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
             (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_nccreate_ret_thunk))
             (i32.store offset=0 (global.get $reg_base) (local.get $hwnd))
+            ;; WM_NCCREATE is sent: WH_CALLWNDPROC first (it may subclass).
+            (local.set $tmp (call $callwndproc_frame (local.get $tmp)))
             (global.set $eip (local.get $tmp))
             (global.set $steps (i32.const 0))
             (return)))))
@@ -4622,6 +4626,8 @@
             (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
             (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $child_create_nccreate_ret_thunk))
             (i32.store offset=0 (global.get $reg_base) (local.get $hwnd))
+            ;; WM_NCCREATE is sent: WH_CALLWNDPROC first (it may subclass).
+            (local.set $tmp (call $callwndproc_frame (local.get $tmp)))
             (global.set $eip (local.get $tmp))
             (global.set $steps (i32.const 0))
             (return)))))
@@ -4928,6 +4934,7 @@
         (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
         (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_ret_thunk))
         ;; Jump to dialog proc
+        (drop (call $callwndproc_frame (i32.const 0))) ;; WM_INITDIALOG is sent: WH_CALLWNDPROC
         (global.set $eip (local.get $arg3))
         (global.set $steps (i32.const 0))
         (return)))
@@ -5097,6 +5104,7 @@
             (call $gs32 (i32.add (local.get $frame) (i32.const 32)) (local.get $placement))
             (call $gs32 (i32.add (local.get $frame) (i32.const 36)) (local.get $was_visible))
             (i32.store offset=16 (global.get $reg_base) (local.get $frame))
+            (local.set $wndproc (call $callwndproc_frame (local.get $wndproc))) ;; a send: WH_CALLWNDPROC
             (global.set $eip (local.get $wndproc))
             (global.set $steps (i32.const 0))
             (return (i32.const 0))))
@@ -5319,17 +5327,17 @@
         (if (i32.eq (local.get $wndproc) (global.get $WNDPROC_DIALOG))
           (then
             (global.set $show_window_activated (i32.const 1))
-            (drop (call $dialog_default_proc
+            (drop (call $native_send (i32.const 2)
               (global.get $main_hwnd) (i32.const 0x001C) (i32.const 1) (i32.const 0)))
-            (drop (call $dialog_default_proc
+            (drop (call $native_send (i32.const 2)
               (global.get $main_hwnd) (i32.const 0x0006) (i32.const 1)
               (global.get $main_hwnd)))
             (global.set $focus_hwnd (global.get $main_hwnd))
-            (drop (call $dialog_default_proc
+            (drop (call $native_send (i32.const 2)
               (global.get $main_hwnd) (i32.const 0x0007) (i32.const 0) (i32.const 0)))
             (local.set $rect (call $paint_scratch_take))
             (call $host_get_window_rect (global.get $main_hwnd) (local.get $rect))
-            (drop (call $dialog_default_proc
+            (drop (call $native_send (i32.const 2)
               (global.get $main_hwnd) (i32.const 0x0003) (i32.const 0)
               (i32.or
                 (i32.and (load.field PaintRect left (local.get $rect))
@@ -5340,7 +5348,7 @@
             (local.set $packed (call $client_rect_wh_packed (global.get $main_hwnd)))
             (if (local.get $packed)
               (then
-                (drop (call $dialog_default_proc
+                (drop (call $native_send (i32.const 2)
                   (global.get $main_hwnd) (i32.const 0x0005)
                   (select (i32.const 2) (i32.const 0)
                     (call $wnd_max_get (global.get $main_hwnd)))
@@ -5405,6 +5413,7 @@
             ;; Push CACA0022 as WndProc return — chains to WM_ACTIVATE then WM_SETFOCUS.
             (i32.store offset=16 (global.get $reg_base) (i32.sub (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))
             (call $gs32 (i32.load offset=16 (global.get $reg_base)) (global.get $createwnd_activate_thunk))
+            (local.set $wndproc (call $callwndproc_frame (local.get $wndproc))) ;; a send: WH_CALLWNDPROC
             (global.set $eip (local.get $wndproc))
             (i32.store offset=0 (global.get $reg_base) (i32.const 1))
             (global.set $steps (i32.const 0))
@@ -5430,6 +5439,7 @@
                 (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)) (i32.const 0))
                 (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)) (local.get $packed))
                 (call $nc_flags_set (local.get $arg0) (i32.const 4)) ;; NCCALCSIZE pending
+                (local.set $wndproc (call $callwndproc_frame (local.get $wndproc))) ;; a send: WH_CALLWNDPROC
                 (global.set $eip (local.get $wndproc))
                 (i32.store offset=0 (global.get $reg_base) (i32.const 1))
                 (global.set $steps (i32.const 0))
@@ -5517,7 +5527,8 @@
           (call $wnd_is_effectively_visible (local.get $arg0)))
       (then
         (call $internalpaint_consume (local.get $arg0))
-        (drop (call $control_wndproc_dispatch
+        ;; UpdateWindow sends this WM_PAINT (WH_CALLWNDPROC sees it).
+        (drop (call $native_send (i32.const 1)
           (local.get $arg0) (i32.const 0x000F) (i32.const 0) (i32.const 0)))
         (return (i32.const 0))))
     (if (i32.eqz (call $wnd_is_effectively_visible (local.get $arg0)))
@@ -7435,6 +7446,7 @@
                 (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)) (i32.const 0))
                 (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)) (i32.const 0x43434154)) ;; "TACC"
                 (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)) (local.get $ret_addr))
+                (local.set $wndproc (call $callwndproc_frame (local.get $wndproc))) ;; a send: WH_CALLWNDPROC
                 (global.set $eip (local.get $wndproc))
                 (global.set $steps (i32.const 0))
                 (return)))
@@ -8421,6 +8433,13 @@
         (global.set $yield_flag (i32.const 1))
         (global.set $steps (i32.const 0))
         (return)))
+    ;; A same-thread send: WH_CALLWNDPROC sees it before any procedure does.
+    ;; Every route below looks the target up afterwards, so a hook that
+    ;; subclasses the window redirects this very message. The routes that go
+    ;; on through $wnd_send_message say so, so the hook runs once.
+    (if (global.get $callwndproc_hook_proc)
+      (then (call $callwndproc_hook (local.get $arg0) (local.get $arg1)
+        (local.get $arg2) (local.get $arg3) (i32.const 1))))
     ;; WM_MDICREATE is not an ordinary call into the MDICLIENT default proc:
     ;; USER creates a real child window and returns its HWND only after the
     ;; child's synchronous WM_NCCREATE/WM_CREATE sequence has completed. Turn
@@ -8505,6 +8524,7 @@
               (i32.ne (local.get $arg2) (i32.const 0))
               (i32.ne (local.get $arg3) (i32.const 0)))
           (then
+            (global.set $cwp_next_send_mode (i32.const 1)) ;; already hooked
             (drop (call $wnd_send_message
               (local.get $arg0) (local.get $arg1)
               (local.get $arg2) (local.get $arg3)))))
@@ -8521,6 +8541,7 @@
           (i32.eq (local.get $arg1) (i32.const 0x043A)) ;; EM_GETCHARFORMAT
           (i32.ne (local.get $arg3) (i32.const 0)))
       (then
+        (global.set $cwp_next_send_mode (i32.const 1)) ;; already hooked
         (local.set $sm_ret (call $wnd_send_message
           (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3)))
         (call $richedit_patch_get_charformat_message
@@ -8736,9 +8757,9 @@
     (local.set $child_hwnd (call $ctrl_find_by_id (local.get $arg0) (local.get $arg1)))
     (if (local.get $child_hwnd)
       (then
-        ;; Route through control wndproc dispatch
-        (i32.store offset=0 (global.get $reg_base) (call $control_wndproc_dispatch (local.get $child_hwnd) (local.get $arg2)
-          (local.get $arg3) (local.get $arg4)))
+        ;; Route through control wndproc dispatch (a send: WH_CALLWNDPROC first)
+        (i32.store offset=0 (global.get $reg_base) (call $native_send (i32.const 1)
+          (local.get $child_hwnd) (local.get $arg2) (local.get $arg3) (local.get $arg4)))
         (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 24)))
         (return)))
     ;; Fallback: construct synthetic child HWND

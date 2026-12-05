@@ -41,12 +41,27 @@
     (local $edit_len_before i32)
     (local $sync_rounds i32) (local $sleep_rounds i32) (local $old_sleep_yielded i32)
     (local $expected_child i64) (local $expected_root i64) (local $expected_depth i32)
+    (local $cwp_mode i32)
+    (local.set $cwp_mode (global.get $cwp_next_send_mode))
+    (global.set $cwp_next_send_mode (i32.const 0))
     (local.set $wp (call $wnd_table_get (local.get $hwnd)))
     (if (global.get $send_proc_override)
       (then
+        ;; DefDlgProc calling the DLGPROC is not a send.
+        (local.set $cwp_mode (i32.const 1))
         (local.set $wp (global.get $send_proc_override))
         (global.set $send_proc_override (i32.const 0))))
     (if (i32.eqz (local.get $wp)) (then (return (i32.const 0))))
+    ;; WH_CALLWNDPROC sees the send before the procedure, which is looked up
+    ;; again afterwards: the hook may subclass or destroy the target.
+    (if (i32.and (i32.ne (global.get $callwndproc_hook_proc) (i32.const 0))
+                 (i32.ne (local.get $cwp_mode) (i32.const 1)))
+      (then
+        (call $callwndproc_hook (local.get $hwnd) (local.get $msg)
+          (local.get $wParam) (local.get $lParam)
+          (i32.ne (local.get $cwp_mode) (i32.const 2)))
+        (local.set $wp (call $wnd_table_get (local.get $hwnd)))
+        (if (i32.eqz (local.get $wp)) (then (return (i32.const 0))))))
     (local.set $ctrl_class (call $ctrl_table_get_class (local.get $hwnd)))
     (if (call $tab_native_is (local.get $hwnd))
       (then
@@ -404,6 +419,8 @@
     (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)) (global.get $ctrl_tail_msg))
     (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)) (global.get $ctrl_tail_wparam))
     (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)) (global.get $ctrl_tail_lparam))
+    ;; The control's notification is a send to its parent.
+    (global.set $ctrl_tail_proc (call $callwndproc_frame (global.get $ctrl_tail_proc)))
     (global.set $eip (global.get $ctrl_tail_proc))
     (global.set $steps (i32.const 0)))
 
@@ -720,6 +737,8 @@
                   (local.set $old_reason (global.get $yield_reason))
                   (global.set $yield_flag (i32.const 0))
                   (global.set $yield_reason (i32.const 0))))
+              ;; Mouse input routed to the control, not a send.
+              (global.set $cwp_next_send_mode (i32.const 1))
               (drop (call $wnd_send_message (local.get $ch)
                       (local.get $msg) (local.get $wParam) (local.get $lp)))
               (if (local.get $native_button)
@@ -782,6 +801,8 @@
           (i32.shl
             (i32.and (i32.sub (local.get $py) (local.get $cy)) (i32.const 0xFFFF))
             (i32.const 16))))
+        ;; Mouse input routed to the child, not a send.
+        (global.set $cwp_next_send_mode (i32.const 1))
         (drop (call $wnd_send_message (local.get $ch)
                 (local.get $msg) (local.get $wParam) (local.get $ch_lp)))
         (return (i32.const 1))))
@@ -1297,7 +1318,10 @@
               (i32.eq (call $wnd_get_thread (local.get $hwnd)) (global.get $current_thread_id)))
           (then
             (if (i32.ge_u (local.get $proc) (i32.const 0xFFFF0000))
-              (then (drop (call $wnd_send_message (local.get $hwnd) (local.get $msg) (local.get $wp) (local.get $lp))))
+              (then
+                ;; A posted message: not WH_CALLWNDPROC's.
+                (global.set $cwp_next_send_mode (i32.const 1))
+                (drop (call $wnd_send_message (local.get $hwnd) (local.get $msg) (local.get $wp) (local.get $lp))))
               (else
                 (if (call $modal_enter_guest_proc (local.get $pump_eip) (local.get $proc)
                       (local.get $hwnd) (local.get $msg) (local.get $wp) (local.get $lp))
@@ -1563,6 +1587,8 @@
           (else (i32.const 0)))
       (then (nop))
       (else
+        ;; Queued input, not a send: WH_CALLWNDPROC does not see it.
+        (global.set $cwp_next_send_mode (i32.const 1))
         (drop (call $wnd_send_message (local.get $hwnd) (local.get $msg) (local.get $wp) (local.get $lp)))
         (local.set $completed (global.get $wnd_send_completed))))
     ;; No continuation, actor or parent lifetime may be replaced by a callback.
@@ -2058,6 +2084,7 @@
     (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 8)) (i32.const 0x004E))
     (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)) (i32.const 0))
     (call $gs32 (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)) (local.get $nm_g))
+    (drop (call $callwndproc_frame (i32.const 0))) ;; the sheet sends PSN_WIZFINISH: WH_CALLWNDPROC
     (global.set $eip (local.get $proc))
     (global.set $steps (i32.const 0)))
 

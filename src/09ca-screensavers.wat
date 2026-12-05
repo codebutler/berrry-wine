@@ -421,6 +421,9 @@
         (local.get $target) (local.get $msg) (local.get $lp))
       (if (i32.eqz (call $message_mouse_activate32 (global.get $scrsave_msg)))
         (then
+          ;; Input and queued messages below are dispatched, not sent: no
+          ;; WH_CALLWNDPROC.
+          (global.set $cwp_next_send_mode (i32.const 1))
           (drop (call $wnd_send_message (local.get $target)
             (local.get $msg) (local.get $wp) (local.get $lp)))))
       ;; Native BN_CLICKED can close synchronously and free scrsave_msg.
@@ -445,7 +448,9 @@
             (global.get $scrsave_msg) (i32.const 1))))))
       (local.set $target (call $gl32 (global.get $scrsave_msg)))
       (if (local.get $target)
-        (then (drop (call $wnd_send_message
+        (then
+          (global.set $cwp_next_send_mode (i32.const 1))
+          (drop (call $wnd_send_message
           (local.get $target)
           (call $gl32 (i32.add (global.get $scrsave_msg) (i32.const 4)))
           (call $gl32 (i32.add (global.get $scrsave_msg) (i32.const 8)))
@@ -467,6 +472,7 @@
       (drop (call $paint_seed_child_paints (local.get $hwnd)))
       (drop (call $update_validate_rect (local.get $hwnd)
         (i32.const 0) (i32.const 0) (i32.const 32767) (i32.const 32767)))
+      (global.set $cwp_next_send_mode (i32.const 1))
       (drop (call $wnd_send_message
         (local.get $hwnd) (i32.const 0x000F) (i32.const 0) (i32.const 0)))
       (local.set $guard (i32.add (local.get $guard) (i32.const 1)))
