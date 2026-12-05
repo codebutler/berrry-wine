@@ -3752,7 +3752,7 @@
     (local $win_x i32) (local $win_y i32) (local $win_cx i32) (local $win_cy i32)
     (local $host_win_x i32) (local $host_win_y i32) (local $host_win_cx i32) (local $host_win_cy i32)
     (local $detected_class i32) (local $wat_statusbar i32) (local $wat_tab i32) (local $class_wa i32) (local $title_wa i32)
-    (local $startup_cmd i32) (local $cs_native i32)
+    (local $startup_cmd i32) (local $cs_native i32) (local $native_created i32)
     ;; Copy stack parameters that USER32 owns for the whole CreateWindowExA
     ;; operation. Later helper/import calls may use scratch paths; do not keep
     ;; treating the caller's stack frame as the source of truth.
@@ -4492,13 +4492,17 @@
           (local.get $hwnd) (i32.const 0x0001) (i32.const 0)
           (select (local.get $cs_native) (i32.add (call $wnd_scratch) (i32.const 0x00))
             (local.get $cs_native))))
+        ;; Created. A WH_CALLWNDPROC hook may have subclassed it to a guest
+        ;; procedure during that WM_CREATE (which the subclass then received);
+        ;; the custom-child path below must not create it a second time.
+        (local.set $native_created (i32.const 1))
         (if (local.get $cs_native) (then (call $heap_free (local.get $cs_native))))))
     ;; COMCTL32's CreateToolbarEx queries GetWindowLong(hwnd, 0)
     ;; immediately after CreateWindowExA returns. Let the registered toolbar
     ;; wndproc run WM_NCCREATE/WM_CREATE synchronously so it can install that
     ;; state before the caller asks for it.
     (if (i32.and
-          (i32.eqz (global.get $cbt_hook_proc))
+          (i32.and (i32.eqz (global.get $cbt_hook_proc)) (i32.eqz (local.get $native_created)))
           (i32.and
             (i32.ge_u (local.get $arg1) (i32.const 0x10000))
             (i32.and
@@ -4581,7 +4585,7 @@
     ;; live, then chain the paired WM_SIZE through CACA0027. This prevents bursts of custom
     ;; child windows from overwriting the single pending_child_create/size slot
     ;; before the app enters its message loop (VCL TPanel startup does this).
-    (if (i32.eqz (global.get $cbt_hook_proc))
+    (if (i32.and (i32.eqz (global.get $cbt_hook_proc)) (i32.eqz (local.get $native_created)))
       (then
         (local.set $tmp (call $wnd_table_get (local.get $hwnd)))
         (if (i32.and

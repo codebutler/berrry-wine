@@ -18,8 +18,11 @@
 // posted message is not; two hooks run newest first through CallNextHookEx; a
 // built-in BUTTON's message is hooked; with a WH_CBT hook installed as well
 // (creation then continues from the CBT hook's return) WM_NCCREATE of a child
-// and of a top-level window are still hooked first; nothing is hooked after
-// UnhookWindowsHookEx.
+// and of a top-level window are still hooked first; a send made inside the
+// hook is hooked, a window created inside it leaves the outer window's
+// CREATESTRUCT intact, and a subclass it installs (on a custom window's
+// WM_NCCREATE, a BUTTON's WM_CREATE) receives that message; nothing is hooked
+// after UnhookWindowsHookEx.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -40,6 +43,8 @@ L API DefWindowProcA(P,U,U,L); L API SendMessageA(P,U,U,L); int API PostMessageA
 int API PeekMessageA(MSG*,P,U,U,U); L API DispatchMessageA(const MSG*);
 int API SetWindowTextA(P,const char*); L API SetWindowLongA(P,int,L); L API GetWindowLongA(P,int);
 P API SetWindowsHookExA(int,P,P,U); int API UnhookWindowsHookEx(P); L API CallNextHookEx(P,int,U,L);
+L API CallWindowProcA(P,P,U,U,L);
+typedef struct { L params; P inst, menu, parent; int cy, cx, y, x; L style; const char *name, *cls; U exStyle; } CS;
 
 static P hA, hB, hC, child, top, button, child2, top2;
 static int armed;                     /* the next hooked WM_NCCREATE attaches 0x1234 */
@@ -50,6 +55,12 @@ static int kidNcVal, kidCVal, topNcVal, topCVal;
 static int s401, s401ok, s401flag, h402, got402, h405, h406, got406, badCode;
 static char seq[8]; static int seqLen;
 
+/* Nested work inside the hook: a send, a window creation, a subclass. */
+static int nestSend, h408, nestCreate, subArm, subNc, btnArm, btnSubCreate;
+static P outer, oldButtonProc; static L outerNc, outerC;
+static L __stdcall kid(P h, U m, U w, L l);
+static L __stdcall sub(P h, U m, U w, L l) { if (m == 0x0081) subNc++; return kid(h, m, w, l); }
+static L __stdcall buttonSub(P h, U m, U w, L l) { if (m == 0x0001) btnSubCreate++; return CallWindowProcA(oldButtonProc, h, m, w, l); }
 static void note(int which, int code, U w, CWP* c) {
   if (code != 0) { badCode++; return; }
   if (which == 'A' && c->message == 0x0081) {
@@ -66,6 +77,16 @@ static void note(int which, int code, U w, CWP* c) {
     s401flag = w != 0;
   }
   if (which == 'A' && c->message == 0x0402) h402++;
+  if (which == 'A' && c->message == 0x0407 && nestSend) { nestSend = 0; SendMessageA(top, 0x0408, 0, 0); }
+  if (which == 'A' && c->message == 0x0408 && c->hwnd == top) h408++;
+  if (which == 'A' && c->message == 0x0081 && nestCreate) {
+    nestCreate = 0; outer = c->hwnd;
+    CreateWindowExA(0, "Kid", "", 0x40000000, 0, 0, 10, 10, top, (P)11, 0, (P)0x7777);
+  }
+  if (which == 'A' && c->message == 0x0081 && subArm) { subArm = 0; SetWindowLongA(c->hwnd, -4, (L)sub); }
+  if (which == 'A' && c->message == 0x0001 && btnArm) {
+    btnArm = 0; oldButtonProc = (P)SetWindowLongA(c->hwnd, -4, (L)buttonSub);
+  }
   if (c->message == 0x0403 && seqLen < 7) seq[seqLen++] = (char)which;
   if (which == 'A' && c->message == 0x0405 && c->hwnd == button) h405++;
   if (c->message == 0x0406) h406++;
@@ -77,6 +98,8 @@ static L __stdcall cbt(int code, U w, L l) { if (code == 3) cbtCreates++; return
 
 static L __stdcall kid(P h, U m, U w, L l) {
   if (m == 0x0081) { kidSeenNc = 1; kidNcVal = GetWindowLongA(h, 0) == 0x1234; }
+  if (h == outer && m == 0x0081) outerNc = ((CS*)l)->params;
+  if (h == outer && m == 0x0001) outerC = ((CS*)l)->params;
   if (m == 0x0001) kidCVal = GetWindowLongA(h, 0) == 0x1234;
   if (m == 0x0402) got402++;
   if (m == 0x0406) got406++;
@@ -96,7 +119,7 @@ static int countNc(P h, int* order) {
 static char* put(char* p, const char* s) { while (*s) *p++ = *s++; return p; }
 static char* num(char* p, int v) { if (v < 0) { *p++ = '-'; v = -v; } if (v > 9) *p++ = '+'; else *p++ = (char)('0' + v); return p; }
 void start(void) {
-  P inst = GetModuleHandleA(0); MSG msg; int ok, ok2, order, cbtKid, cbtTop; char s[200]; char* p = s;
+  P inst = GetModuleHandleA(0); MSG msg; int ok, ok2, order, cbtKid, cbtTop, kidResult; char s[200]; char* p = s;
   WC wc = {0, kid, 0, 4, inst, 0, 0, (P)6, 0, "Kid"}; RegisterClassA(&wc);
   wc.proc = topProc; wc.name = "Top"; RegisterClassA(&wc);
   hA = SetWindowsHookExA(4, (P)hookA, 0, GetCurrentThreadId());
@@ -105,6 +128,7 @@ void start(void) {
   while (PeekMessageA(&msg, 0, 0, 0, 1)) DispatchMessageA(&msg);
   armed = 1; creating = 'K';
   child = CreateWindowExA(0, "Kid", "", 0x50000000, 10, 10, 60, 40, top, (P)7, inst, 0);
+  kidResult = countNc(child, &order) * 1000 + order * 100 + kidNcVal * 10 + kidCVal;
   SendMessageA(child, 0x0401, 0x11, 0x22);
   PostMessageA(child, 0x0402, 0, 0);
   while (PeekMessageA(&msg, 0, 0, 0, 1)) DispatchMessageA(&msg);
@@ -122,11 +146,23 @@ void start(void) {
   top2 = CreateWindowExA(0, "Top", "cwp2", 0x10cf0000, 30, 30, 300, 200, 0, 0, inst, 0);
   cbtTop = countNc(top2, &order) * 1000 + order * 100 + topNcVal * 10 + topCVal;
   ok2 = UnhookWindowsHookEx(hC);
+  /* A send made from inside the hook is hooked too. */
+  nestSend = 1; SendMessageA(child, 0x0407, 0, 0);
+  /* A window created from inside the hook during another's WM_NCCREATE:
+     the outer window still gets its own CREATESTRUCT. */
+  nestCreate = 1;
+  CreateWindowExA(0, "Kid", "", 0x40000000, 0, 0, 10, 10, top, (P)10, inst, (P)0x5151);
+  /* A subclass the hook installs during WM_NCCREATE receives that message. */
+  subArm = 1;
+  CreateWindowExA(0, "Kid", "", 0x40000000, 0, 0, 10, 10, top, (P)12, inst, 0);
+  /* ...and for a built-in control's WM_CREATE. */
+  btnArm = 1;
+  CreateWindowExA(0, "BUTTON", "s", 0x40000000, 0, 0, 10, 10, top, (P)13, inst, 0);
   ok = UnhookWindowsHookEx(hB) + UnhookWindowsHookEx(hA);
   SendMessageA(child, 0x0406, 0, 0);
   p = put(p, "hooks="); p = num(p, (hA != 0) + (hB != 0)); p = num(p, ok);
   p = put(p, " top="); p = num(p, countNc(top, &order)); p = num(p, order); p = num(p, topNcVal); p = num(p, topCVal);
-  p = put(p, " kid="); p = num(p, countNc(child, &order)); p = num(p, order); p = num(p, kidNcVal); p = num(p, kidCVal);
+  p = put(p, " kid="); p = num(p, kidResult / 1000); p = num(p, kidResult / 100 % 10); p = num(p, kidResult / 10 % 10); p = num(p, kidResult % 10);
   p = put(p, " send="); p = num(p, s401); p = num(p, s401ok); p = num(p, s401flag);
   p = put(p, " post="); p = num(p, h402); p = num(p, got402);
   p = put(p, " lifo="); seq[seqLen] = 0; p = put(p, seqLen ? seq : "-");
@@ -134,6 +170,8 @@ void start(void) {
   p = put(p, " cbt="); p = num(p, cbtCreates); p = num(p, ok2);
   p = put(p, " cbtkid="); p = num(p, cbtKid / 1000); p = num(p, cbtKid / 100 % 10); p = num(p, cbtKid / 10 % 10); p = num(p, cbtKid % 10);
   p = put(p, " cbttop="); p = num(p, cbtTop / 1000); p = num(p, cbtTop / 100 % 10); p = num(p, cbtTop / 10 % 10); p = num(p, cbtTop % 10);
+  p = put(p, " nest="); p = num(p, h408); p = num(p, outerNc == 0x5151); p = num(p, outerC == 0x5151);
+  p = put(p, " sub="); p = num(p, subNc); p = num(p, btnSubCreate);
   p = put(p, " unhooked="); p = num(p, h406); p = num(p, got406);
   p = put(p, " code="); p = num(p, badCode);
   *p = 0;
@@ -149,7 +187,7 @@ function buildFixture(dir) {
     user32: ['RegisterClassA@4', 'CreateWindowExA@48', 'DefWindowProcA@16', 'SendMessageA@16',
       'PostMessageA@16', 'PeekMessageA@20', 'DispatchMessageA@4', 'SetWindowTextA@8',
       'SetWindowLongA@12', 'GetWindowLongA@8', 'SetWindowsHookExA@16', 'UnhookWindowsHookEx@4',
-      'CallNextHookEx@16'],
+      'CallNextHookEx@16', 'CallWindowProcA@20'],
   };
   const run = (cmd, args) => cp.execFileSync(cmd, args, { cwd: dir, timeout: 15000 });
   for (const [dll, names] of Object.entries(libs)) {
@@ -164,7 +202,7 @@ function buildFixture(dir) {
   return path.join(dir, 'callwndproc.exe');
 }
 
-const expected = 'hooks=22 top=1111 kid=1111 send=111 post=01 lifo=BA button=1 cbt=21 cbtkid=1111 cbttop=1111 unhooked=01 code=0';
+const expected = 'hooks=22 top=1111 kid=1111 send=111 post=01 lifo=BA button=1 cbt=21 cbtkid=1111 cbttop=1111 nest=111 sub=11 unhooked=01 code=0';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'callwndproc-hook-'));
 try {
   const exe = buildFixture(dir);
