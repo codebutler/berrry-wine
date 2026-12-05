@@ -607,37 +607,66 @@
       (then (drop (call $host_release_dc
         (i32.add (local.get $hwnd) (i32.const 0x000C0000)))))))
 
-  ;; Recursively destroy a window and all its children. Real DestroyWindow
-  ;; notifies the wndproc before the HWND finally disappears; MFC relies on
-  ;; WM_NCDESTROY to run PostNcDestroy / auto-delete frame objects, which may
-  ;; flush profile or registry state.
+  ;; Recursively destroy a window and all its children, in DestroyWindow's two
+  ;; passes. WM_DESTROY goes to the window first and then down through its
+  ;; children while the whole tree still exists, so a WM_DESTROY handler can
+  ;; still reach its children and tear down what it attached to them (AOL
+  ;; Instant Messenger frees each rich-text control's object from its parent's
+  ;; WM_DESTROY, and the control's own WM_NCDESTROY deletes it too: destroying
+  ;; the children first made the parent call a virtual on a freed object).
+  ;; Then the windows are removed children first, each hearing WM_NCDESTROY
+  ;; just before it goes -- MFC runs PostNcDestroy / auto-deletes frame
+  ;; objects there, which may flush profile or registry state.
   (func $wnd_destroy_recursive (param $hwnd i32)
-    (local $i i32) (local $ptr i32) (local $other i32)
     (if (i32.eqz (local.get $hwnd)) (then (return)))
-    ;; First, find all children and destroy them
-    (local.set $i (i32.const 0))
+    (call $wnd_destroy_notify_tree (local.get $hwnd))
+    (call $wnd_destroy_remove_tree (local.get $hwnd)))
+
+  ;; A 16-bit procedure Win16 DestroyWindow has already sent both messages to
+  ;; through far calls ($win16_DestroyWindow) hears neither again: from here
+  ;; they could only be posted, and the post dies with the window.
+  (func $wnd_destroy_notifies (param $hwnd i32) (result i32)
+    (i32.eqz (i32.and (i32.ne (global.get $win16_destroy_notified) (i32.const 0))
+                      (call $win16_is_far_proc (call $wnd_table_get (local.get $hwnd))))))
+
+  ;; The first pass: WM_DESTROY to $hwnd, then to each child's subtree. A
+  ;; window a handler has already destroyed is skipped with its subtree.
+  (func $wnd_destroy_notify_tree (param $hwnd i32)
+    (local $i i32) (local $ptr i32) (local $other i32)
+    (if (i32.lt_s (call $wnd_table_find (local.get $hwnd)) (i32.const 0)) (then (return)))
+    (if (call $wnd_destroy_notifies (local.get $hwnd))
+      (then (drop (call $wnd_send_message (local.get $hwnd)
+        (i32.const 0x0002)  ;; WM_DESTROY
+        (i32.const 0) (i32.const 0)))))
     (block $done (loop $scan
       (br_if $done (i32.ge_u (local.get $i) (call $wnd_slot_end)))
       (local.set $ptr (call $wnd_record_addr (local.get $i)))
       (local.set $other (i32.atomic.load (local.get $ptr)))
       (if (i32.and (i32.ne (local.get $other) (i32.const 0))
                    (i32.eq (load.field.memarg WndRecord parent (local.get $ptr)) (local.get $hwnd)))
-        (then (call $wnd_destroy_recursive (local.get $other))))
+        (then (call $wnd_destroy_notify_tree (local.get $other))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $scan))))
+
+  ;; The second pass: remove each child's subtree, then $hwnd itself after
+  ;; its WM_NCDESTROY.
+  (func $wnd_destroy_remove_tree (param $hwnd i32)
+    (local $i i32) (local $ptr i32) (local $other i32)
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $i) (call $wnd_slot_end)))
+      (local.set $ptr (call $wnd_record_addr (local.get $i)))
+      (local.set $other (i32.atomic.load (local.get $ptr)))
+      (if (i32.and (i32.ne (local.get $other) (i32.const 0))
+                   (i32.eq (load.field.memarg WndRecord parent (local.get $ptr)) (local.get $hwnd)))
+        (then (call $wnd_destroy_remove_tree (local.get $other))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $scan)))
-    ;; Notify the app/control proc before removing the record -- unless it is
-    ;; a 16-bit procedure Win16 DestroyWindow has already sent both messages
-    ;; to through far calls ($win16_DestroyWindow); from here they could only
-    ;; be posted, and the post dies with the window.
-    (if (i32.eqz (i32.and (i32.ne (global.get $win16_destroy_notified) (i32.const 0))
-                          (call $win16_is_far_proc (call $wnd_table_get (local.get $hwnd)))))
-      (then
-        (drop (call $wnd_send_message (local.get $hwnd)
-          (i32.const 0x0002)  ;; WM_DESTROY
-          (i32.const 0) (i32.const 0)))
-        (drop (call $wnd_send_message (local.get $hwnd)
-          (i32.const 0x0082)  ;; WM_NCDESTROY
-          (i32.const 0) (i32.const 0)))))
+    ;; A send to a window a handler has already destroyed is a no-op, and so
+    ;; is the rest of this teardown for it.
+    (if (call $wnd_destroy_notifies (local.get $hwnd))
+      (then (drop (call $wnd_send_message (local.get $hwnd)
+        (i32.const 0x0082)  ;; WM_NCDESTROY
+        (i32.const 0) (i32.const 0)))))
     (call $timer_kill_hwnd (local.get $hwnd))
     ;; A destroyed window cannot keep the focus or the capture. USER drops both
     ;; as the HWND dies; we used to clear focus only in $handle_DestroyWindow,
