@@ -9821,6 +9821,16 @@
           (local.set $text_wa (call $g2w (local.get $text_ptr)))
           (call $title_table_set (local.get $ctrl_hwnd)
             (local.get $text_wa) (call $strlen (local.get $text_wa)))))
+      ;; WM_NCCREATE comes first, with the same CREATESTRUCT, as from
+      ;; CreateWindowEx. A control of an application class may attach its
+      ;; state there -- AOL Instant Messenger's _Oscar_Static allocates its
+      ;; object and stores it with SetWindowLong(hwnd, 0, ...) -- and without
+      ;; it the control ran with an empty slot (a zero minimum size, so its
+      ;; page sized the picture to nothing). Built-in controls have no guest
+      ;; procedure to hear it. A FALSE answer would make CreateWindowEx fail;
+      ;; the template path still creates the control.
+      (if (local.get $custom_wndproc)
+        (then (drop (call $wnd_send_message (local.get $ctrl_hwnd) (i32.const 0x0081) (i32.const 0) (local.get $cs)))))
       (drop (call $wnd_send_message (local.get $ctrl_hwnd) (i32.const 0x0001) (i32.const 0) (local.get $cs)))
       ;; DS_SETFONT makes the dialog manager install its dialog font on every
       ;; control.  Resource dialogs here already use the measured Win98 8pt
