@@ -43,6 +43,9 @@ const extraWat = String.raw`
     (call $wnd_z_set_after (local.get $child) (i32.const 1))
     (local.get $child))
 
+  (func (export "test_set_ex_style") (param $hwnd i32) (param $ex i32)
+    (call $ctrl_set_ex_style (local.get $hwnd) (local.get $ex)))
+
   (func (export "test_seed_etched_static") (param $child i32) (param $style i32)
     (local $brush i32)
     (call $static_set_style (call $g2w (call $wnd_get_state_ptr (local.get $child)))
@@ -191,29 +194,43 @@ function pixel(canvas, x, y) {
     if (style === 0x10) assert.deepStrictEqual(left, [17, 34, 51]);
     else assert.notDeepStrictEqual(left, [17, 34, 51]);
   }
-  // Turok 2's Video dialog declares its background after its controls. The
-  // USER exposure pass must follow z-order, including later explicit changes,
-  // rather than allowing the last-created background to erase the foreground.
+  // USER paints siblings from the top of the z-order down, except that a
+  // WS_EX_TRANSPARENT window waits for the siblings below it; without
+  // WS_CLIPSIBLINGS the later paint shows where they overlap. Turok 2's Video
+  // dialog declares a background bitmap after its controls (so below them)
+  // and marks every control WS_EX_TRANSPARENT: the background paints first.
+  // An opaque control above an opaque background is covered by it, as in AOL
+  // Instant Messenger's notice, whose checkbox sits below a taller static.
+  // Each exposure path (immediate, queued native, modal) follows that order,
+  // including later explicit z-order changes.
   const foreground = e.test_create_bitmap_static(0, 4, 2) >>> 0;
   const parent = e.wnd_get_parent(foreground) >>> 0;
   const background = e.test_add_background(parent) >>> 0;
   const fx = e.wnd_window_screen_x(foreground) | 0;
   const fy = e.wnd_window_screen_y(foreground) | 0;
+  const RED = [255, 0, 0], WHITE = [255, 255, 255];
   for (const shown of [1, 0, 2]) {
+    const expose = () => { e.test_expose_children(parent, shown); h.renderer.repaint(); };
+    e.test_set_ex_style(foreground, 0x20);          // WS_EX_TRANSPARENT, as Turok's controls
     e.wnd_z_set_after(background, 1);
-    e.test_expose_children(parent, shown);
-    h.renderer.repaint();
-    assert.deepStrictEqual(pixel(h.canvas, fx, fy), [255, 0, 0],
-      `exposure ${shown}: foreground bitmap survives a later background`);
+    expose();
+    assert.deepStrictEqual(pixel(h.canvas, fx, fy), RED,
+      `exposure ${shown}: a transparent control paints after the background below it`);
     e.wnd_z_set_after(background, 0);
-    e.test_expose_children(parent, shown);
-    h.renderer.repaint();
-    assert.deepStrictEqual(pixel(h.canvas, fx, fy), [255, 255, 255],
-      `exposure ${shown}: raising the background changes the visible result`);
+    expose();
+    assert.deepStrictEqual(pixel(h.canvas, fx, fy), RED,
+      `exposure ${shown}: a transparent control paints after an opaque sibling above it too`);
+    e.test_set_ex_style(foreground, 0);
+    expose();
+    assert.deepStrictEqual(pixel(h.canvas, fx, fy), RED,
+      `exposure ${shown}: an opaque control below an opaque sibling paints last`);
+    e.wnd_z_set_after(background, 1);
+    expose();
+    assert.deepStrictEqual(pixel(h.canvas, fx, fy), WHITE,
+      `exposure ${shown}: an opaque sibling below an opaque control paints last and covers it`);
     e.wnd_set_style_export(background, 0x40000006);
-    e.test_expose_children(parent, shown);
-    h.renderer.repaint();
-    assert.deepStrictEqual(pixel(h.canvas, fx, fy), [255, 0, 0],
+    expose();
+    assert.deepStrictEqual(pixel(h.canvas, fx, fy), RED,
       `exposure ${shown}: hidden siblings do not obscure the bitmap`);
     e.wnd_set_style_export(background, 0x50000006);
   }

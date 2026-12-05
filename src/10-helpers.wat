@@ -5608,10 +5608,11 @@
     (i32.or (i32.eqz (local.get $owner))
             (i32.eq (local.get $owner) (global.get $current_thread_id))))
 
-  ;; $paint_flag_first() → first dirty hierarchy, lowest dirty sibling first.
-  ;; Returns 0 if none; does not clear the flag.
+  ;; $paint_flag_first() → first dirty hierarchy, its dirty siblings in
+  ;; $paint_sibling_before order. Returns 0 if none; does not clear the flag.
   (func $paint_flag_first (result i32)
     (local $i i32) (local $hwnd i32) (local $best i32) (local $parent i32)
+    (local $best_slot i32)
     (if (i32.eqz (call $paint_dirty_count)) (then (return (i32.const 0))))
     (block $done (loop $scan
       (br_if $done (i32.ge_u (local.get $i) (call $wnd_slot_end)))
@@ -5621,15 +5622,17 @@
           (if (i32.eqz (local.get $best))
             (then
               (local.set $best (local.get $hwnd))
+              (local.set $best_slot (local.get $i))
               (local.set $parent (call $wnd_get_parent (local.get $hwnd))))
             (else
               ;; Preserve the first dirty hierarchy's priority, but paint its
-              ;; siblings back-to-front on the shared surface (modal pump).
+              ;; siblings in USER's order on the shared surface (modal pump).
               (if (i32.and
                     (i32.eq (call $wnd_get_parent (local.get $hwnd)) (local.get $parent))
-                    (i32.lt_s (call $wnd_z_get (local.get $hwnd))
-                      (call $wnd_z_get (local.get $best))))
-                (then (local.set $best (local.get $hwnd))))))))
+                    (call $paint_sibling_before (local.get $i) (local.get $best_slot)))
+                (then
+                  (local.set $best (local.get $hwnd))
+                  (local.set $best_slot (local.get $i))))))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $scan)))
     (local.get $best))
@@ -5878,12 +5881,15 @@
   ;; to the parent's fallback WndProc. Keeping this inside WAT prevents JS
   ;; from owning control paint policy and ensures native controls validate
   ;; even though they paint through host GDI primitives without BeginPaint.
-  ;; A pending native background must paint before a higher sibling. Guest
-  ;; subclasses keep their existing message-delivery path; this only orders
-  ;; the controls consumed synchronously by the native drain below.
-  (func $paint_has_lower_native_sibling (param $hwnd i32) (result i32)
-    (local $slot i32) (local $sib i32) (local $parent i32)
+  ;; A pending native sibling that USER paints first ($paint_sibling_before)
+  ;; must paint before this one. Guest subclasses keep their existing
+  ;; message-delivery path; this only orders the controls consumed
+  ;; synchronously by the native drain below.
+  (func $paint_has_earlier_native_sibling (param $hwnd i32) (result i32)
+    (local $slot i32) (local $sib i32) (local $parent i32) (local $own i32)
     (local.set $parent (call $wnd_get_parent (local.get $hwnd)))
+    (local.set $own (call $wnd_table_find (local.get $hwnd)))
+    (if (i32.lt_s (local.get $own) (i32.const 0)) (then (return (i32.const 0))))
     (block $done (loop $scan
       (local.set $slot (call $wnd_next_child_slot (local.get $parent) (local.get $slot)))
       (br_if $done (i32.lt_s (local.get $slot) (i32.const 0)))
@@ -5892,7 +5898,7 @@
           (local.set $sib (call $wnd_slot_hwnd (local.get $slot)))
           (if (i32.and
                 (i32.and
-                  (i32.lt_s (call $wnd_z_get (local.get $sib)) (call $wnd_z_get (local.get $hwnd)))
+                  (call $paint_sibling_before (local.get $slot) (local.get $own))
                   (call $wnd_is_effectively_visible (local.get $sib)))
                 (i32.and
                   (i32.ne (call $ctrl_table_get_class (local.get $sib)) (i32.const 0))
@@ -5940,7 +5946,7 @@
                       (call $wnd_has_pending_ancestor_erase (local.get $hwnd))
                       (i32.or
                         (call $wnd_has_pending_ancestor_paint (local.get $hwnd))
-                        (call $paint_has_lower_native_sibling (local.get $hwnd))))
+                        (call $paint_has_earlier_native_sibling (local.get $hwnd))))
                   (then
                     (call $ctrl_paint_trace_emit (local.get $hwnd)
                       (call $ctrl_table_get_class (local.get $hwnd)) (i32.const 1))
@@ -5983,30 +5989,46 @@
       (br $again)))
     (local.get $n))
 
-  ;; Shared-surface exposure paints siblings back-to-front. Slot/creation
-  ;; order is not z-order: dialog templates append each item at HWND_BOTTOM,
-  ;; and a later bitmap background must not cover earlier controls.
+  ;; USER's sibling paint order (Wine's find_child_to_repaint): siblings
+  ;; are painted from the top of the z-order down, except that a
+  ;; WS_EX_TRANSPARENT window waits until the siblings below it that need
+  ;; painting have painted. As one order: opaque siblings top-down, then
+  ;; transparent siblings top-down; equal ranks by slot. Without
+  ;; WS_CLIPSIBLINGS a later paint lands on top, so where two siblings
+  ;; overlap the lower opaque one shows: AOL Instant Messenger's notice puts
+  ;; its "Do not show me this message again" box below a taller text static,
+  ;; and Windows shows the box. Turok 2's dialogs keep a background bitmap at
+  ;; the bottom and mark every control above it WS_EX_TRANSPARENT, so the
+  ;; background paints first and the controls after it. Slot order is not
+  ;; z-order: dialog templates append each item at HWND_BOTTOM.
+  (func $paint_sibling_before (param $a i32) (param $b i32) (result i32)
+    (local $ta i32) (local $tb i32) (local $ra i32) (local $rb i32)
+    (local.set $ta (i32.ne (i32.and (i32.load offset=12 (call $ctrl_slot_addr (local.get $a)))
+                                    (i32.const 0x20)) (i32.const 0)))
+    (local.set $tb (i32.ne (i32.and (i32.load offset=12 (call $ctrl_slot_addr (local.get $b)))
+                                    (i32.const 0x20)) (i32.const 0)))
+    (if (i32.ne (local.get $ta) (local.get $tb))
+      (then (return (i32.lt_u (local.get $ta) (local.get $tb)))))
+    (local.set $ra (i32.load (call $wnd_z_addr_for_slot (local.get $a))))
+    (local.set $rb (i32.load (call $wnd_z_addr_for_slot (local.get $b))))
+    (if (i32.ne (local.get $ra) (local.get $rb))
+      (then (return (i32.gt_s (local.get $ra) (local.get $rb)))))
+    (i32.lt_s (local.get $a) (local.get $b)))
+
+  ;; The child slot of $parent that paints next after slot $after (-1: the
+  ;; first), in $paint_sibling_before order; -1 when none is left.
   (func $paint_next_child_slot (param $parent i32) (param $after i32) (result i32)
-    (local $slot i32) (local $rank i32) (local $after_rank i32)
-    (local $best i32) (local $best_rank i32)
+    (local $slot i32) (local $best i32)
     (local.set $best (i32.const -1))
-    (if (i32.ge_s (local.get $after) (i32.const 0))
-      (then (local.set $after_rank
-        (i32.load (call $wnd_z_addr_for_slot (local.get $after))))))
     (block $done (loop $scan
       (local.set $slot (call $wnd_next_child_slot (local.get $parent) (local.get $slot)))
       (br_if $done (i32.lt_s (local.get $slot) (i32.const 0)))
-      (local.set $rank (i32.load (call $wnd_z_addr_for_slot (local.get $slot))))
       (if (i32.and
             (i32.or (i32.lt_s (local.get $after) (i32.const 0))
-              (i32.or (i32.gt_s (local.get $rank) (local.get $after_rank))
-                (i32.and (i32.eq (local.get $rank) (local.get $after_rank))
-                  (i32.gt_s (local.get $slot) (local.get $after)))))
+                    (call $paint_sibling_before (local.get $after) (local.get $slot)))
             (i32.or (i32.lt_s (local.get $best) (i32.const 0))
-              (i32.lt_s (local.get $rank) (local.get $best_rank))))
-        (then
-          (local.set $best (local.get $slot))
-          (local.set $best_rank (local.get $rank))))
+                    (call $paint_sibling_before (local.get $slot) (local.get $best))))
+        (then (local.set $best (local.get $slot))))
       (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
       (br $scan)))
     (local.get $best))
