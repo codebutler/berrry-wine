@@ -1582,7 +1582,27 @@
                       (then
                         (local.set $image (call $icon_intern (local.get $image) (local.get $name_ptr)))
                         (if (local.get $image)
-                          (then (call $static_set_image_ord (local.get $state_w) (local.get $image)))))))))
+                          (then
+                            (call $static_set_image_ord (local.get $state_w) (local.get $image))
+                            ;; USER sizes an SS_ICON control to its icon: the
+                            ;; icon's own size with SS_REALSIZEIMAGE, else
+                            ;; SM_CXICON x SM_CYICON. SS_CENTERIMAGE and
+                            ;; SS_REALSIZECONTROL keep the control's size.
+                            ;; AIM labels its screen-name field with a 101x11
+                            ;; SS_REALSIZEIMAGE icon in a 22x21 box.
+                            (if (i32.eqz (i32.and (local.get $style) (i32.const 0x240)))
+                              (then
+                                (local.set $sz
+                                  (if (result i32) (i32.and (local.get $style) (i32.const 0x800))
+                                    (then (call $icon_handle_natural_size_nested (local.get $image)))
+                                    (else (i32.const 0x00200020))))
+                                (if (local.get $sz)
+                                  (then
+                                    (call $ctrl_geom_set (call $wnd_table_find (local.get $hwnd))
+                                      (call $ctrl_get_x_s (local.get $hwnd))
+                                      (call $ctrl_get_y_s (local.get $hwnd))
+                                      (i32.and (local.get $sz) (i32.const 0xFFFF))
+                                      (i32.shr_u (local.get $sz) (i32.const 16))))))))))))))
               (else
                 (local.set $text_len (call $strlen (call $g2w (local.get $name_ptr))))
                 (call $static_set_text_ptr (local.get $state_w)

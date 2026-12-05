@@ -285,6 +285,29 @@
   ;; The natural size of an interned icon (packed w | h << 16), or 0 when it
   ;; has no drawable pixels: the size LoadImage asked for, and otherwise its
   ;; group's first image's directory entry (a zero byte is 256).
+  ;; $icon_handle_natural_size from inside another module's resource context
+  ;; (a dialog template being loaded from a DLL): the lookup pushes the
+  ;; icon's own module, and a push ends whatever context was active, so save
+  ;; it and put it back, as the API dispatcher does around a nested call.
+  (func $icon_handle_natural_size_nested (param $hicon i32) (result i32)
+    (local $pin i32) (local $base i32) (local $rva i32) (local $size i32)
+    (local $stride i32) (local $r i32)
+    (local.set $pin (global.get $rsrc_ctx_dll_pin))
+    (local.set $base (global.get $rsrc_ctx_base))
+    (local.set $rva (global.get $rsrc_ctx_rva))
+    (local.set $size (global.get $rsrc_last_size))
+    (local.set $stride (global.get $rsrc_name_char_stride))
+    (global.set $rsrc_ctx_dll_pin (i32.const 0))
+    (global.set $rsrc_ctx_base (i32.const 0))
+    (global.set $rsrc_ctx_rva (i32.const 0))
+    (local.set $r (call $icon_handle_natural_size (local.get $hicon)))
+    (global.set $rsrc_ctx_dll_pin (local.get $pin))
+    (global.set $rsrc_ctx_base (local.get $base))
+    (global.set $rsrc_ctx_rva (local.get $rva))
+    (global.set $rsrc_last_size (local.get $size))
+    (global.set $rsrc_name_char_stride (local.get $stride))
+    (local.get $r))
+
   (func $icon_handle_natural_size (param $hicon i32) (result i32)
     (local $slot i32) (local $p i32) (local $group i32) (local $bmp i32)
     (local $w i32) (local $h i32) (local $asked i32)
