@@ -1561,7 +1561,28 @@
           (then
             (if (i32.lt_u (local.get $name_ptr) (i32.const 0x10000))
               (then
-                (call $static_set_image_ord (local.get $state_w) (local.get $name_ptr)))
+                (call $static_set_image_ord (local.get $state_w) (local.get $name_ptr))
+                ;; An SS_ICON ordinal names an icon in the module the control
+                ;; was created for: CREATESTRUCT.hInstance, or the DLL whose
+                ;; dialog template is being loaded. It is drawn long after
+                ;; that resource context has ended, so a DLL's icon is loaded
+                ;; now, as LoadIcon(hInstance, ordinal) would, and the static
+                ;; keeps the handle. The EXE's icons keep the ordinal path.
+                ;; AOL Instant Messenger's dialogs live in AimRes.dll, and
+                ;; their icons never drew.
+                (if (i32.and (i32.eq (i32.and (local.get $style) (i32.const 0x1F)) (i32.const 3))
+                             (i32.eqz (global.get $is_win16)))
+                  (then
+                    (local.set $image (i32.load offset=4 (local.get $cs_w)))
+                    (if (i32.or (i32.eqz (local.get $image))
+                                (i32.eq (local.get $image) (global.get $image_base)))
+                      (then (local.set $image (global.get $rsrc_ctx_base))))
+                    (if (i32.and (i32.ne (local.get $image) (i32.const 0))
+                                 (i32.ne (local.get $image) (global.get $image_base)))
+                      (then
+                        (local.set $image (call $icon_intern (local.get $image) (local.get $name_ptr)))
+                        (if (local.get $image)
+                          (then (call $static_set_image_ord (local.get $state_w) (local.get $image)))))))))
               (else
                 (local.set $text_len (call $strlen (call $g2w (local.get $name_ptr))))
                 (call $static_set_text_ptr (local.get $state_w)
