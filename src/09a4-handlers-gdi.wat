@@ -1673,8 +1673,42 @@
         (global.set $capture_lost_hwnd (local.get $previous))
         (drop (call $wnd_send_message
           (local.get $previous) (i32.const 0x0215) ;; WM_CAPTURECHANGED
-          (i32.const 0) (local.get $next)))))
+          (i32.const 0) (local.get $next)))
+        (if (i32.eqz (local.get $next)) (then (call $capture_release_mouse_move)))))
     (local.get $previous))
+
+  ;; Releasing the mouse capture makes USER queue a mouse move for the window
+  ;; now under the cursor (Wine's ReleaseCapture sends a zero-distance mouse
+  ;; input), so hover state and the cursor shape catch up with where the
+  ;; mouse really is. A message loop that tests a flag only once its next
+  ;; message arrives depends on it: PuTTY's configuration dialog runs its own
+  ;; GetMessage loop, its Cancel button sets the loop's "end" flag from
+  ;; BN_CLICKED, and the loop ends on the message after that one.
+  (func $capture_release_mouse_move
+    (local $pos i32) (local $x i32) (local $y i32) (local $hwnd i32) (local $mk i32)
+    (if (global.get $is_win16) (then (return)))
+    (local.set $pos (call $cursor_screen_pos))
+    (local.set $x (i32.extend16_s (local.get $pos)))
+    (local.set $y (i32.shr_s (local.get $pos) (i32.const 16)))
+    (local.set $hwnd (call $wnd_window_from_point (local.get $x) (local.get $y)))
+    (if (i32.or (i32.eqz (local.get $hwnd))
+          (i32.ne (call $wnd_get_thread (local.get $hwnd)) (global.get $current_thread_id)))
+      (then (return)))
+    (local.set $mk (i32.or (i32.or
+      (select (i32.const 0x01) (i32.const 0)          ;; MK_LBUTTON
+        (i32.ne (i32.and (call $host_get_key_down_state (i32.const 0x01)) (i32.const 0x8000)) (i32.const 0)))
+      (select (i32.const 0x02) (i32.const 0)          ;; MK_RBUTTON
+        (i32.ne (i32.and (call $host_get_key_down_state (i32.const 0x02)) (i32.const 0x8000)) (i32.const 0))))
+      (i32.or
+        (select (i32.const 0x04) (i32.const 0)        ;; MK_SHIFT
+          (i32.ne (i32.and (call $host_get_key_down_state (i32.const 0x10)) (i32.const 0x8000)) (i32.const 0)))
+        (select (i32.const 0x08) (i32.const 0)        ;; MK_CONTROL
+          (i32.ne (i32.and (call $host_get_key_down_state (i32.const 0x11)) (i32.const 0x8000)) (i32.const 0))))))
+    (drop (call $post_queue_push_input (local.get $hwnd) (i32.const 0x0200)  ;; WM_MOUSEMOVE
+      (local.get $mk)
+      (i32.or
+        (i32.and (i32.sub (local.get $x) (call $wnd_client_screen_x (local.get $hwnd))) (i32.const 0xFFFF))
+        (i32.shl (i32.sub (local.get $y) (call $wnd_client_screen_y (local.get $hwnd))) (i32.const 16))))))
 
   ;; 184: SetCapture(hwnd) — previous capture owner, or NULL.
   (func $handle_SetCapture (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)

@@ -966,6 +966,11 @@
                 (return (i32.const 0))))
             (call $btn_set_flags (local.get $state_w) (local.get $flags))
             (call $button_activate (local.get $hwnd))
+            ;; BUTTON's ReleaseCapture queues a mouse move as input, which
+            ;; GetMessage returns after posted messages, so after the
+            ;; BN_CLICKED this button posts rather than sends.
+            (if (i32.eq (local.get $msg) (i32.const 0x0202))
+              (then (call $capture_release_mouse_move)))
             ))
         (return (i32.const 0))))
 
