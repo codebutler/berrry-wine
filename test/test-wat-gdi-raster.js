@@ -312,7 +312,7 @@ const SRC = path.join(ROOT, 'src');
       [1, 2, 3, 4, 4, 4, 4, 12]);
   });
 
-  check('indexed XOR sprites stay in palette space on a compatible screen', () => {
+  check('indexed XOR sprites stay in palette space on a Win16 compatible screen, RGB on Win32', () => {
     const colors = [
       0x000000, 0x800000, 0x008000, 0x808000,
       0x000080, 0x800080, 0x008080, 0xC0C0C0,
@@ -328,12 +328,23 @@ const SRC = path.join(ROOT, 'src');
     dv.setUint32(src.desc + 28, colors.length, true);
     indexPixel(src, 0, 0, 0); // transparent XOR index
     indexPixel(src, 1, 0, 1); // gray(8) XOR maroon(1) -> red(9)
+    // A Win16 DDB sprite: palette indexes are xored (gray(8) ^ 1 = red(9)).
+    wat.test_gdi_set_win16(1);
     setPacked(dst, 0, 0, colors[7]);
     setPacked(dst, 1, 0, colors[8]);
     assert.strictEqual(wat.test_gdi_raster_bitblt(
       dst.desc, 0, 0, 2, 1, src.desc, 0, 0, 0, 0x00660046), 1);
     assert.deepStrictEqual([packed(dst, 0, 0), packed(dst, 1, 0)],
       [colors[7], colors[9]]);
+    // A Win32 program's bitmap on a true-colour screen xors colours:
+    // gray 0x808080 ^ maroon 0x800000 = 0x008080.
+    wat.test_gdi_set_win16(0);
+    setPacked(dst, 0, 0, colors[7]);
+    setPacked(dst, 1, 0, colors[8]);
+    assert.strictEqual(wat.test_gdi_raster_bitblt(
+      dst.desc, 0, 0, 2, 1, src.desc, 0, 0, 0, 0x00660046), 1);
+    assert.deepStrictEqual([packed(dst, 0, 0), packed(dst, 1, 0)],
+      [colors[7], 0x008080]);
   });
 
   check('StretchBlt performs deterministic nearest-neighbor expansion and reduction', () => {

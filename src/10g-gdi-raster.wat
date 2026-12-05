@@ -6088,8 +6088,14 @@
             ;; destination colour is an exact member of the sprite palette,
             ;; preserve that Win16 DDB operation and resolve only the result.
             ;; Falling back for a non-palette destination retains ordinary RGB
-            ;; SRCINVERT semantics for true-colour content.
-            (if (i32.and (i32.eq (local.get $rop3) (i32.const 0x66))
+            ;; SRCINVERT semantics for true-colour content. Win16 only: a
+            ;; Win32 program's DDB on a true-colour display holds colours, so
+            ;; its XOR is in RGB. AOL Instant Messenger draws its art as
+            ;; XOR / AND mask / XOR; the second XOR lands on black, black is
+            ;; in the art's palette, and index-space XOR turned the New User
+            ;; Wizard's blue picture tan.
+            (if (i32.and (i32.and (i32.eq (local.get $rop3) (i32.const 0x66))
+                               (i32.ne (global.get $is_win16) (i32.const 0)))
                   (i32.and (i32.le_u (i32.load offset=16 (local.get $src)) (i32.const 8))
                     (i32.gt_u (i32.load offset=16 (local.get $dst)) (i32.const 8))))
               (then
@@ -6842,6 +6848,10 @@
     (if (i32.eq (local.get 0) (i32.const 9))
       (then (return (global.get $gdi_bitblt_decline_px))))
     (global.get $gdi_slow_span_rop))
+  ;; Raster tests choose the program kind some raster rules depend on.
+  (func (export "test_gdi_set_win16") (param $on i32)
+    (global.set $is_win16 (local.get $on)))
+
   (func (export "test_gdi_raster_bitblt")
         (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
     (call $gdi_raster_bitblt (i32.const 0) (i32.const 0)
