@@ -1815,6 +1815,11 @@
     (local.set $y (local.get $arg2))
     (local.set $cx (local.get $arg3))
     (local.set $cy (local.get $arg4))
+    ;; A negative size is zero, as in $set_window_pos_core.
+    (if (i32.eqz (i32.and (local.get $flags) (i32.const 1)))  ;; SWP_NOSIZE
+      (then
+        (if (i32.lt_s (local.get $cx) (i32.const 0)) (then (local.set $cx (i32.const 0))))
+        (if (i32.lt_s (local.get $cy) (i32.const 0)) (then (local.set $cy (i32.const 0))))))
     (local.set $original_flags (local.get $flags))
     (local.set $windowpos (local.get $result_pos))
     (if (i32.eqz (local.get $result_pos))

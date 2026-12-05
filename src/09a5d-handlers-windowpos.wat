@@ -453,6 +453,15 @@
                 (i32.sub (i32.shr_u (local.get $screen) (i32.const 16)) (local.get $cy))
                 (i32.const 2)))
               (else (i32.const 0))))))))
+    ;; A negative width or height is zero to USER, before WM_WINDOWPOSCHANGING
+    ;; sees it (Wine's fixup_flags). Kept as an unsigned 16-bit size it was a
+    ;; 65534-pixel window: AOL Instant Messenger lays out a hidden tab page at
+    ;; width -2 when its buddy list is created again, and that page's tree
+    ;; then covered the visible one.
+    (if (i32.eqz (i32.and (local.get $uFlags) (i32.const 1)))  ;; SWP_NOSIZE
+      (then
+        (if (i32.lt_s (local.get $cx) (i32.const 0)) (then (local.set $cx (i32.const 0))))
+        (if (i32.lt_s (local.get $cy) (i32.const 0)) (then (local.set $cy (i32.const 0))))))
     ;; USER exposes one mutable WINDOWPOS before touching geometry. The app
     ;; may change position, size, z-order and most flags. NOACTIVATE and
     ;; NOOWNERZORDER are explicitly documented as immutable in this message.
