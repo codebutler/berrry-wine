@@ -9828,8 +9828,12 @@
       ;; it the control ran with an empty slot (a zero minimum size, so its
       ;; page sized the picture to nothing). Built-in controls have no guest
       ;; procedure to hear it. A FALSE answer would make CreateWindowEx fail;
-      ;; the template path still creates the control.
-      (if (local.get $custom_wndproc)
+      ;; the template path still creates the control. Win16 is left as it
+      ;; was: a send to a far procedure from here is only posted, and the
+      ;; post would carry a flat pointer to a CREATESTRUCT freed before it
+      ;; is delivered.
+      (if (i32.and (i32.ne (local.get $custom_wndproc) (i32.const 0))
+                   (i32.eqz (global.get $is_win16)))
         (then (drop (call $wnd_send_message (local.get $ctrl_hwnd) (i32.const 0x0081) (i32.const 0) (local.get $cs)))))
       (drop (call $wnd_send_message (local.get $ctrl_hwnd) (i32.const 0x0001) (i32.const 0) (local.get $cs)))
       ;; DS_SETFONT makes the dialog manager install its dialog font on every
