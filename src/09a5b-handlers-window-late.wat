@@ -57,7 +57,7 @@
     (if (i32.eqz (global.get $pending_input_packed))
       (then
         (call $native_user_event (i32.const 3) (i32.const 0))
-        (local.set $packed (call $host_check_input))
+        (local.set $packed (call $host_check_input_hw))
         (global.set $pending_input_token (call $host_check_input_token))
         (call $native_user_event (i32.const 4) (local.get $packed))
         (if (i32.ne (local.get $packed) (i32.const 0))
@@ -147,7 +147,7 @@
     ;; PeekMessage/GetMessage and do not probe again while that event is cached.
     (if (i32.eqz (global.get $pending_input_packed)) (then
       (call $native_user_event (i32.const 3) (i32.const 0))
-        (local.set $packed (call $host_check_input))
+        (local.set $packed (call $host_check_input_hw))
         (global.set $pending_input_token (call $host_check_input_token))
         (call $native_user_event (i32.const 4) (local.get $packed))
       (if (local.get $packed) (then

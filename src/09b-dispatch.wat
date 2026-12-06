@@ -1478,7 +1478,7 @@
             (global.set $steps (i32.const 0))
             (return)))
         ;; Poll host for input
-        (local.set $arg0 (call $host_check_input))
+        (local.set $arg0 (call $host_check_input_hw))
         (global.set $pending_input_token (call $host_check_input_token))
         (if (local.get $arg0)
           (then

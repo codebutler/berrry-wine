@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "revisions": [
+    {
+      "file": "src/09a5-handlers-window.wat",
+      "name": "$handle_PeekMessageA_fetch",
+      "baseSHA256": "7280d76439c01a272b0a80d20169c1a7dd4cb663cf76a2667707c360d1cb6a59",
+      "sha256": "cdec788361e27a081034e1dd0b841a0c38bde040ce3fdf5f3fc90962fbb8f5ee",
+      "reason": "Review 20261206 dialog key drops its character: the hardware input poll goes through $host_check_input_hw, a WAT wrapper over the same host_check_input import that drops the WM_CHAR/WM_SYSCHAR of a keystroke a dialog consumed (re-polling the same FIFO, at most 8 times) and clears that debt on the next hardware key down. $modal_native_key marks the debt when dialog_handle_key consumes a WM_KEYDOWN, as IsDialogMessage does. No guest invocation, callback, continuation, export, EIP write or retained guest reference is added; host boundary calls are unchanged. Covered by test-dialog-key-drops-char plus the existing routing and modal-pump input tests; ownership remains pending."
+    },
+    {
+      "file": "src/09b-dispatch.wat",
+      "name": "$win32_dispatch_inner",
+      "baseSHA256": "d9f478a1bda05aa8615de1dd017480aea9bc4130e4a05fc0448d7d6c216a49db",
+      "sha256": "ebe75bb2e8dadda46fed29ccb835444631ccd89c6be7f00e8f7e6a1fe09fa24e",
+      "reason": "Review 20261206 dialog key drops its character: the hardware input poll goes through $host_check_input_hw, a WAT wrapper over the same host_check_input import that drops the WM_CHAR/WM_SYSCHAR of a keystroke a dialog consumed (re-polling the same FIFO, at most 8 times) and clears that debt on the next hardware key down. $modal_native_key marks the debt when dialog_handle_key consumes a WM_KEYDOWN, as IsDialogMessage does. No guest invocation, callback, continuation, export, EIP write or retained guest reference is added; host boundary calls are unchanged. Covered by test-dialog-key-drops-char plus the existing routing and modal-pump input tests; ownership remains pending."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$modal_native_key",
+      "baseSHA256": "7fe9e9c5918443f5f98f936da6bd7cc5cd3fdc05bd369dfb16e77fa9faac3a81",
+      "sha256": "7e178205993939fa1ad65e2eadd8b60d380ccc34f4ec142e90b31ac04b61ce57",
+      "reason": "Review 20261206 dialog key drops its character: the hardware input poll goes through $host_check_input_hw, a WAT wrapper over the same host_check_input import that drops the WM_CHAR/WM_SYSCHAR of a keystroke a dialog consumed (re-polling the same FIFO, at most 8 times) and clears that debt on the next hardware key down. $modal_native_key marks the debt when dialog_handle_key consumes a WM_KEYDOWN, as IsDialogMessage does. No guest invocation, callback, continuation, export, EIP write or retained guest reference is added; host boundary calls are unchanged. Covered by test-dialog-key-drops-char plus the existing routing and modal-pump input tests; ownership remains pending."
+    },
+    {
+      "file": "src/09c3a-dialog-runtime.wat",
+      "name": "$modal_pump_step",
+      "baseSHA256": "39d38a763d9a76453d0ba924903f6ecbc0a8619131183a3ac8437352195a44c7",
+      "sha256": "dcdaf9f23714344165b46f5610d47df3672662e80f91636a905de10dcd8db04c",
+      "reason": "Review 20261206 dialog key drops its character: the hardware input poll goes through $host_check_input_hw, a WAT wrapper over the same host_check_input import that drops the WM_CHAR/WM_SYSCHAR of a keystroke a dialog consumed (re-polling the same FIFO, at most 8 times) and clears that debt on the next hardware key down. $modal_native_key marks the debt when dialog_handle_key consumes a WM_KEYDOWN, as IsDialogMessage does. No guest invocation, callback, continuation, export, EIP write or retained guest reference is added; host boundary calls are unchanged. Covered by test-dialog-key-drops-char plus the existing routing and modal-pump input tests; ownership remains pending."
+    }
+  ]
+}

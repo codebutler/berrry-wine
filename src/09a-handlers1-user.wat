@@ -2067,6 +2067,11 @@
     (local $handled i32)
     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))
     (local.set $handled (call $dialog_process_message (local.get $arg0) (local.get $arg1)))
+    ;; A WM_KEYDOWN IsDialogMessage took is never translated: no WM_CHAR.
+    (if (i32.and (local.get $handled) (i32.ne (local.get $arg1) (i32.const 0)))
+      (then
+        (if (i32.eq (call $gl32 (i32.add (local.get $arg1) (i32.const 4))) (i32.const 0x0100))
+          (then (call $dialog_key_consumed)))))
     (i32.store (global.get $reg_base) (local.get $handled)))
 
   (func $dialog_process_message (param $arg0 i32) (param $arg1 i32) (result i32)

@@ -5672,6 +5672,39 @@
   ;; cap on and not without it. USER posts hardware keys to the foreground
   ;; thread, never to a thread that has no focus, so a focusless poller
   ;; routes keyboard input to the foreground window's owner instead.
+  ;; A keystroke a dialog consumed as a dialog key (Enter, Esc, Tab, the
+  ;; arrows) has no character: on Windows IsDialogMessage takes the WM_KEYDOWN
+  ;; and the application never calls TranslateMessage on it, so no WM_CHAR is
+  ;; posted. The host queues the typed character separately, right behind the
+  ;; key, so it has to be dropped here. Without this, the Enter that closed
+  ;; Notepad's Save As dialog typed a line break into Notepad.
+  ;; Set by $dialog_key_consumed; the next hardware key down clears it (Tab and
+  ;; Esc have no host character to drop).
+  (global $hw_char_owed_drop (mut i32) (i32.const 0))
+  (func $dialog_key_consumed
+    (global.set $hw_char_owed_drop (i32.const 1)))
+
+  ;; The hardware input poll every message call uses: $host_check_input less
+  ;; the character of a keystroke a dialog consumed.
+  (func $host_check_input_hw (result i32)
+    (local $packed i32) (local $msg i32) (local $guard i32)
+    (block $done (loop $poll
+      (local.set $packed (call $host_check_input))
+      (br_if $done (i32.eqz (local.get $packed)))
+      (local.set $msg (i32.and (local.get $packed) (i32.const 0xFFFF)))
+      (if (i32.or (i32.eq (local.get $msg) (i32.const 0x0100))       ;; WM_KEYDOWN
+                  (i32.eq (local.get $msg) (i32.const 0x0104)))      ;; WM_SYSKEYDOWN
+        (then (global.set $hw_char_owed_drop (i32.const 0))))
+      (br_if $done (i32.eqz (global.get $hw_char_owed_drop)))
+      (br_if $done (i32.eqz
+        (i32.or (i32.eq (local.get $msg) (i32.const 0x0102))         ;; WM_CHAR
+                (i32.eq (local.get $msg) (i32.const 0x0106)))))      ;; WM_SYSCHAR
+      (global.set $hw_char_owed_drop (i32.const 0))
+      (local.set $guard (i32.add (local.get $guard) (i32.const 1)))
+      (br_if $done (i32.ge_u (local.get $guard) (i32.const 8)))
+      (br $poll)))
+    (local.get $packed))
+
   ;; Is hwnd inside the system modal dialog this thread is running (a common
   ;; dialog or MessageBox: WAT-native, pumped by $modal_pump_step)?
   (func $in_system_modal (param $hwnd i32) (result i32)
@@ -6077,7 +6110,7 @@
         (call $native_user_event (i32.const 8) (local.get $packed)))
       (else
         (call $native_user_event (i32.const 3) (i32.const 0))
-        (local.set $packed (call $host_check_input))
+        (local.set $packed (call $host_check_input_hw))
         (global.set $pending_input_token (call $host_check_input_token))
         (call $native_user_event (i32.const 4) (local.get $packed))
         (if (i32.ne (local.get $packed) (i32.const 0))
@@ -6449,7 +6482,7 @@
       (else
         ;; No cache — fetch from JS
         (call $native_user_event (i32.const 3) (i32.const 0))
-        (local.set $packed (call $host_check_input))
+        (local.set $packed (call $host_check_input_hw))
         (global.set $pending_input_token (call $host_check_input_token))
         (call $native_user_event (i32.const 4) (local.get $packed))
         (if (i32.ne (local.get $packed) (i32.const 0))

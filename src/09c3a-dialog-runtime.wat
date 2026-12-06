@@ -1585,7 +1585,7 @@
           (then (call $dialog_handle_key (local.get $modal) (local.get $wp)
             (i32.ne (i32.and (call $host_get_async_key_state (i32.const 16)) (i32.const 0x8000)) (i32.const 0))))
           (else (i32.const 0)))
-      (then (nop))
+      (then (call $dialog_key_consumed))
       (else
         ;; Queued input, not a send: WH_CALLWNDPROC does not see it.
         (global.set $cwp_next_send_mode (i32.const 1))
@@ -1714,7 +1714,7 @@
             (local.set $wp (global.get $user_queue_probe_wparam))
             (local.set $lp (global.get $user_queue_probe_lparam)))
           (else
-            (local.set $packed (call $host_check_input))
+            (local.set $packed (call $host_check_input_hw))
             (global.set $pending_input_token (call $host_check_input_token))
             (local.set $token (global.get $pending_input_token))
             (if (local.get $packed)
