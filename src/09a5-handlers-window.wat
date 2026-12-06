@@ -5672,6 +5672,16 @@
   ;; cap on and not without it. USER posts hardware keys to the foreground
   ;; thread, never to a thread that has no focus, so a focusless poller
   ;; routes keyboard input to the foreground window's owner instead.
+  ;; Is hwnd inside the system modal dialog this thread is running (a common
+  ;; dialog or MessageBox: WAT-native, pumped by $modal_pump_step)?
+  (func $in_system_modal (param $hwnd i32) (result i32)
+    (local $modal i32)
+    (local.set $modal (global.get $modal_dlg_hwnd))
+    (if (i32.eqz (local.get $modal)) (then (return (i32.const 0))))
+    (i32.and
+      (i32.eq (call $wnd_top_level (local.get $hwnd)) (local.get $modal))
+      (i32.eq (call $wnd_table_get (local.get $modal)) (global.get $WNDPROC_CTRL_NATIVE))))
+
   (func $input_route_to_owner (param $packed i32) (result i32)
     (local $hwnd i32) (local $owner i32) (local $msg i32) (local $fg i32)
     (if (i32.eqz (local.get $packed)) (then (return (i32.const 0))))
@@ -5691,13 +5701,19 @@
     (if (i32.eqz (local.get $hwnd))
       (then (local.set $hwnd (global.get $main_hwnd))))
     ;; A dialog's controls keep theirs: IsDialogMessage translates for them.
+    ;; So do the controls of a system modal dialog (GetOpenFileName's, a
+    ;; MessageBox): its loop is USER's, and it translates whether or not the
+    ;; application ever does. Winamp never calls TranslateMessage, and every
+    ;; character typed into its Open dialog's File name field was dropped.
     (local.set $msg (i32.and (local.get $packed) (i32.const 0xFFFF)))
     (if (i32.and
           (i32.and
             (i32.or (i32.eq (local.get $msg) (i32.const 0x0102))    ;; WM_CHAR
                     (i32.eq (local.get $msg) (i32.const 0x0106)))   ;; WM_SYSCHAR
             (i32.eqz (global.get $thread_translates)))
-          (i32.eqz (call $dialog_ancestor (local.get $hwnd))))
+          (i32.and
+            (i32.eqz (call $dialog_ancestor (local.get $hwnd)))
+            (i32.eqz (call $in_system_modal (local.get $hwnd)))))
       (then
         ;; Consumed, not deferred: PeekMessage parks the event here until it
         ;; is admitted, and a parked WM_CHAR nobody admits blocks the queue.
