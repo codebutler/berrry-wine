@@ -641,9 +641,44 @@ test('per-stream properties, malformed buffers and unsupported events never sile
   assert.equal(s.call('midiStreamOut', a, 1024, 64), 11);
   s.dv.setUint32(1032, 12, true);
   s.dv.setUint32(1112, 0x80000003, true);
+  assert.equal(s.call('midiStreamOut', a, 1024, 64), 11, 'long event overruns the buffer');
+  s.dv.setUint32(1112, 0x40643c90, true);
   assert.throws(() => s.call('midiStreamOut', a, 1024, 64), /event unsupported/);
-  assert.throws(() => s.call('midiOutLongMsg', a, 1024, 64), /SysEx transport unsupported/);
   assert.equal(s.flags(1024), 2, 'rejected data never becomes queued or done');
+});
+test('stream SysEx keeps its time and a GS reset silences held notes', () => {
+  const s = setup(), h = s.open(0), hdr = 1024, data = hdr + 80;
+  const gsReset = [0xf0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7f, 0x00, 0x41, 0xf7];
+  // 48 ticks at the default 480 ticks/beat and 500000 us/beat is 50 ms.
+  s.dv.setUint32(data, 0, true); s.dv.setUint32(data + 8, 0x643c90, true);
+  s.dv.setUint32(data + 12, 48, true); s.dv.setUint32(data + 20, 0x80000000 | gsReset.length, true);
+  new Uint8Array(s.dv.buffer, data + 24, gsReset.length).set(gsReset);
+  s.dv.setUint32(data + 36, 48, true); s.dv.setUint32(data + 44, 0x643c90, true);
+  s.dv.setUint32(hdr, data, true); s.dv.setUint32(hdr + 4, 48, true);
+  s.dv.setUint32(hdr + 8, 48, true); s.dv.setUint32(hdr + 16, 0, true);
+  assert.equal(s.call('midiOutPrepareHeader', h, hdr, 64), 0);
+  assert.equal(s.call('midiStreamOut', h, hdr, 64), 0);
+  s.call('midiStreamRestart', h);
+  s.e.service(100); assert.equal(notes(s), 1, 'first note');
+  s.e.service(149); assert.equal(notes(s), 1, 'reset not yet due');
+  s.e.service(150); assert.equal(notes(s), 0, 'reset at its own time stops the note');
+  assert(s.synths[0].sent.some(m => m.length === gsReset.length && m.every((b, i) => b === gsReset[i])),
+    'the synth received the SysEx');
+  s.e.service(199); assert.equal(notes(s), 0, 'next note keeps the reset delta');
+  s.e.service(200); assert.equal(notes(s), 1);
+  assert.equal(s.flags(hdr), 3, 'done');
+});
+test('midiOutLongMsg consumes SysEx and reports MOM_DONE', () => {
+  const s = setup(), h = s.open(), hdr = 2048, data = hdr + 80;
+  new Uint8Array(s.dv.buffer, data, 6).set([0xf0, 0x7e, 0x7f, 0x09, 0x01, 0xf7]);
+  s.dv.setUint32(hdr, data, true); s.dv.setUint32(hdr + 4, 6, true);
+  s.dv.setUint32(hdr + 8, 0, true); s.dv.setUint32(hdr + 16, 0, true);
+  assert.equal(s.call('midiOutPrepareHeader', h, hdr, 64), 0);
+  assert.equal(s.call('midiOutLongMsg', h, hdr, 64), 0);
+  assert.equal(s.flags(hdr), 3, 'prepared and done, never left in the queue');
+  s.pump();
+  assert.equal(s.done().length, 1, 'one MOM_DONE');
+  assert.equal(s.done()[0].args[3], hdr, 'dwParam1 is this header');
 });
 test('oscillator fallback keeps sustain/reset and sibling ownership', () => {
   const s = setup(); s.ctx.midiBackend = 'oscillator';

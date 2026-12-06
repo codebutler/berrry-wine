@@ -165,7 +165,7 @@ async function run({ expectParent = false } = {}) {
   query(alias + phase, true, 1, true);
  }
  // Validation precedence, exact 64-byte threshold, foreign ownership,
- // nowrite on every error and unsupported SysEx. These use a split HDR too.
+ // nowrite on every error, and SysEx consumption. These use a split HDR too.
  for (const p of [direct + 16, fragmented + 4077, fragmented + 4093]) {
   bucket = p >= fragmented ? 'mappingFailures' : 'controlFailures'; setup(p);
   const a = host.midi_stream_open(0, 0, 0, 0), b = host.midi_stream_open(0, 0, 0, 0);
@@ -179,9 +179,10 @@ async function run({ expectParent = false } = {}) {
   for (const name of ['midiOutPrepareHeader', 'midiOutUnprepareHeader', 'midiStreamOut', 'midiOutLongMsg']) {
    invoke(name, [b, p, 64], 11, 'foreign'); check('foreign nowrite');
   }
-  try { assert.throws(() => call('midiOutLongMsg', [a, p, 64]), /SysEx transport unsupported/); }
-  catch (error) { if (!expectParent || bucket !== 'mappingFailures') throw error; compare('missed SysEx', 'unsupported', 'SysEx'); }
-  check('SysEx nowrite');
+  // SysEx is consumed: the header becomes DONE, and nothing else is written.
+  word(p + 16, initialFlags | 3, true);
+  invoke('midiOutLongMsg', [a, p, 64], 0, 'SysEx'); check('SysEx done');
+  word(p + 16, initialFlags | 2); views.forEach((v, i) => v.copy(expected[i]));
   word(p + 8, 13); views.forEach((v, i) => v.copy(expected[i]));
   invoke('midiStreamOut', [a, p, 64], 11, 'length exceeds buffer'); check('length nowrite');
   word(p + 8, 0); word(p + 4, 11); views.forEach((v, i) => v.copy(expected[i]));
