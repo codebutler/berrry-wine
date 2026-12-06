@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "revisions": [
+    {
+      "file": "lib/host-audio.js",
+      "name": "host-file",
+      "baseSHA256": "5803d27b25e8de9bce5b187a9308f66b53a574faf53e898eaa18096250a21357",
+      "sha256": "d7b7c0d58342db60053e86ede96359e7c4c5de26741580d3aa4390bcd2fd9b74",
+      "reason": "Review 20261205 MIDI SysEx receiver: midiOutLongMsg and MEVT_LONGMSG stream events hand their bytes to one synchronous per-device receiver (GM/GM2/GS/XG resets stop notes and restore programs and channel volumes; other exclusive messages are discarded) instead of throwing. midiOutLongMsg completes through the existing _midiComplete/_midiNotify MOM_DONE path; stream long events complete with their header as before, and the parser steps over their parameter bytes. No guest invocation, callback registration, continuation, export or retained guest reference is added. Covered by test-midi-stream-lifecycle (SysEx timing, MOM_DONE), test-midi-out-long-msg and test-midi-header-pipeline-mapping; ownership remains pending."
+    }
+  ]
+}
